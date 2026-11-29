@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 
 pub mod generic;
 pub mod historical;
+pub mod identity;
 pub mod importers;
 mod legacy;
 mod store;
 pub use generic::{GenericImportReceipt, MAX_GENERIC_IMPORT_BYTES};
+pub use identity::{archive_id, snapshot_identity};
 pub use importers::{
     stream_top_level_array, BatchImportReceipt, DiscoveredAsset, ImportSourceInventory,
     RawEvidenceEnvelope, ReconciledItem, RecordSpan,

@@ -14,8 +14,22 @@ mod zip;
 pub use job::{
     ImportJobLimits, ImportJobReceipt, ImportMember, ImportPoint, ImportProgress, IncompleteJob,
     ItemOutcome, ItemReceipt, MemberKind, MemberReceipt, NoProgress, SourceImportRequest,
-    IMPORTER_VERSION,
+    IMPORTER_VERSION, IMPORTER_VERSION_NUMBER,
 };
+
+#[cfg(test)]
+mod importer_version_tests {
+    use super::{IMPORTER_VERSION, IMPORTER_VERSION_NUMBER};
+
+    /// Design §3: the string and the number are bumped together.
+    #[test]
+    fn importer_version_string_and_number_move_together() {
+        let (family, number) = IMPORTER_VERSION.rsplit_once('/').unwrap();
+        assert_eq!(family, "mp-import-raw-01");
+        assert_eq!(number, IMPORTER_VERSION_NUMBER.to_string());
+        assert_eq!(IMPORTER_VERSION_NUMBER, 2);
+    }
+}
 pub use manifest::{
     entry_matches_provider_layout, is_account_file, is_claude_project_file,
     member_extension_allowed, Interrupt, ManifestEntry, ManifestLimits, SourceManifest,

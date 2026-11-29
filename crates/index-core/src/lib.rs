@@ -684,12 +684,8 @@ impl IndexStore {
                 namespace_for_provider(&summary.provider).ok_or(IndexError::InvalidEvidence)?;
             if selected.capture.provider != summary.provider
                 || selected.capture.conversation_id != summary.conversation_id
-                || format!(
-                    "{:x}",
-                    Sha256::digest(
-                        format!("{}:{}", summary.provider, summary.conversation_id).as_bytes()
-                    )
-                ) != summary.id
+                || mind_place_archive::archive_id(&summary.provider, &summary.conversation_id)
+                    != summary.id
             {
                 return Err(IndexError::InvalidEvidence);
             }

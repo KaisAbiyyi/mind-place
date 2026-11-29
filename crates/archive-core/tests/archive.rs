@@ -710,3 +710,47 @@ fn importing_older_history_retains_current_manual_capture_as_the_reader_default(
         "Old legacy content"
     );
 }
+
+/// MP-R1-WP01 phase 2: the plaintext store uses the one shared identity implementation, and the
+/// ids it stores are unchanged (golden values, also asserted for the encrypted vault store).
+#[test]
+fn plaintext_store_ids_match_the_shared_identity_golden_values() {
+    let dir = tempdir().unwrap();
+    let store = ArchiveStore::open(dir.path()).unwrap();
+    let capture: Capture = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "provider": "chatgpt",
+        "conversation_id": "123e4567-e89b-12d3-a456-426614174000",
+        "source_url": "https://chatgpt.com/c/123e4567-e89b-12d3-a456-426614174000",
+        "title": "Synthetic MP-9B Capture",
+        "captured_at": "2026-10-26T03:00:00Z",
+        "capture_method": "manual-dom",
+        "completeness": "partial",
+        "warnings": ["synthetic DOM fixture"],
+        "messages": [{
+            "id": "synthetic-1",
+            "role": "user",
+            "text": "This is entirely synthetic evidence.",
+            "format": "plain",
+            "attachments": []
+        }]
+    }))
+    .unwrap();
+    let receipt = store.save(capture.clone()).unwrap();
+    assert_eq!(
+        receipt.id,
+        "ef9e5c9d3760f7fb4396e7fca0d86df9bdbd057e7dbb91d6e55d592b512d6aae"
+    );
+    assert_eq!(
+        receipt.snapshot_id,
+        "78eef310f85d994fd6fd65b2f2dda9bd3bc061378afe8fc3eb931ec18568716f"
+    );
+    assert_eq!(
+        receipt.id,
+        mind_place_archive::archive_id(&capture.provider, &capture.conversation_id)
+    );
+    assert_eq!(
+        receipt.snapshot_id,
+        mind_place_archive::snapshot_identity(&capture).unwrap()
+    );
+}

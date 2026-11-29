@@ -239,20 +239,6 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], immutable: bool) -> Result
     Ok(())
 }
 
-/// Stable archive identity of a conversation (`provider:conversation_id`).
-pub(crate) fn archive_id_for(provider: &str, conversation_id: &str) -> String {
-    digest(format!("{provider}:{conversation_id}").as_bytes())
-}
-
-/// Snapshot identity of a capture: the observation time does not make an otherwise identical
-/// capture a new revision. Shared by the store and the import publisher so a link recorded
-/// before a projection is the id the store will compute.
-pub(crate) fn snapshot_identity(capture: &Capture) -> Result<String> {
-    let mut identity = capture.clone();
-    identity.captured_at = String::new();
-    Ok(digest(&serde_json::to_vec(&identity)?))
-}
-
 pub(crate) fn uuid(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, c)| {
@@ -927,7 +913,7 @@ impl ArchiveStore {
                 ));
             }
         }
-        let id = archive_id_for(&capture.provider, &capture.conversation_id);
+        let id = crate::identity::archive_id(&capture.provider, &capture.conversation_id);
         let dir = self.conversation_dir(&id)?;
         checked_dir(&dir)?;
         checked_dir(&dir.join("assets"))?;
@@ -975,7 +961,7 @@ impl ArchiveStore {
             }
         }
         // The observation time does not make an otherwise identical manual capture a new revision.
-        let snapshot_id = snapshot_identity(&capture)?;
+        let snapshot_id = crate::identity::snapshot_identity(&capture)?;
         let raw_path = dir.join("captures").join(format!("{snapshot_id}.jsonl"));
         let unchanged = raw_path.exists();
         if unchanged {

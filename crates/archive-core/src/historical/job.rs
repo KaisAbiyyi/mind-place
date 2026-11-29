@@ -11,14 +11,14 @@
 
 use super::manifest::{coded, hex, unhex32, HashingReader, ManifestLimits, SourceManifest};
 use super::zip::archive_error_from_io;
+use crate::identity::{archive_id, snapshot_identity};
 use crate::importers::chatgpt_export::{ChatGptExportParser, ConversationIdTracker};
 use crate::importers::claude_export::ClaudeExportParser;
 use crate::importers::gemini_takeout::{GeminiTakeoutParser, MAX_TAKEOUT_HTML_BYTES};
 use crate::importers::{BoundedArrayLimits, ReconciledItem, RecordSpan};
 use crate::store::{
-    archive_id_for, atomic_write, bounded_read, checked_dir, hex_id, is_contained_real_dir,
-    is_transient_sharing, no_link, persist_retry, retry_transient, snapshot_identity,
-    sweep_conversation_temp_files, sweep_temp_files,
+    atomic_write, bounded_read, checked_dir, hex_id, is_contained_real_dir, is_transient_sharing,
+    no_link, persist_retry, retry_transient, sweep_conversation_temp_files, sweep_temp_files,
 };
 use crate::{ArchiveError, ArchiveStore, Capture, Result, MAX_CAPTURE_BYTES};
 use fs2::FileExt;
@@ -30,7 +30,16 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Part of the job key: a spool staged by another importer version is never reused.
-pub const IMPORTER_VERSION: &str = "mp-import-raw-01/1";
+///
+/// Bumped together with `IMPORTER_VERSION_NUMBER` whenever a parser change can change any
+/// disposition (outcome, reason, projection, metadata) for the same source bytes
+/// (MP-R1-WP01 phase 2 design §3). `/2`: the WP01 phase 1 parser changes (Claude importer,
+/// ChatGPT DAG projection, Gemini card times) changed dispositions for identical bytes.
+pub const IMPORTER_VERSION: &str = "mp-import-raw-01/2";
+
+/// Numeric form of `IMPORTER_VERSION`, stored with every vault disposition and imported
+/// snapshot. Display, audit and diagnosis only; current-revision ordering never uses it.
+pub const IMPORTER_VERSION_NUMBER: u32 = 2;
 
 const STATE_FILE: &str = "state.json";
 const MANIFEST_FILE: &str = "manifest.json";
@@ -466,7 +475,7 @@ fn classify_capture(
         return Err("projection rejected: attachment storage is not supported here".into());
     }
     let snapshot_id = snapshot_identity(&capture).map_err(|_| "projection rejected".to_owned())?;
-    let archive_id = archive_id_for(&capture.provider, &capture.conversation_id);
+    let archive_id = archive_id(&capture.provider, &capture.conversation_id);
     Ok((capture, snapshot_id, archive_id))
 }
 
