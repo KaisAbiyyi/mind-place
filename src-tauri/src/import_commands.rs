@@ -1102,6 +1102,7 @@ pub(super) fn cancel_running(slot: &RunningImport) -> bool {
 
 /// Resolves the epoch-bound grant, takes the import slot (so Cancel and Lock reach the read, and
 /// no import runs at the same time) and measures the selected source.
+#[cfg(test)]
 fn inspect_selection(
     slot: &RunningImport,
     gate: &SecurityGate,
