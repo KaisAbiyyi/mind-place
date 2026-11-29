@@ -46,6 +46,33 @@ if (extension.content_scripts?.length || extension.host_permissions?.length) {
   throw new Error('Capture extension cannot contain unconditional page scripts or host permissions');
 }
 
+// MP-R1-WP01 G6: webview capabilities must remain strictly ["core:default"]
+// with no inline capability definitions in Tauri config files.
+const tauriWin = readJson('src-tauri/tauri.windows.conf.json');
+for (const [label, cfg] of [['src-tauri/tauri.conf.json', tauri], ['src-tauri/tauri.windows.conf.json', tauriWin]]) {
+  if (cfg?.app?.security?.capabilities !== undefined) {
+    throw new Error(`Inline app.security.capabilities is forbidden in ${label}`);
+  }
+}
+const capabilitiesDir = path.join(root, 'src-tauri/capabilities');
+if (!fs.existsSync(capabilitiesDir)) throw new Error('Missing src-tauri/capabilities directory');
+const capFiles = fs.readdirSync(capabilitiesDir, { withFileTypes: true })
+  .filter((entry) => entry.name.endsWith('.json'))
+  .map((entry) => entry.name)
+  .sort();
+if (!capFiles.includes('default.json')) throw new Error('Missing src-tauri/capabilities/default.json');
+for (const file of capFiles) {
+  const full = path.join(capabilitiesDir, file);
+  const lstat = fs.lstatSync(full);
+  if (!lstat.isFile() || lstat.isSymbolicLink()) {
+    throw new Error(`Capability entry must be a regular file: ${file}`);
+  }
+  const cap = JSON.parse(fs.readFileSync(full, 'utf8'));
+  if (!Array.isArray(cap.permissions) || JSON.stringify(cap.permissions) !== JSON.stringify(['core:default'])) {
+    throw new Error(`Capability allowlist violation in src-tauri/capabilities/${file}: expected ["core:default"]`);
+  }
+}
+
 const tracked = spawnSync('git', ['ls-files'], { cwd: root, encoding: 'utf8', windowsHide: true });
 if (tracked.status !== 0) throw new Error(tracked.stderr || 'git ls-files failed');
 const trackedFiles = tracked.stdout.split(/\r?\n/).filter(Boolean);
