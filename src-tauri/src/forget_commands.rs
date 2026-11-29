@@ -26,7 +26,7 @@
 use crate::{begin_unlocked, finish_unlocked, owner_vault, security_error, AppState};
 use mind_place_index::{vault_archive::VaultCaptureStore, IndexError};
 use mind_place_security::{SecurityGate, UnlockLease};
-use mind_place_state::{SourceForgetProgress, StateError};
+use mind_place_state::{ImportForgetImpact, SourceForgetProgress, StateError};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -55,6 +55,7 @@ pub(crate) struct OwnerForgetPreview {
     pub expires_at_ms: i64,
     pub physical_inventory_complete: bool,
     pub retained_backup_review_required: bool,
+    pub import_impact: Option<ImportForgetImpact>,
 }
 
 /// The Lock authority a forget step must serialize its commit with.
@@ -134,9 +135,10 @@ pub(crate) fn owner_preview(
     if let Some(hook) = &hooks.after_connect {
         hook();
     }
+    let hook = vault.import_forget_hook();
     commit_serialized_with_lock(authority, hooks, || {
         let mut preview = store
-            .preview_source_forget_as_owner(proof, source_id, reason)
+            .preview_source_forget_as_owner_with_import_impact(proof, source_id, reason, &hook)
             .map_err(state_error)?;
         let token = Zeroizing::new(std::mem::take(&mut preview.one_time_token));
         // Inside the gate: a later Lock's teardown always drops this token.
@@ -150,6 +152,7 @@ pub(crate) fn owner_preview(
             expires_at_ms: preview.expires_at_ms,
             physical_inventory_complete: preview.physical_inventory_complete,
             retained_backup_review_required: preview.retained_backup_review_required,
+            import_impact: preview.import_impact,
         })
     })
 }
@@ -173,15 +176,26 @@ pub(crate) fn owner_confirm(
     if let Some(hook) = &hooks.after_connect {
         hook();
     }
-    commit_serialized_with_lock(authority, hooks, || {
+    let hook = vault.import_forget_hook();
+    let progress = commit_serialized_with_lock(authority, hooks, || {
         // Single attempt: the token is removed before it is presented.
         let token = intents_lock(intents)
             .remove(source_id)
             .ok_or_else(|| NO_PREVIEW.to_owned())?;
         store
-            .confirm_source_forget_as_owner(proof, source_id, &token, preview_sha256)
+            .confirm_source_forget_as_owner_with_import_impact(
+                proof,
+                source_id,
+                &token,
+                preview_sha256,
+                &hook,
+            )
             .map_err(state_error)
-    })
+    })?;
+    // Best-effort spool cleanup (§7): tombstone commit already stands even if
+    // another import currently holds the job lock.
+    let _ = vault.after_source_forget();
+    Ok(progress)
 }
 
 pub(crate) fn owner_progress(
@@ -754,5 +768,174 @@ mod tests {
             .unwrap()
             .source_is_redacted(&r.source)
             .unwrap());
+    }
+
+    #[test]
+    fn import_impact_hook_is_wired_and_confirm_cleans_up_paused_spool() {
+        use mind_place_archive::historical::{
+            ImportMember, ImportPoint, ImportProgress, ManifestLimits, MemberKind, NoProgress,
+            SourceImportRequest, SourceManifest,
+        };
+        use mind_place_index::vault_import::VaultImportRequest;
+        use mind_place_security::vault_spool::IMPORT_SPOOL_DIR;
+
+        struct PauseVerified;
+        impl ImportProgress for PauseVerified {
+            fn checkpoint(&self, point: ImportPoint) -> mind_place_archive::Result<()> {
+                if point == ImportPoint::Verified {
+                    return Err(mind_place_archive::ArchiveError::Invalid(
+                        "E_SYNTHETIC_PAUSE: pause after verified".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        let r = rig();
+        let source_dir = r.home.path().join("chatgpt-export");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let conv_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let payload = serde_json::json!([{
+            "id": conv_id,
+            "title": "Import forget test",
+            "create_time": 1700000000.0,
+            "update_time": 1700000001.0,
+            "current_node": "n2",
+            "mapping": {
+                "n1": {"id":"n1","parent":null,"children":["n2"],"message":{
+                    "id":"m1","author":{"role":"user"},"create_time":1700000000.0,
+                    "content":{"content_type":"text","parts":["hi"]}}},
+                "n2": {"id":"n2","parent":"n1","children":[],"message":{
+                    "id":"m2","author":{"role":"assistant"},"create_time":1700000001.0,
+                    "content":{"content_type":"text","parts":["ok"]}}}
+            }
+        }]);
+        std::fs::write(
+            source_dir.join("conversations.json"),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+        let manifest = SourceManifest::measure(&source_dir, ManifestLimits::default()).unwrap();
+        let members: Vec<ImportMember> = manifest
+            .candidate_members("chatgpt")
+            .into_iter()
+            .map(|entry| ImportMember {
+                path: entry.path.clone(),
+                kind: MemberKind::for_member("chatgpt", &entry.path).unwrap(),
+            })
+            .collect();
+        let cap = r
+            .security
+            .authorize_import_session(
+                r.lease,
+                SECRET,
+                "chatgpt",
+                &source_dir,
+                *manifest.sha256(),
+                Duration::from_secs(300),
+            )
+            .unwrap();
+        let mut src_req = SourceImportRequest::new(&r.security, r.lease, &cap, &members);
+        src_req.progress = &NoProgress;
+        let mut req = VaultImportRequest::new(src_req);
+        req.disk_space_factor = 1;
+        let receipt = r.vault.import_authorized_source(&req).unwrap();
+        assert_eq!(receipt.projected, 1);
+        let imported_source = mind_place_index::conversation_source_id("chatgpt", conv_id).unwrap();
+
+        // Stage a second job paused at Verified so import-spool exists.
+        let paused_dir = r.home.path().join("paused-export");
+        std::fs::create_dir_all(&paused_dir).unwrap();
+        std::fs::write(paused_dir.join("conversations.json"), b"[{\"x\":1}]").unwrap();
+        let paused_manifest =
+            SourceManifest::measure(&paused_dir, ManifestLimits::default()).unwrap();
+        let paused_members: Vec<ImportMember> = paused_manifest
+            .candidate_members("chatgpt")
+            .into_iter()
+            .map(|entry| ImportMember {
+                path: entry.path.clone(),
+                kind: MemberKind::for_member("chatgpt", &entry.path).unwrap(),
+            })
+            .collect();
+        let paused_cap = r
+            .security
+            .authorize_import_session(
+                r.lease,
+                SECRET,
+                "chatgpt",
+                &paused_dir,
+                *paused_manifest.sha256(),
+                Duration::from_secs(300),
+            )
+            .unwrap();
+        let mut paused_src =
+            SourceImportRequest::new(&r.security, r.lease, &paused_cap, &paused_members);
+        paused_src.progress = &PauseVerified;
+        let mut paused_req = VaultImportRequest::new(paused_src);
+        paused_req.disk_space_factor = 1;
+        assert!(r.vault.import_authorized_source(&paused_req).is_err());
+        assert!(r.home.path().join("vault").join(IMPORT_SPOOL_DIR).exists());
+
+        let shown = owner_preview(
+            &r.vault,
+            &r.authority(),
+            &r.intents,
+            &Hooks::default(),
+            &imported_source,
+            "Forget imported source",
+            SECRET,
+        )
+        .unwrap();
+        assert_eq!(
+            shown.import_impact,
+            Some(ImportForgetImpact {
+                evidence: 1,
+                dispositions: 1,
+            })
+        );
+
+        let progress = owner_confirm(
+            &r.vault,
+            &r.authority(),
+            &r.intents,
+            &Hooks::default(),
+            &imported_source,
+            &shown.preview_sha256,
+            SECRET,
+        )
+        .unwrap();
+        assert_eq!(progress.source_id, imported_source);
+        assert!(r
+            .vault
+            .open_state_store()
+            .unwrap()
+            .source_is_redacted(&imported_source)
+            .unwrap());
+        assert!(
+            std::fs::read_dir(r.home.path().join("vault").join(IMPORT_SPOOL_DIR))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+
+        // Resuming the paused job must restage (after_source_forget marked it restage_required).
+        struct TrackStaged(AtomicBool);
+        impl ImportProgress for TrackStaged {
+            fn checkpoint(&self, point: ImportPoint) -> mind_place_archive::Result<()> {
+                if matches!(point, ImportPoint::Staged { .. }) {
+                    self.0.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+        let tracked = TrackStaged(AtomicBool::new(false));
+        let mut resume_src =
+            SourceImportRequest::new(&r.security, r.lease, &paused_cap, &paused_members);
+        resume_src.progress = &tracked;
+        let mut resume_req = VaultImportRequest::new(resume_src);
+        resume_req.disk_space_factor = 1;
+        let resumed = r.vault.import_authorized_source(&resume_req).unwrap();
+        assert!(!resumed.already_complete);
+        assert!(tracked.0.load(Ordering::Acquire));
     }
 }
