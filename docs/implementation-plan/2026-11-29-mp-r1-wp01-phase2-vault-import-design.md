@@ -1,230 +1,362 @@
 # MP-R1-WP01 phase 2 — design note: in-app import into the encrypted vault
 
-Status: **DESIGN, for independent security review before any implementation.** Not acceptance, not a merge request. The owner merges.
+Status: **DESIGN, revision 3** (consolidates two independent reviews; see the review log in §18). Implementation starts from this text. Not acceptance; the owner merges.
 
 - Card: Notion "MP-R1-WP01 · Import trio" (phase 2, reopened 2026-11-29).
-- Builds on: MP-IMPORT-RAW-01 (raw-first publication, `2026-11-13-mp-import-raw-01-design.md`), MP-IMPORT-APP-01 (zip sources and Tauri commands, `2026-11-14-mp-import-app-01-design.md`), MP-R1-WP01 phase 1 (Claude importer; real-export gate PASS at `main` `62b5579`).
-- Exclusive logical resources: `capture-import`; `src-tauri/Cargo.toml`, `tauri.conf.json`, `capabilities/` (dialog plugin); `src-tauri/src/import_commands.rs`; the vault import path in `index-core` and the new content kinds in `security-core`. **Not** `src/ui2/chats` until PR #215 (MP-UI2-06) is merged.
+- Builds on:
+  - MP-IMPORT-RAW-01 (raw-first job, `2026-11-13-mp-import-raw-01-design.md`; its §9 decisions apply unless this note says otherwise);
+  - MP-IMPORT-APP-01 (zip sources, Tauri commands, selection grants, `2026-11-14-mp-import-app-01-design.md`);
+  - WP01 phase 1 (Claude importer; real-export gate PASS at `main` `62b5579`).
+- Exclusive logical resources:
+  - `capture-import`;
+  - the vault import path in `index-core`;
+  - the new content kinds and backup inventories in `security-core`;
+  - `src-tauri/Cargo.toml`, `tauri.conf.json`, `capabilities/`, `import_commands.rs`;
+  - `scripts/verify-repo.mjs` (ACL check).
+  
+  **Not** `src/ui2/chats` until PR #215 (MP-UI2-06) merges.
 
 ## Owner decisions (2026-11-29, in chat)
 
-1. No other Release 1 work package prepares in-app import, so WP01 does (WP04 waits).
-2. The native picker may use the official `tauri-plugin-dialog`: a small size or memory cost is acceptable for better security. Measure both and report.
-3. The owner's current vault is development data and may be deleted; the decision on encrypted-vault import was delegated. **Decision (this note): the import must target the encrypted vault**, because new installations never create the plaintext archive (`src-tauri/src/main.rs`, "New installations must not create legacy plaintext archive directories before an independently verified encrypted vault is provisioned"). A plaintext-only import would be unusable at release.
-4. Backend first; the Archive > Import dialog is built after PR #215 merges.
-5. Versioning: the owner asked why a newer importer would require re-importing the same zip, and said overwriting should be fine. Policy in §3: re-import is never required; a newer importer may **replace derived data**, never raw evidence.
+1. **Ownership:** no other Release 1 work package prepares in-app import, so WP01 does it (WP04 waits).
+2. **Picker dependency:** the native picker may use the official `tauri-plugin-dialog`. A small size or memory cost is acceptable for better security; measure both and report.
+3. **Target store: the encrypted vault.** The owner's current vault is development data and may be deleted, and the choice was delegated. New installations never create the plaintext archive (`src-tauri/src/main.rs` setup), so a plaintext-only import would be unusable at release.
+4. **Order:** backend first; the Archive > Import dialog comes after PR #215 merges.
+5. **Re-import:** never required. A newer importer may replace **derived** data, never raw evidence (owner: "overwriting is fine").
+6. **Review flow:** independent design review by Claude Opus 5.5 High, then implementation by a Claude Sonnet 5.5 High subagent, reviewed by the author session.
 
 ## 1. Problem
 
-- `inspect_import_source` / `start_import` go through `legacy_archive`, which exists only in a legacy plaintext profile. On every new installation the store is `None` and the commands fail with `MP_VAULT_NOT_READY`. The encrypted archive (`index-core::vault_archive::VaultCaptureStore`) has no import path: `save` accepts live DOM captures only (`validate_live_capture` refuses `export-import`, `takeout-import`, `legacy-import`) and `import_legacy_consented` is reserved for the consented offline migration.
-- RAW-01's job stages raw payloads and projected captures as **plaintext** files in `imports/jobs/<key>/items/`. A vault forbids plaintext at rest ("All temporary files contain ciphertext only", `security-core::vault_storage`).
-- No command can mint a selection grant (`grant_selection` has no production caller), so every import is refused with `E_IMPORT_SELECTION`.
-- Parser output (for example Gemini `provider_event_time` in `metadata_json`, and `record_index`, `source_identifier`, `envelope_domain`) is part of the immutable evidence record, so an improved parser makes an identical source slice produce a different record (`E_EVIDENCE_CONFLICT`). (Raw-only reasons are not in it: they live in the replaceable disposition link, RAW-01 D-F01.)
+- **Plaintext only.** `inspect_import_source` / `start_import` go through `legacy_archive`, which exists only in a legacy plaintext profile. On new installations they fail with `MP_VAULT_NOT_READY`.
+- **The vault store has no import path.**
+  - `VaultCaptureStore::save` accepts live DOM captures only: `validate_live_capture` refuses `export-import`, `takeout-import` and `legacy-import`.
+  - `import_legacy_consented` is reserved for the consented offline migration.
+- **Plaintext staging.** RAW-01's job stages raw payloads and projected captures as plaintext files. A vault forbids plaintext at rest.
+- **No grant can be minted.** No command mints a selection grant, so every import fails with `E_IMPORT_SELECTION`.
+- **Parser output inside immutable evidence.** The evidence record contains parser output: `metadata_json` (for example Gemini `provider_event_time`), `record_index`, `source_identifier` and `envelope_domain`. An improved parser therefore changes the record of an identical source slice (`E_EVIDENCE_CONFLICT`). Raw-only reasons are already in the replaceable disposition link (RAW-01 D-F01).
 
 ## 2. Design summary
 
-1. **Versioned derived data, immutable raw evidence** (§3). Raw bytes and their provenance are immutable and parser-independent; everything a parser produces is keyed by importer version and may be replaced by a newer version.
-2. **Vault import job** (§4, §5): the RAW-01 protocol (measure, stage, verify, re-check, publish item by item, resume) with every at-rest byte encrypted: raw payloads and evidence as immutable AEAD objects of new content kinds, the staging spool as job-scoped sealed files, and job state, evidence index, dispositions and receipts in the vault's SQLCipher catalog.
-3. **Authorized historical projection in the vault** (§6): a new `VaultCaptureStore` entry point that accepts only historical captures, only inside a verified import capability, registers the source for privacy, and follows an explicit current-revision rule.
-4. **Privacy and forget** (§7): imported conversations and their raw evidence are bound to the owner's source keys, so the MP-9C forget model covers them.
-5. **Native picker G6** (§8): one backend command opens the OS dialog through `tauri-plugin-dialog` from Rust only; the webview gets no dialog permission and never names a path.
-6. **Routing** (§9): import commands use the vault when the owner session has one, the legacy plaintext job otherwise (deprecated, unchanged).
-7. **UI** (§10) after PR #215, under the gap protocol.
+1. **Immutable source facts, versioned parser output** (§3).
+2. **Vault import job** (§4, §5): the RAW-01 phases with every at-rest byte encrypted, an intent row before object writes, and a lock order that never holds the gate mutex across vault work.
+3. **Authorized historical projection** (§6): a single-use proof, source registration, and an explicit current-revision rule that keeps RAW-01 D-F02.
+4. **Privacy and forget** (§7): no object is written for a removed source; forget counts and covers import evidence.
+5. **Backups** (§8): the new object categories are part of every inventory.
+6. **Native picker G6** (§9): the dialog is opened from Rust only, and the webview has no dialog permission.
+7. **Routing and batch authorization** (§10).
+8. **UI** (§11): after PR #215.
 
 ## 3. Versioning policy
 
-| Data | Mutable? | Keyed by |
+| Data | Mutable | Key |
 | --- | --- | --- |
-| Raw payload (exact source bytes of one record) | never | payload SHA-256 |
-| Evidence record (provenance: provider, envelope domain, member path, member SHA-256, manifest SHA-256, offset, length, record index, payload SHA-256 and length) | never | `evidence_id` (as RAW-01) |
-| Parser output: projection (capture), disposition (projected / raw-only / rejected + reason), parser metadata (`provider_event_time`, ...) | replaced by a newer importer | `(evidence_id, importer_version)` |
+| Raw payload: the exact source bytes of one record | never | payload SHA-256 |
+| **Evidence record: source facts only**, i.e. manifest SHA-256, member path, member SHA-256, offset, length, payload SHA-256, payload length | never | `evidence_id` = RAW-01 formula, unchanged (it uses only these facts) |
+| **Disposition**: outcome (projected / raw-only / rejected / source-removed), reason, `archive_id`, `snapshot_id`, `record_index`, `source_identifier`, `envelope_domain`, `source_key`, `metadata_json` | append-only rows; the latest row per importer version is effective | (`evidence_id`, `importer_version_number`, `job_key`) |
+| Projection: the capture revision | immutable revision; the *current* pointer moves by §6 | (`archive_id`, `snapshot_id`) |
 
-- The evidence record contains **no parser output**. `metadata_json` moves from the evidence record to the versioned disposition row, so the evidence record of a given source slice is byte-identical under every importer version, and `E_EVIDENCE_CONFLICT` can only mean real corruption or tampering.
-- `IMPORTER_VERSION` is bumped whenever a parser change can change any parser output for the same bytes. It enters the job key (as today), so a newer importer starts a new job instead of returning the old receipt.
-- **Re-import is never required.** Data imported by an older importer stays valid and readable. Re-importing the same source with a newer importer reuses the raw objects and evidence records (byte-identical, no new storage), records new dispositions for the new version, and publishes new projections as new immutable capture revisions. The current revision is chosen by §6, so the owner sees the newer parse; older revisions stay as history and are never deleted by an import.
-- The legacy plaintext path is not migrated to this model. It is deprecated, keeps its current behaviour and is not reachable on new installations.
+- **This supersedes RAW-01 D-F01 for the vault path.** The legacy plaintext path is deprecated, unchanged, and unreachable on new installations.
+- **Version bumps.** `IMPORTER_VERSION` (string) and `IMPORTER_VERSION_NUMBER: u32` are bumped together whenever a parser change can change any disposition for the same bytes. The number is stored with every disposition and every imported snapshot. It is used for display, audit and diagnosis only; current-revision ordering uses the publication counter (§6).
+- **Re-import is never required.**
+  - Re-importing the same source with a newer importer reuses the raw and evidence objects (byte-identical) and appends new dispositions.
+  - Changed projections are published as new revisions and become current by §6; older revisions stay readable and selectable.
+  - Forget uses the union of source keys over all dispositions of an evidence record.
 
 ## 4. Vault storage model
 
-### Content kinds (security-core)
+### 4.1 Immutable objects (`ImmutableVaultStorage`)
 
-`ContentKind` gains three kinds with their own storage categories. They share the vault DEK and are separated by the AAD label (as the existing kinds are), not by derived subkeys:
+Two new `ContentKind`s. They use the AEAD/MPOS framing, keyed storage names and keyed content commitments, noclobber, ciphertext-only temporaries, and adoption of an identical payload after a crash. Kinds share the vault DEK and are separated by their AAD label, like the existing kinds.
 
-| Kind | Label | Category | Identity | Contents |
-| --- | --- | --- | --- | --- |
-| `ImportRaw` | `import-raw/v1` | `import-raw/` | payload SHA-256 (32 bytes) | exact raw bytes of one record (at most 64 MiB, equal to the parsers' record limit and `ImmutableVaultStorage`'s object limit) |
-| `ImportEvidence` | `import-evidence/v1` | `import-evidence/` | `evidence_id` | canonical JSON provenance record (§3) |
-| `ImportSpool` | `import-spool/v1` | none (sealed with `CryptoVault::seal`, not an immutable object) | job key + item sequence in the AAD | staged item or staged raw payload |
+| Kind | Label | Category folder | Identity |
+| --- | --- | --- | --- |
+| `ImportRaw` | `import-raw/v1` | `import-raw/` | payload SHA-256 |
+| `ImportEvidence` | `import-evidence/v1` | `import-evidence/` | `evidence_id` |
 
-Immutable objects reuse `ImmutableVaultStorage::write_immutable` (AEAD chunks, keyed storage names and content commitments, noclobber, ciphertext-only temporaries, identical-payload adoption after a crash). Names are HMAC-derived, so equal content across vaults is not linkable.
+- Both are at most 64 MiB, the same as the parsers' record limit.
+- `write_immutable` gains an existence-first path: when the object exists, it is read and compared before any temporary file is encrypted.
 
-### Catalog (SQLCipher, `archive-index.sqlite3`, schema version bump with a forward migration)
+### 4.2 Spool (temporary, ciphertext only)
+
+- **Folder:** `<vault root>/import-spool/<storage_name(ImportSpool, job_key)>/`. Never the bare job key, which is an unkeyed hash and would let someone holding the same export recognise a paused job.
+- **Framing:** a mutable spool variant of the MPOS chunked framing, with 1 MiB chunks and no 32 MiB cap, written with temp + rename.
+- **Per-chunk AAD:** `"import-spool/v1" ‖ job_key (32 B) ‖ seq (u64 BE) ‖ role (1 B: item | raw) ‖ stage_nonce (16 B) ‖ file header (total length, chunk count) ‖ chunk index (u32 BE)`. The header is bound into every chunk, as in `ImmutableVaultStorage`. `stage_nonce` is random per staging run and stored in `import_jobs`.
+- **Per-file check:** each spool file's plaintext SHA-256 and length are stored in `import_staged` and checked when consumed. A mismatch or failed authentication fails closed (`E_STAGING_CORRUPT`).
+- **Reading:** spool files are read chunk by chunk.
+
+### 4.3 Catalog (`archive-index.sqlite3`, SQLCipher, schema v3)
 
 ```
-import_jobs(job_key PK, provider, importer_version, manifest_sha256, phase, item_count,
-            staged_root_sha256, published_through, created_at, completed_at, receipt_json)
-import_evidence(evidence_id PK, provider, payload_sha256, payload_bytes, member_path,
-                member_sha256, manifest_sha256, offset, length, record_index,
-                source_key NULL)            -- index of the immutable evidence objects
-import_dispositions(evidence_id, importer_version, outcome, archive_id NULL,
-                    snapshot_id NULL, reason NULL, metadata_json,
-                    PRIMARY KEY(evidence_id, importer_version))
+import_jobs(job_key PK, provider, importer_version, importer_version_number, manifest_sha256,
+            phase  -- staging | verified | complete | restage_required
+            , stage_nonce, item_count, staged_root_sha256, published_through,
+            created_at, completed_at, receipt_json)
+import_staged(job_key, seq, role, sha256, bytes, PRIMARY KEY(job_key, seq, role))
+import_intents(job_key, seq, evidence_id, payload_sha256, PRIMARY KEY(job_key, seq))
+import_evidence(evidence_id PK, payload_sha256, payload_bytes, manifest_sha256,
+                member_path, member_sha256, offset, length)
+import_dispositions(evidence_id, importer_version_number, job_key, seq, outcome, reason,
+                    archive_id, snapshot_id, record_index, source_identifier,
+                    envelope_domain, source_key, metadata_json,
+                    PRIMARY KEY(evidence_id, importer_version_number, job_key))
 import_items_done(job_key, seq, evidence_id, outcome, PRIMARY KEY(job_key, seq))
+vault_capture_origin(archive_id, snapshot_id, origin  -- live | import | migrated | unknown
+                     , importer_version_number NULL, publication_counter,
+                     PRIMARY KEY(archive_id, snapshot_id))
+import_superseded(archive_id PK, superseded_since_counter)
+catalog_counters(name PK, value)  -- 'publication'
 ```
 
-All member paths and reasons live only inside the encrypted catalog. Nothing source-controlled names a file.
+- **Migration v1→v3 and v2→v3**, in `VaultCaptureStore::open`, under the writer fence and with the vault available:
+  - backfill `vault_capture_origin` by reading each existing capture object's `capture_method` (`manual-dom` / `automatic-dom` → `live`, historical methods → `migrated`);
+  - an object that cannot be read gets `unknown`, which §6 treats like `live`, so it is never displaced;
+  - backfill `publication_counter` in existing `captured_at` order.
+- `integrity()` and the backup catalog verification cover the new tables. An older build fails closed on a v3 catalog (`InvalidIndex`); this goes in the release notes.
+- `archive_objects_present` also checks `import-raw/` and `import-evidence/`, so a lost catalog with import objects fails closed instead of creating an empty catalog.
 
-### Spool
+### 4.4 Job lock
 
-`<vault root>/import-jobs/<job_key>/` holds sealed spool files (`<seq:08>.item`, `<seq:08>.raw`), each sealed with `ImportSpool` and AAD `job_key || seq || role`. The spool is deleted when the job completes or is discarded. A spool file that fails to open, or whose plaintext hash differs from the staged root, fails closed (`E_STAGING_CORRUPT`); the owner restages from the source.
+A cross-process job lock lives **outside the whole profile**, derived exactly like the privacy lock (`vault_fence::privacy_path`, `.mp9c-<hash>.import-jobs.lock`). That keeps it out of the vault inventories and the legacy migration inventory. The existing test for the privacy-lock location is extended to cover it.
 
 ## 5. Job protocol (vault mode)
 
-Same phases and guarantees as RAW-01 §4 and its review decisions D-F01..D-F19, with these changes:
+1. **Preflight.** A disk-space check: spool plus objects need about 2–3× the raw bytes. Under the writer fence, stale `*.tmp` files left by a crash are swept from `import-raw/`, `import-evidence/`, `archive/` and the job's spool folder.
+2. **Measure, authorize, re-measure.** Unchanged (`SourceManifest`, `authorize_import_session`, the zip rules of MP-IMPORT-APP-01).
+3. **Stage.** Members are parsed through the hashing reader. Each staged item and raw payload is written to the spool (§4.2), and `import_staged` rows are committed with the item. Limits are as today.
+4. **Verify.** One transaction moves the job to `verified` with `staged_root_sha256`.
+5. **Publish, per batch of up to 64 items:**
+   1. Commit `import_intents` for the batch in one transaction.
+   2. For each item, in this order:
+      1. Take the **privacy fence** (exclusive, once per item). **Lock order: privacy → writer → SQLite.** The gate mutex is never held while waiting on a file lock and is never held across vault work.
+      2. Read the staged item; compute the candidate source key; check redaction (§7). For a removed source: write no object, record the `source-removed` disposition and the done row, and go to the next item.
+      3. Take the writer fence; check `verify_import_capability_bound` (it returns and holds nothing). Every vault primitive then re-validates the lease, so a Lock stops at the next primitive.
+      4. `ImportRaw` object (existence-first); `ImportEvidence` object (existence-first; a mismatch is `E_EVIDENCE_CONFLICT`, and with source-facts-only records it can only mean corruption).
+      5. Projection through §6, for `Conversation` items that validate.
+      6. **One catalog transaction:** the `import_evidence` row (insert or verify), the capture catalog rows, `vault_capture_origin`, the current pointer, the disposition row, the done row, the publication counter, and `published_through`.
+      7. Release the fences.
+   - A Lock, revoke or cancel may stop an item part-way. Intents plus existence-first adoption make the resume converge.
+6. **Complete.**
+   - The receipt is built from the done rows and the phase becomes `complete`.
+   - The spool folder is deleted.
+   - Then one search-index sync through `serialized_archive_index_writer` and `disclosure_fence`, as the existing sync does. A failed sync does not undo the import; it is reported and retried by the existing sync path.
+7. **Re-run of a completed job.** Return the stored receipt after checking that the objects of every done row exist (Windows has no directory fsync). `source-removed` done rows have no objects.
+8. **Restage.** `restage_required`, or a corrupt spool, triggers a new staging run:
+   - keep the done rows and intents;
+   - use a new `stage_nonce`;
+   - require the same `staged_root_sha256` before publishing continues.
+9. **Discard.** It deletes the spool and the job row. Intents and done rows stay as the record of objects already written.
 
-1. **Measure / authorize / re-measure:** unchanged (`SourceManifest`, `authorize_import_session`, zip rules from MP-IMPORT-APP-01).
-2. **Stage:** parse members through the hashing reader as today; each staged item and raw payload is sealed into the spool. Limits as today (`max_items`, staged bytes, record size).
-3. **Verify:** root hash over the staged item plaintexts; the job row moves to `verified` in one catalog transaction.
-4. **Publish item by item**, holding the vault fences in their documented order (privacy, then writer) and the import capability verified per item:
-   1. `ImportRaw` object (adopted if present and identical, `E_RAW_CORRUPT` otherwise);
-   2. `ImportEvidence` object (adopted if identical, `E_EVIDENCE_CONFLICT` otherwise);
-   3. projection through §6 for `Conversation` items that validate;
-   4. one catalog transaction: `import_evidence` row (insert or verify), `import_dispositions` row for this importer version (insert or replace), `import_items_done` row, and `published_through` every 64 items.
-5. **Complete:** receipt from the done rows, phase `complete`, spool deleted, then one search-index sync (`IndexStore::sync_vault_with_check`) under the same lease. A failed sync does not undo the import; it is reported and retried by the existing sync path.
-
-Crash and fence behaviour follow RAW-01: objects are content-addressed and adopted only when identical, catalog rows are written in one transaction after the objects exist, and a done row is the only completion point. Lock or revoke stops at the next item with `E_AUTHORIZATION`, and the spool stays sealed for resume. Cancel behaves as in MP-IMPORT-APP-01.
+**Re-entrancy rule.** While the publish path holds the privacy fence it must not call any public read, list or snapshot API, because `privacy_reader` does not refuse a thread that holds the exclusive lock and would hang. It uses only `*_under_privacy` helpers, enforced by a thread-local guard that panics in debug builds and returns an error in release builds.
 
 ## 6. Authorized historical projection (index-core)
 
-`VaultCaptureStore::save_authorized_import(&self, capability: &VerifiedImportItem, capture: Capture) -> Result<SaveReceipt>`:
+`VaultCaptureStore::save_authorized_import(&self, proof: VerifiedImportItem, capture: Capture) -> Result<SaveReceipt>` calls an internal `save_under_privacy`. That function never takes a second privacy handle.
 
-- Callable only with a proof value minted by the import job inside `gate.with_verified_import_capability_bound`, not constructible elsewhere.
-- Validation: `validate_historical_capture(capture, provider)`; `capture_method` must be `export-import` or `takeout-import`; no inline `data_url` or `asset_path`; size within `MAX_CAPTURE_BYTES`.
-- Privacy: `register_source` (namespace from the provider, kind `conversation`, external key = provider conversation id) and then `require_visible`. A source the owner has forgotten is **not** re-imported: the item becomes `rejected` with reason "source was removed by the owner"; raw and evidence follow §7.
-- Identity: the same `archive_id` and `snapshot_id` functions as live captures, so one conversation has one archive id whatever its origin.
-- **Current-revision rule** (replaces the plain "newer `captured_at` wins" for imports):
-  1. a live DOM capture (`manual-dom`, `automatic-dom`) that is current stays current;
-  2. otherwise a newer `captured_at` wins;
-  3. on equal `captured_at` between imports, the projection with the newer importer version wins (this is what makes a re-import with a better parser visible).
+- **`VerifiedImportItem`**
+  - Minted only by the job after the per-item checks of §5.
+  - Single-use: consumed by value, and neither `Clone` nor `Copy`.
+  - Bound to the lease epoch, job id, provider, `evidence_id` and the staged (`archive_id`, `snapshot_id`).
+  - `save_authorized_import` re-validates the lease, recomputes the ids with the **shared** identity functions exported from archive-core (one implementation for both stores), and takes the provider from the proof.
+- **Validation.**
+  - `validate_historical_capture(capture, proof.provider)`.
+  - `capture_method` is `export-import` or `takeout-import`.
+  - No inline `data_url` or `asset_path`.
+  - At most `MAX_CAPTURE_BYTES`.
+- **Privacy.** `register_source` is called only after the redaction check of §5 has passed. `MemoryDenied` is mapped to the `source-removed` outcome.
+- **Current-revision rule** (RAW-01 D-F02 kept). It also applies when the snapshot already exists:
+  1. If the current snapshot's origin is `live` or `unknown`, it stays current.
+  2. Otherwise the projection **published last** becomes current. The total order is the publication counter, then seq, then `snapshot_id`.
+
+  So re-importing an older export makes it current again. This is the owner's choice of order, it is said in plain words in the Review step, and older revisions stay selectable.
+- **Superseded conversations.** A newer importer can map the same evidence to a different `archive_id`, for example when an id derivation changes.
+  - The old `archive_id` is marked in `import_superseded` when no other effective disposition or live capture points at it.
+  - It is unmarked when new support arrives: a later disposition or a live capture.
+  - Superseded conversations are hidden from lists, never deleted.
 
 ## 7. Privacy, forget and disclosure (MP-9C)
 
-- Every projected conversation is a registered source. Raw-only and rejected items carry `source_key` when the record names a provider conversation id, and `NULL` otherwise (for example an unparseable record).
-- Raw evidence and evidence records are not shown by any reader today. Any future reader must check `require_visible` for the evidence's `source_key`.
-- Forget preview (`source_forget::impact`) must count the import evidence linked to a source. Logical forget hides projections and blocks re-import. Physical erasure of raw objects stays with MP-9C2 and is not claimed here.
-- Evidence with `source_key NULL` cannot be forgotten per source. It is listed in the residual risks and covered by whole-vault deletion.
+- **Source registration.** A source is registered for **every** record that names a provider id, including raw-only and rejected records, so all of them can be forgotten. Gemini `-occN` and duplicate ChatGPT ids are separate source keys.
+- **Removed sources.** Before any object write, the item's source key is checked against redaction under the privacy fence (§5.5.2). A removed source gets **no** raw or evidence object, only a content-free `source-removed` disposition.
+- **Forget hooks between crates.**
+  - `source_forget` preview and confirm, in state-core, take an optional callback that runs **inside** their own privacy lock.
+  - index-core supplies a callback that counts import evidence and dispositions by source key. The count is bound into the preview hash, so an import between preview and confirm invalidates the preview, and the confirm path re-counts under the same lock.
+  - After the tombstone commit, index-core deletes every import spool and marks active jobs `restage_required`. This step is best-effort: a failure is logged as content-free and retried on the next job start.
+- **Disclosure.** Import evidence is not shown by any reader today. A future reader must check `require_visible` for every source key of the evidence (§3 union).
+- **Not claimed.** Physical erasure of raw objects (MP-9C2). Evidence that names no provider id cannot be forgotten per source.
 
-## 8. Native picker G6 (src-tauri)
+## 8. Backups and restore
 
-- Dependency: `tauri-plugin-dialog`, pinned to an exact version compatible with `tauri = "=2.12.3"`. Lockfile and license review are part of the PR.
-- **The webview gets no dialog permission.** The plugin is initialized, but the app capability files grant none of its JS commands. The dialog is opened from Rust only, inside one new command.
-- `pick_import_source { provider, mode: "zip" | "folder", multiple: bool }`:
-  - requires an unlocked owner session (`begin_unlocked`) and refuses while an import is running;
-  - opens the native dialog (zip filter for `zip` mode; at most 8 files when `multiple`, for the Claude split export);
-  - validates each path (absolute, local, not UNC or a device namespace, no link or reparse point in the chain, regular `.zip` file or directory) and mints one grant per path with the existing `grant_selection`;
-  - returns `{ selections: [{ selection, label }] }`, where `label` is the file or folder **name** only, for display.
-- Cancelling the dialog returns an empty list. The paths themselves never reach the webview or any log.
-- **Size and memory:** measure the release `mind-place.exe` size and idle working set before and after the dependency, plus the working set while the dialog is open, and report all three in the PR (owner condition).
+- **Inventories.** Online backup, portable backup, restore and `verify_coherent_snapshot` / `verify_exact_object_tree` include `import-raw/` and `import-evidence/`. Version the backup format, and an older build refuses the newer format.
+- **Expected object sets come from the catalog.**
+  - Objects named by **done** rows (outcome other than `source-removed`) are **required**.
+  - Objects named **only by intents** are **allowed but optional**. A crash between an intent and its object write can never break a backup.
+  - Any other object, or a stale temporary file, is still refused; the preflight sweep (§5.1) removes temporaries first.
+- **Spool and lock.** The spool folder is excluded from backups. A restored job in `staging` or `verified` becomes `restage_required`. The job lock is outside the profile (§4.4).
 
-## 9. Command routing (src-tauri)
+## 9. Native picker G6 (src-tauri)
 
-`inspect_import_source` and `start_import` take the vault when `owner_vault(&state)` is present; otherwise they use the legacy plaintext job (deprecated, unchanged). Encrypted vaults are no longer refused. All other rules from MP-IMPORT-APP-01 stay: one import or inspection at a time, credential re-authentication, count-only progress, cancel, the token check, and no MCP or extension reachability.
+- **Dependency.** `tauri-plugin-dialog`, pinned to an exact version compatible with `tauri = "=2.12.3"`. The PR includes a lockfile, license and supply-chain note.
+- **No webview permission.**
+  - The plugin is initialized, but no capability grants any of its commands. `capabilities/default.json` stays `["core:default"]`.
+  - `verify:repo` gains an **exact allowlist** check over every capability file and over inline `app.security.capabilities` in `tauri.conf.json` and `tauri.windows.conf.json`.
+  - A runtime test asserts that `plugin:dialog|open` from the webview is refused.
+  - The plugin's JS `open`, which widens fs and asset scopes, is never permitted.
+- **Command `pick_import_source { provider, mode: "zip" | "folder", multiple }`:**
+  - **Preconditions.** Requires an unlocked owner session. It holds a one-dialog-at-a-time slot and refuses while an import or inspection is running.
+  - **Dialog.** Opened with the Rust `FileDialogBuilder` on a worker thread (not the main thread). `multiple` applies to `zip` mode only.
+  - **After the dialog returns:**
+    - re-validate the lease and refuse if the epoch changed, so a Lock while the dialog was open mints nothing;
+    - refuse more than 8 files, since the dialog cannot cap the count;
+    - validate each path: absolute, local, not UNC or a device namespace, not a mapped network drive (`GetDriveTypeW == DRIVE_REMOTE`), no link or reparse point in the chain, a regular `.zip` file or a directory. OneDrive files stay reparse points even when downloaded, so they are refused with plain EN/ID copy telling the owner to copy the export to a local folder;
+    - mint grants with `grant_selection`, bound to the lease epoch. The grant cap rises from 4 to 8.
+  - **Returns** `{ selections: [{ selection, label }] }`, where `label` is the file or folder **name only**. A cancelled dialog returns an empty list. No path reaches the webview or a log.
+- **Measurements (owner condition).**
+  - Release `mind-place.exe` size, before and after the dependency.
+  - Idle working set, before and after.
+  - Working set while the dialog is open.
 
-## 10. UI (after PR #215; not in the backend PR)
+## 10. Command routing and batch authorization
 
-- **Placement:** Archive > Import dialog (placement matrix row 22, wireframe v1). The steps follow UI-PRINCIPLES §5 (Add): **Choose** (provider, then the native picker), **Review** (counts from `inspect_import_source`: files, conversations found, and plain words for what will be kept as evidence only), **Progress** (counts only, with Cancel), then a plain result.
-- **Claude split export:** the Choose step accepts several zips and imports them one after another. Plain copy explains that conversations and projects come as separate files.
-- All copy goes through i18n (EN and ID together), and no paths, hashes or codes appear in default views. A design gap ledger with screenshots is required, as for every UI PR.
+- **Routing.** `inspect_import_source` and `start_import` use the vault when `owner_vault(&state)` is present; otherwise the legacy job (deprecated, unchanged). All other rules of MP-IMPORT-APP-01 stay: one job or inspection at a time, count-only progress, cancel, token check, and no MCP or extension reachability.
+- **Batch (Claude split export).**
+  - One provider per selection.
+  - **Authorization:** one re-authentication mints one capability per selected zip. Each is bound to its own freshly measured manifest and shares the gate's TTL (1 h) from minting. The credential is not kept after minting.
+  - **Execution:** parts run one after another, one job each. A failed part does not undo the others.
+  - **Expiry:** a part whose capability expired before it ran is reported as "needs confirmation again" and is not started.
+  - **Result:** reported per part.
 
-## 11. Threat model additions
+## 11. UI (after PR #215; separate PR)
+
+- **Placement.** Archive > Import dialog (placement matrix row 22, wireframe v1).
+- **Steps** (UI-PRINCIPLES §5, Add):
+  - **Choose:** provider, then the native picker; several zips for Claude.
+  - **Review:** counts from `inspect_import_source`, plain words for what is kept as evidence only, and a note that importing an older export makes it the current version of those conversations.
+  - **Progress:** counts only, Cancel.
+  - **Result:** per part.
+- **Copy and evidence.** EN and ID together. No paths, hashes or codes in default views. OneDrive and network-drive refusals in plain words. Design gap ledger with screenshots.
+
+## 12. Threat model additions
 
 | # | Threat | Defense | Residual |
 | --- | --- | --- | --- |
-| V1 | Plaintext at rest in a vault | Spool and all objects are AEAD; catalog is SQLCipher | Process memory holds plaintext while parsing (as for live capture) |
-| V2 | Webview obtains a dialog or a path primitive | No plugin permission in any capability; one backend command; grants are opaque, short-lived, capped and forgotten on Lock | A compromised renderer can still ask the owner to pick a file through the native dialog |
-| V3 | Import resurrects a forgotten source | `require_visible` before projection; rejected with a generic reason | Raw objects of a forgotten source stay until MP-9C2 physical erasure |
-| V4 | Cross-vault linkability of identical exports | Keyed storage names and keyed content commitments | Sizes of objects are visible on disk |
-| V5 | Parser change silently rewrites history | Evidence immutable; projections are new revisions; old revisions are kept | Owner sees the newer parse as current (by design, §6) |
-| V6 | Lock during import | Lease checked by every vault primitive and per spool write; the import stops `E_AUTHORIZATION`; spool stays sealed | An item may stop part-way; intents make resume converge (§17 P0-1, R1-2) |
+| V1 | Plaintext at rest in a vault | Spool and objects are AEAD; catalog is SQLCipher; stale temporaries are ciphertext and swept | Process memory holds plaintext while parsing, as for live capture |
+| V2 | Webview gets a dialog or a path primitive | Exact capability allowlist; Rust-only dialog; opaque, epoch-bound, capped grants | A compromised renderer can ask the owner to pick a file |
+| V3 | Import resurrects or re-writes a removed source | Redaction check before any object write; `source-removed` outcome | Objects written before the forget stay until MP-9C2 |
+| V4 | Cross-vault linkability | Keyed storage names and commitments; spool folder name keyed | Object sizes visible on disk |
+| V5 | Parser change silently rewrites history | Immutable evidence and revisions; append-only dispositions; older revisions selectable | Newest published import is current by design |
+| V6 | Lock, revoke or cancel during an import | Every primitive re-validates the lease; gate mutex never held across vault work | An item may stop part-way; intents make resume converge |
+| V7 | Hostile export names someone else's conversation id | Never displaces a live capture | It can become current over earlier imported revisions of that id (stated) |
 
-## 12. Limits and performance
+## 13. Limits and performance
 
-The record and object limits are both 64 MiB. Expected volume is that of the owner's real exports: ChatGPT 2,729 records (about 250 MB raw), Gemini 4,112 cards (about 25 MB), Claude 244. Each record costs two AEAD objects with fsync plus one catalog transaction. A benchmark on the owner's real ChatGPT export, through the vault harness (§14), is required before the PR leaves draft. If needed, catalog commits can be batched without changing the done-row rule.
+- **Limits.** Record and object limits are 64 MiB. Spool chunking removes the 32 MiB seal cap.
+- **Expected volume** (the owner's real exports): ChatGPT 2,729 records (about 250 MB), Gemini 4,112 cards (about 25 MB), Claude 244 records.
+- **Cost per item:** two fsynced objects plus one catalog transaction. Intents add one transaction per batch of 64.
+- **Benchmarks before the implementation PR leaves draft:**
+  - the owner's real ChatGPT export through the vault harness;
+  - a synthetic 64 MiB record;
+  - a 40 MiB item.
 
-## 13. Test plan
+## 14. Test plan
 
-- **Policy:**
-  - evidence bytes identical across two importer versions;
-  - a newer version creates new dispositions and a new current revision;
-  - a live capture stays current;
-  - older revisions remain readable.
-- **Vault job:**
-  - no plaintext file under the vault root at any fault hook (scan the tree);
-  - spool tamper → `E_STAGING_CORRUPT`;
-  - crash after the raw object, after evidence, after the projection, and between checkpoints → resume converges;
-  - lock and revoke mid-job;
-  - cancel;
-  - idempotent re-run;
-  - re-import from a different export reuses raw objects and creates new evidence.
-- **Privacy:**
-  - a forgotten source is not re-imported;
-  - forget impact counts import evidence;
-  - an object written in one vault cannot be found from another vault's names.
-- **Picker:**
-  - no dialog permission in any capability file (repo contract check);
-  - path validation (UNC, device, link, wrong extension);
-  - grant cap, expiry and Lock;
-  - label carries no directory part.
-- **Routing:** vault present → vault job; legacy → legacy job; neither → existing error.
+- **Policy**
+  - Evidence bytes are identical across importer versions, including a `record_index` shift.
+  - A newer version appends dispositions and becomes current.
+  - Live and `unknown` origins stay current.
+  - Re-projecting an older identical snapshot follows the rule.
+  - Older revisions stay readable.
+- **Schema**
+  - v1→v3 and v2→v3 with the origin backfill (live captures stay protected).
+  - Older build on a v3 catalog fails closed.
+  - Lost catalog with only import objects present.
+- **Job**
+  - No plaintext anywhere: scan the vault root, the app data folder and `%TEMP%` at every fault hook.
+  - Spool tamper or swap → `E_STAGING_CORRUPT`.
+  - Crash after the intent, after raw, after evidence, after the projection, and between batches → resume converges.
+  - Lock, revoke and cancel during an item; the app stays lockable (no deadlock), and Lock plus forget run concurrently with a publish.
+  - Restage after a partial publish.
+  - Discard after a partial publish.
+  - Completed re-run with a missing object.
+  - Disk preflight.
+  - Size boundaries: 32–64 MiB raw, a 40 MiB item.
+- **Privacy**
+  - A removed source writes no object.
+  - `MemoryDenied` mapping.
+  - Forget preview is invalidated by a concurrent import.
+  - Forget while a job is paused deletes the spool and marks the job for restage.
+  - Raw-only sources can be forgotten.
+- **Backup**
+  - Backup and restore after an import, with a spool present, and after a crash that left intent-only objects (must pass).
+  - Unknown objects are still refused.
+  - Restored job becomes `restage_required`.
+- **Picker**
+  - ACL allowlist check and runtime refusal.
+  - Lock during the dialog.
+  - 9 files refused.
+  - Network drive, reparse point, UNC, wrong extension.
+  - Labels hold names only.
+  - One dialog at a time.
+- **Concurrency**
+  - MCP and UI reads during an import.
+  - A second app instance (job lock).
+  - The re-entrancy guard.
 - **Fixtures:** all three providers through the vault job on the committed sanitized fixtures.
 
-## 14. Qualification
+## 15. Qualification
 
-- **Harness:** `import_trio_local --vault` creates a disposable **encrypted** vault in the run directory and runs the same checks (counts, idempotency, raw hash equality through vault reads) on the owner's real exports. Windows x64 only; one run per provider and per Claude part.
-- **In-app run:** after the UI lands, the owner imports from the app on Windows: picker, review, progress, cancel, lock mid-import, and the result visible in Archive. This is the WP01 part of the WP10 batched runbook.
+- **Harness.** `import_trio_local --vault` creates a disposable **encrypted** vault in the run directory. It runs the same checks (counts, idempotency, raw equality through vault reads) on the owner's real exports, once per provider and per Claude part, on Windows x64.
+- **In-app run, after the UI.** Picker, review, progress, cancel, lock mid-import, and the result visible in Archive. This is the WP01 part of the WP10 batched runbook.
 
-## 15. Not claimed / residual risks
+## 16. Residual risks
 
-1. Physical erasure of imported raw objects (MP-9C2).
-2. Assets inside exports (images, files) are still measured but not ingested.
-3. A folder that holds the zipped parts of a Claude split export is not one source. The owner picks the zips (multi-select) or an extracted folder.
-4. Evidence without a provider conversation id cannot be forgotten per source.
-5. Windows crash durability (directory fsync) is not claimed, as in RAW-01.
-6. The legacy plaintext import path stays as it is: deprecated, and unreachable on new installations.
+1. Physical erasure of import objects (MP-9C2).
+2. Export assets (images, files) are measured but not ingested.
+3. A folder of still-zipped Claude parts is not one source; the owner multi-selects the zips or picks an extracted folder.
+4. Evidence without a provider id cannot be forgotten per source.
+5. Windows crash durability (directory fsync) is not claimed; a completed re-run checks that objects exist.
+6. Legacy plaintext imports carried into the vault by the legacy migration stay opaque archive objects (not deduplicated, not forgettable per record).
+7. Re-importing an older export makes it current (owner's ordering, said in the UI).
+8. A hostile export can become current for a conversation id over earlier imported revisions (never over a live capture).
 
-## 16. Questions for the owner
+## 17. Owner questions
 
-1. Current revision: a live capture stays current; otherwise the projection published last becomes current (RAW-01 D-F02, kept), so a re-import with a newer importer shows the newer parse. Older revisions stay selectable as a way back. **Recommended: yes.** (Replaces the earlier rule; see §17 R1-4.)
-2. Allow multi-select of up to 8 zips of one provider in one picker call, imported one job per zip under one re-authentication. **Recommended: yes.** (Conditions in §17 R2-picker.)
+1. Current revision = live capture stays, otherwise last published import (§6). **Adopted as recommended**; the owner may object before the implementation PR leaves draft.
+2. Multi-select of up to 8 zips of one provider, one job per zip, one re-authentication (§9, §10). **Adopted as recommended**, same condition.
 
-## 17. Security review round 1 (independent reviewer, read-only, advisory) — decisions
+## 18. Review log
 
-Verdict at `14ddbd7`: CHANGES-REQUESTED, with 1 P0 and 6 P1. **Where this section differs from §§2–16, this section wins.**
+### Round 1 — Claude Sonnet 5.5 High, at `14ddbd7`: CHANGES-REQUESTED (1 P0, 6 P1)
 
-| Finding | Decision |
+| Finding | Where it is resolved |
 | --- | --- |
-| **P0-1** Vault writes inside `with_verified_import_capability_bound` deadlock the gate: it holds the non-reentrant gate mutex while the action runs, and every vault primitive calls `validate_lease`. Lock would then hang, and a redaction holding the privacy lock deadlocks against it | Per item: (1) take the **privacy fence** exclusively, once, then the writer fence; (2) verify the import capability with `verify_import_capability_bound` (a check that returns, holding nothing); (3) do every vault write **outside** any gate closure. Each primitive re-validates the lease, so a Lock stops at the next primitive. **Lock order:** privacy → writer → SQLite; the gate mutex is only ever taken briefly inside primitives and never held while waiting on a file lock. `save_authorized_import` uses an internal `save_under_privacy` (no second privacy handle; that would self-deadlock). Fences are released before the index sync, which takes `privacy_reader`. **V6 reworded:** a Lock may stop an item part-way; intents (R1-2) make the resume converge |
-| **R1-1** New object folders make every online and portable backup fail; lost-catalog detection looks only at `archive/` | `import-raw/` and `import-evidence/` join the inventories of online backup, portable backup, restore and `verify_coherent_snapshot`. The expected storage-name sets are derived from the catalog (§4 tables plus intents). The spool folder is **excluded** from backups; a restored job in `staging` or `verified` is marked restage-required. `archive_objects_present` also checks the import categories, so a lost catalog with import objects fails closed (`InvalidIndex`) instead of creating an empty catalog |
-| **R1-2** A crash, cancel or discard can leave objects with no catalog row, which then breaks backups | Before writing an item's objects, commit an **intent** row `import_intents(job_key, seq, evidence_id, payload_sha256)`. Backup verification expects objects named by done rows **or** intents. Objects are immutable and never deleted; an intent whose item never completed stays as the record of its objects, and the next import of the same bytes adopts them. Discard keeps intents. Tested with crashes at every step |
-| **R1-3** `CryptoVault::seal` is capped at 32 MiB, but staged raw payloads reach 64 MiB and items about 40 MiB; the AAD encoding was ambiguous; one root hash cannot catch a swapped file | The spool uses the **chunked MPOS framing** (a mutable spool variant of `ImmutableVaultStorage` with per-chunk AAD), so there is no 32 MiB cap. AAD = `"import-spool/v1" ‖ job_key (32 B) ‖ seq (u64 BE) ‖ role (1 B) ‖ stage_nonce (16 B random, stored in import_jobs) ‖ chunk index`. Each staged file's plaintext SHA-256 is stored in a catalog row `import_staged(job_key, seq, role, sha256, bytes)` and checked when the file is consumed (`E_STAGING_CORRUPT`) |
-| **R1-4** The current-revision rule went back on RAW-01 D-F02 and was not deterministic (`captured_at` = create time or fallback `now`; no per-snapshot importer version; no ordering of version strings; the "snapshot exists" path flips current unconditionally) | **Rule:** (1) a live DOM capture that is current stays current; (2) otherwise the projection **published last** becomes current, with the total order: catalog publication counter, then seq, then snapshot_id. The catalog stores per snapshot its origin (`live`, `import`, `migrated`) and a **numeric** importer version (`IMPORTER_VERSION_NUMBER: u32`, bumped with `IMPORTER_VERSION`); migrated or unversioned records sort as oldest. The same rule applies on the "snapshot already exists" path. Older revisions stay readable and selectable, so a bad newer parse can be undone by choosing an older revision (UI later) |
-| **R1-5** Fields in the evidence record are still parser output (`record_index`, `source_identifier`, `envelope_domain`, `source_key`), so a re-import with a newer parser would still conflict | The immutable evidence record holds **source facts only**: manifest SHA-256, member path, member SHA-256, offset, length, payload SHA-256, payload length. `evidence_id` is unchanged (it already uses only these). `record_index`, `source_identifier`, `envelope_domain`, `source_key` and `metadata_json` move to the versioned disposition. Forget uses the union of source keys over all versions. **This supersedes RAW-01 D-F01 for the vault path**; the legacy plaintext path is not changed |
-| **R1-6** Re-import writes the raw bytes of a forgotten source to disk again before the visibility check; `register_source` on a redacted source fails hard (`MemoryDenied`) and would block resume forever | Under the privacy fence and **before any object is written**, the staged source key is checked for redaction. For a removed source nothing is written: no raw object, no evidence, only a content-free disposition "source removed by the owner". The check runs before `register_source`, and `MemoryDenied` maps to the same outcome. A redaction commit deletes every import spool (ciphertext, temporary) and marks active jobs restage-required |
-| P2 Stale duplicate conversation when a newer parse changes the conversation id | When a newer version maps evidence to a different `archive_id`, the old archive id is marked `superseded` in the catalog when no other evidence or live capture supports it. Superseded conversations are hidden from lists, not deleted |
-| P2 Projection and disposition in separate transactions | The capture catalog rows, the current pointer, the disposition, the done row and the intent clean-up commit in **one** `archive-index.sqlite3` transaction |
-| P2 Catalog migration | Forward v1→v3 and v2→v3 in `ensure_schema`; `integrity()` and `verify_backup_catalog` extended; an older build fails closed (`InvalidIndex`) on a v3 catalog (stated in release notes) |
-| P2 Forget across databases | The import evidence count for a source is computed in index-core and bound into the forget preview hash, so an import between preview and confirm invalidates the preview. A source is registered for **every** record that names an id (raw-only and rejected too), so it can be forgotten. Gemini `-occN` and duplicate ChatGPT ids are separate source keys (stated) |
-| P2 Job folder linkable | The spool folder is named `storage_name(ImportSpool, job_key)`, never the bare job key |
-| P2 Proof value | `VerifiedImportItem` is single-use (consumed by value, neither `Clone` nor `Copy`), bound to lease epoch, job id, provider, evidence id and the staged (archive_id, snapshot_id). `save_authorized_import` re-validates the lease, recomputes the ids, and takes the provider from the proof, never from the capture |
-| P2 Picker | Grant cap raised from 4 to 8 for one batch; grants are bound to the lease epoch and re-validated after the dialog returns, so a Lock while the dialog is open mints nothing. One dialog at a time (a slot). `check_path` also refuses mapped network drives (`DRIVE_REMOTE`) and cloud placeholders that are not local. Only the Rust `FileDialogBuilder` is used, off the main thread; the plugin's JS `open` (which widens fs and asset scopes) is never permitted |
-| P2 Tauri ACL check | `verify:repo` gains an **exact allowlist** check of every capability, including inline `app.security.capabilities` in `tauri.conf.json` and `tauri.windows.conf.json` (today only `core:default`). A runtime test asserts that `plugin:dialog\|open` from the webview is refused |
-| P2 Cross-process job lock | A job lock file outside the vault root (app data folder), so backup inventories are unaffected |
-| P2 Index sync | Through `serialized_archive_index_writer` and `disclosure_fence`, as the existing sync does |
-| P3 Cost of deduplicated raw | An existence check (read and compare) runs before encrypting a full temporary copy |
-| P3 Memory and disk | The spool is read chunk by chunk; a disk-space preflight (spool plus objects ≈ 2–3× the raw size) runs before staging; a synthetic 64 MiB-record benchmark joins the real-export benchmark |
-| P3 Windows durability | A completed-job re-run verifies that the objects of every done row are present (as legacy `verify_published`) |
-| P3 Dispositions | Append-only (one row per evidence, version and job), with the latest per version as the effective row; no history is lost |
-| P3 Identity functions | One shared `archive_id` / `snapshot_identity` function exported from archive-core and used by both stores |
-| P3 Residual risks added | RAW-01 imports carried into the vault by the legacy migration stay opaque archive objects (not deduplicated, not forgettable per record). A hostile export can name any conversation id and become current over earlier imported revisions (never over a live capture) |
-| Test plan additions | Lock and forget during publish (the app stays lockable); backup and restore after an import, with a spool present and after a crash with orphans; schema upgrade and downgrade; lost catalog with import objects; size boundaries (32–64 MiB raw, 40 MiB item); `record_index` shift between versions; current-revision cases (equal create time, Gemini fallback time, migrated captures, older snapshot re-projected); forget while a job is paused, preview staleness, no raw for a removed source; picker (Lock during the dialog, 8 selections, network drive, ACL runtime test); MCP and UI reads during an import; a second app instance; plaintext scan of the vault root, the app data folder and `%TEMP%` |
-| Owner Q2 conditions | One re-authentication mints one capability per selected zip, each bound to its own measured manifest; the credential is not kept between jobs. Each part is its own job: a failed part does not undo the others and is reported per part. One provider per selection |
+| P0-1: vault writes inside `with_verified_import_capability_bound` would deadlock the gate | §5.5 lock order, §6 `save_under_privacy`, V6 |
+| R1-1: backups fail on new folders; lost-catalog detection | §8, §4.3 |
+| R1-2: orphan objects after a crash | §5.5.1 intents, §8 optional intent objects |
+| R1-3: 32 MiB seal cap; AAD; per-file hashes | §4.2 |
+| R1-4: current-revision rule reversed D-F02 and was not deterministic | §6, §4.3 counter and origin |
+| R1-5: evidence still held parser output | §3 |
+| R1-6: removed source rewritten before the visibility check | §5.5.2, §7 |
+| P2/P3 items: superseded conversations, single transaction, migration, cross-database forget, keyed spool name, proof value, picker, ACL check, job lock, index sync, existence-first writes, memory and disk, Windows re-check, append-only dispositions, shared identity functions, residual risks | §§3–10, §13, §16 |
+
+### Round 2 — Claude Opus 5.5 High, at `1763c17`: CHANGES-REQUESTED (2 P1, 4 P2, 10 P3)
+
+Comment: https://github.com/KaisAbiyyi/mind-place/pull/227#issuecomment-7255642134
+
+| Finding | Where it is resolved |
+| --- | --- |
+| P1: intent-only objects would still break the exact-tree backup check | §8: done-row objects required, intent-only objects optional |
+| P1: origin of pre-upgrade rows unknown; live captures could be displaced | §4.3 backfill in `open` with the vault; `unknown` treated as live (§6) |
+| P2: job lock inside the profile breaks the legacy migration inventory | §4.4: outside the profile, derived like the privacy lock |
+| P2: stale `*.tmp` files from a crash rejected by the exact-tree check | §5.1 sweep, §8 |
+| P2: cross-crate forget hooks, TOCTOU | §7: callback inside state-core's lock, re-count on confirm, post-commit spool clean-up |
+| P2: `privacy_reader` re-entrancy hang | §5 re-entrancy rule and guard |
+| P3-1: body contradicted the decisions | This revision folds every decision into §§3–10 |
+| P3-2: spool header binding | §4.2 AAD |
+| P3-3: `source-removed` rows have no objects | §5.7, §8 |
+| P3-4: cancel or revoke mid-item | §5.5, V6 |
+| P3-5: picker count, zip-only multi, OneDrive | §9 |
+| P3-6: shared TTL for a batch | §10 |
+| P3-7: intent batching | §5.5.1, §13 |
+| P3-8: older export becomes current | §6, §11, §16 |
+| P3-9: superseded schema and undo | §4.3, §6 |
+| P3-10: restage after a partial publish | §5.8 |
