@@ -5,6 +5,7 @@ pub mod vault_first_run;
 pub mod vault_fs;
 pub mod vault_import_auth;
 pub mod vault_migration;
+pub mod vault_spool;
 pub mod vault_storage;
 
 pub use vault_import_auth::{ImportAuthorizationCapability, OwnerReauthentication};

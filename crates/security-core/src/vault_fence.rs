@@ -130,6 +130,47 @@ impl VaultWriterFence {
 }
 
 fn privacy_path(vault_root: &Path) -> Result<PathBuf> {
+    coordination_path(vault_root, "privacy.lock", PRIVACY_LOCK_NAME)
+}
+
+/// Sibling sentinel name of the cross-process import job lock for a vault
+/// root that is not the fixed app child (tests, explicit owner roots).
+pub const IMPORT_JOBS_LOCK_NAME: &str = ".vault-import-jobs.lock";
+
+/// Path of the cross-process import job lock (MP-R1-WP01 phase 2, §4.4).
+/// Derived exactly like the privacy lock: for the fixed app child it lives
+/// outside the ENTIRE profile (`.mp9c-<hash>.import-jobs.lock`), so it is in
+/// neither the vault inventories nor the strict legacy migration inventory.
+/// Creates nothing on disk.
+pub fn import_jobs_lock_path(vault_root: &Path) -> Result<PathBuf> {
+    coordination_path(vault_root, "import-jobs.lock", IMPORT_JOBS_LOCK_NAME)
+}
+
+/// Exclusive cross-process import job lock. One import job per vault at a
+/// time, across app instances. Never held across a wait: a second instance
+/// gets `None` instead of blocking. Contains no authority or user data.
+pub struct ImportJobsLock {
+    _file: File,
+}
+
+impl ImportJobsLock {
+    pub fn try_acquire(vault_root: &Path) -> Result<Option<Self>> {
+        let path = import_jobs_lock_path(vault_root)?;
+        let parent = path.parent().ok_or(SecurityError::InvalidConfig)?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(SecurityError::InvalidConfig)?;
+        let file = open_lock(parent, name)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
+            Err(error) => Err(SecurityError::Io(error)),
+        }
+    }
+}
+
+fn coordination_path(vault_root: &Path, app_child_suffix: &str, sibling: &str) -> Result<PathBuf> {
     for ancestor in vault_root.ancestors() {
         if !ancestor.as_os_str().is_empty() {
             crate::validate_path(ancestor)?;
@@ -157,9 +198,9 @@ fn privacy_path(vault_root: &Path) -> Result<PathBuf> {
         // Never delete/adopt an old in-profile sentinel or relax an inventory.
         let outside = parent.parent().ok_or(SecurityError::InvalidConfig)?;
         let identity = Sha256::digest(root.as_os_str().as_encoded_bytes());
-        return Ok(outside.join(format!(".mp9c-{identity:x}.privacy.lock")));
+        return Ok(outside.join(format!(".mp9c-{identity:x}.{app_child_suffix}")));
     }
-    Ok(parent.join(PRIVACY_LOCK_NAME))
+    Ok(parent.join(sibling))
 }
 
 /// Returns the lock path coordinating privacy-deletion fences for `vault_root`
@@ -283,6 +324,22 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let read = VaultWriterFence::privacy_reader(&root).unwrap();
         drop(read);
+        // MP-R1-WP01 phase 2 §4.4: the import job lock is derived exactly like
+        // the privacy lock, so it also stays outside the whole profile.
+        let jobs = ImportJobsLock::try_acquire(&root).unwrap().unwrap();
+        let jobs_path = import_jobs_lock_path(&root).unwrap();
+        let privacy = privacy_lock_path(&root).unwrap();
+        assert!(!jobs_path.starts_with(&legacy));
+        assert!(!privacy.starts_with(&legacy));
+        assert_eq!(jobs_path.parent(), privacy.parent());
+        assert_ne!(jobs_path, privacy);
+        let jobs_name = jobs_path.file_name().unwrap().to_str().unwrap();
+        assert!(jobs_name.starts_with(".mp9c-") && jobs_name.ends_with(".import-jobs.lock"));
+        assert!(jobs_path.is_file());
+        // A second instance does not block; it is told the lock is taken.
+        assert!(ImportJobsLock::try_acquire(&root).unwrap().is_none());
+        drop(jobs);
+        assert!(ImportJobsLock::try_acquire(&root).unwrap().is_some());
         let recovery = LegacyMigrationPreflight::recovery_authorization_root(&legacy, &root);
         let mut after: Vec<_> = fs::read_dir(&legacy)
             .unwrap()
@@ -317,6 +374,13 @@ mod tests {
         let inner = VaultWriterFence::privacy_reader(&root.join(".")).unwrap();
         assert_eq!(outer.path, inner.path);
         assert!(!outer.path.starts_with(root.parent().unwrap()));
+        assert_eq!(
+            import_jobs_lock_path(&root).unwrap(),
+            import_jobs_lock_path(&root.join(".")).unwrap()
+        );
+        assert!(!import_jobs_lock_path(&root)
+            .unwrap()
+            .starts_with(root.parent().unwrap()));
         let competing = OpenOptions::new()
             .read(true)
             .write(true)
@@ -398,6 +462,31 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn import_jobs_lock_of_an_explicit_root_is_a_sibling_sentinel() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("vault");
+        fs::create_dir(&root).unwrap();
+        let path = import_jobs_lock_path(&root).unwrap();
+        assert_eq!(
+            path,
+            home.path()
+                .canonicalize()
+                .unwrap()
+                .join(IMPORT_JOBS_LOCK_NAME)
+        );
+        assert!(!path.exists(), "deriving the path creates nothing");
+        let held = ImportJobsLock::try_acquire(&root).unwrap().unwrap();
+        assert!(ImportJobsLock::try_acquire(&root).unwrap().is_none());
+        // Independent of the privacy and writer fences.
+        let _privacy = VaultWriterFence::privacy(&root).unwrap();
+        let _writer = VaultWriterFence::writer(&root).unwrap();
+        drop(held);
+        assert!(ImportJobsLock::try_acquire(&root).unwrap().is_some());
+        fs::write(&path, b"tampered").unwrap();
+        assert!(ImportJobsLock::try_acquire(&root).is_err());
     }
 
     #[test]

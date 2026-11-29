@@ -85,12 +85,19 @@ pub struct CryptoVault {
     vault_id: [u8; 16],
     dek: Zeroizing<[u8; 32]>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContentKind {
     Archive,
     DocumentObject,
     Backup,
     MigrationJournal,
+    /// Immutable exact source bytes of one provider-export record (MP-R1-WP01 phase 2).
+    ImportRaw,
+    /// Immutable source-facts-only evidence record of one provider-export record.
+    ImportEvidence,
+    /// Mutable, ciphertext-only import staging spool. Used for keyed folder naming and AAD
+    /// separation only; never admitted to the immutable object namespace.
+    ImportSpool,
 }
 impl ContentKind {
     pub(crate) fn label(self) -> &'static [u8] {
@@ -99,6 +106,9 @@ impl ContentKind {
             Self::DocumentObject => b"document-object",
             Self::Backup => b"portable-backup",
             Self::MigrationJournal => b"migration-journal/v2",
+            Self::ImportRaw => b"import-raw/v1",
+            Self::ImportEvidence => b"import-evidence/v1",
+            Self::ImportSpool => b"import-spool/v1",
         }
     }
 }
