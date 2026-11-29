@@ -1904,12 +1904,32 @@ impl Stager<'_> {
             return Err(coded("E_SOURCE_LIMIT", "A staged import item is too large"));
         }
         self.sink.stage(self.seq, &envelope.payload_bytes, &bytes)?;
-        self.root.update(Sha256::digest(&bytes));
+        self.root.update(staged_item_root_digest(&staged, &bytes)?);
         self.request
             .progress
             .checkpoint(ImportPoint::Staged { seq: self.seq })?;
         self.seq += 1;
         Ok(())
+    }
+}
+
+/// Computes an item's contribution to `staged_root_sha256`.
+///
+/// Mirrors `identity::snapshot_identity`: observation `captured_at` (which falls
+/// back to `now_utc()` when an export omits conversation timestamps) is cleared
+/// before hashing so restaging an unchanged source reproduces the same root.
+fn staged_item_root_digest(staged: &StagedItem, raw_item_json: &[u8]) -> Result<[u8; 32]> {
+    match &staged.disposition {
+        StagedDisposition::Projected { .. } => {
+            let mut normalized = staged.clone();
+            if let StagedDisposition::Projected { capture, .. } = &mut normalized.disposition {
+                capture.captured_at.clear();
+            }
+            Ok(Sha256::digest(serde_json::to_vec(&normalized)?).into())
+        }
+        StagedDisposition::RawOnly { .. } | StagedDisposition::Rejected { .. } => {
+            Ok(Sha256::digest(raw_item_json).into())
+        }
     }
 }
 
@@ -2113,7 +2133,8 @@ fn verify_staged_root(job_dir: &Path, state: &JobState) -> Result<()> {
             MAX_ITEM_JSON_BYTES,
         )
         .map_err(|_| coded("E_STAGING_CORRUPT", "A staged import item is missing"))?;
-        root.update(Sha256::digest(&bytes));
+        let item = StagedItem::from_json(&bytes)?;
+        root.update(staged_item_root_digest(&item, &bytes)?);
     }
     root.update(state.item_count.to_be_bytes());
     if Some(hex(&root.finalize())) != state.staged_root_sha256 {

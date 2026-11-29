@@ -56,21 +56,32 @@ for (const [label, cfg] of [['src-tauri/tauri.conf.json', tauri], ['src-tauri/ta
 }
 const capabilitiesDir = path.join(root, 'src-tauri/capabilities');
 if (!fs.existsSync(capabilitiesDir)) throw new Error('Missing src-tauri/capabilities directory');
-const capFiles = fs.readdirSync(capabilitiesDir, { withFileTypes: true })
-  .filter((entry) => entry.name.endsWith('.json'))
-  .map((entry) => entry.name)
-  .sort();
-if (!capFiles.includes('default.json')) throw new Error('Missing src-tauri/capabilities/default.json');
-for (const file of capFiles) {
-  const full = path.join(capabilitiesDir, file);
-  const lstat = fs.lstatSync(full);
-  if (!lstat.isFile() || lstat.isSymbolicLink()) {
-    throw new Error(`Capability entry must be a regular file: ${file}`);
+function collectCapabilityFiles(dir, prefix = '') {
+  const files = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    const lstat = fs.lstatSync(full);
+    if (lstat.isSymbolicLink()) {
+      throw new Error(`Capability entry must not be a symlink: ${rel}`);
+    }
+    if (lstat.isDirectory()) {
+      files.push(...collectCapabilityFiles(full, rel));
+    } else if (lstat.isFile()) {
+      files.push(rel);
+    } else {
+      throw new Error(`Capability entry must be a regular file or directory: ${rel}`);
+    }
   }
-  const cap = JSON.parse(fs.readFileSync(full, 'utf8'));
-  if (!Array.isArray(cap.permissions) || JSON.stringify(cap.permissions) !== JSON.stringify(['core:default'])) {
-    throw new Error(`Capability allowlist violation in src-tauri/capabilities/${file}: expected ["core:default"]`);
-  }
+  return files;
+}
+const capFiles = collectCapabilityFiles(capabilitiesDir).sort();
+if (JSON.stringify(capFiles) !== JSON.stringify(['default.json'])) {
+  throw new Error(`src-tauri/capabilities must contain only default.json; found: ${capFiles.join(', ') || '(none)'}`);
+}
+const cap = JSON.parse(fs.readFileSync(path.join(capabilitiesDir, 'default.json'), 'utf8'));
+if (!Array.isArray(cap.permissions) || JSON.stringify(cap.permissions) !== JSON.stringify(['core:default'])) {
+  throw new Error('Capability allowlist violation in src-tauri/capabilities/default.json: expected ["core:default"]');
 }
 
 const tracked = spawnSync('git', ['ls-files'], { cwd: root, encoding: 'utf8', windowsHide: true });

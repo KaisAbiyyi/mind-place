@@ -1440,3 +1440,65 @@ fn backup_allows_intent_only_crash_states_and_refuses_unknown_or_temp_objects() 
     )
     .is_err());
 }
+
+#[test]
+fn restage_after_backup_with_missing_provider_timestamps_converges() {
+    let fx = Fx::new();
+    let timeless_json = serde_json::to_vec(&serde_json::json!([{
+        "id": A,
+        "title": "Timeless Export Conversation",
+        "current_node": "n2",
+        "mapping": {
+            "n1": {
+                "id": "n1",
+                "parent": null,
+                "children": ["n2"],
+                "message": {
+                    "id": "m1",
+                    "author": {"role": "user"},
+                    "content": {"content_type": "text", "parts": ["timeless prompt"]}
+                }
+            },
+            "n2": {
+                "id": "n2",
+                "parent": "n1",
+                "children": [],
+                "message": {
+                    "id": "m2",
+                    "author": {"role": "assistant"},
+                    "content": {"content_type": "text", "parts": ["timeless reply"]}
+                }
+            }
+        }
+    }]))
+    .unwrap();
+    let dir = fx.source("timeless-export", &[("conversations.json", &timeless_json)]);
+    let cap = fx.authorize("chatgpt", &dir);
+    assert!(fx
+        .run_with("chatgpt", &dir, &cap, &crash_at(ImportPoint::Verified), 1)
+        .is_err());
+
+    let vault =
+        CryptoVault::restore_with_recovery(&fx.gate, fx.lease(), &fx.manifest, &fx.recovery)
+            .unwrap();
+    let backup = fx.home.path().join("timeless-backup");
+    VaultOnlineBackup::create(&fx.gate, fx.lease(), &vault, &fx.root(), &backup, 1).unwrap();
+    let restored_root = fx.home.path().join("timeless-restored");
+    VaultOnlineBackup::restore(&fx.gate, fx.lease(), &backup, &restored_root, &fx.recovery)
+        .unwrap();
+
+    // Advance wall-clock time past sub-millisecond granularity before restaging.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let vault2 =
+        CryptoVault::restore_with_recovery(&fx.gate, fx.lease(), &fx.manifest, &fx.recovery)
+            .unwrap();
+    let restored = VaultCaptureStore::open(&restored_root, vault2, &fx.gate, fx.lease()).unwrap();
+    let members = Fx::members("chatgpt", &dir);
+    let source = SourceImportRequest::new(&fx.gate, fx.lease(), &cap, &members);
+    let mut req = VaultImportRequest::new(source);
+    req.disk_space_factor = 1;
+    let resumed = restored.import_authorized_source(&req).unwrap();
+    assert!(!resumed.already_complete);
+    assert_eq!(resumed.projected, 1);
+    assert!(restored.read(&archive_id("chatgpt", A), None).is_ok());
+}

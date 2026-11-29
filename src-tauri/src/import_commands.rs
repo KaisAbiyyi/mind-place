@@ -625,13 +625,17 @@ pub(crate) struct StartRequest<'a> {
     pub members: Option<&'a [String]>,
 }
 
-/// Re-authenticates, re-measures, authorizes and runs one import. The capability is revoked
-/// whatever the outcome.
+fn take_zeroizing_bytes(credential: &mut Zeroizing<String>) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(std::mem::take(&mut **credential).into_bytes())
+}
+
+/// Re-authenticates, re-measures, authorizes and runs one import. The credential is dropped
+/// immediately after minting the capability, and the capability is revoked whatever the outcome.
 pub(crate) fn run_import(
     store: &ArchiveStore,
     gate: &SecurityGate,
     lease: UnlockLease,
-    credential: &[u8],
+    credential: Zeroizing<Vec<u8>>,
     request: StartRequest<'_>,
     sink: &dyn Fn(ProgressEvent),
     cancel: &AtomicBool,
@@ -653,7 +657,7 @@ fn run_import_with_ttl(
     store: &ArchiveStore,
     gate: &SecurityGate,
     lease: UnlockLease,
-    credential: &[u8],
+    credential: Zeroizing<Vec<u8>>,
     request: StartRequest<'_>,
     sink: &dyn Fn(ProgressEvent),
     cancel: &AtomicBool,
@@ -662,7 +666,7 @@ fn run_import_with_ttl(
     check_provider(request.provider)?;
     let path = check_path(request.path)?;
     // Verify the owner before reading the source again (fail fast, same backoff as unlock).
-    gate.verify_owner_credential(credential)
+    gate.verify_owner_credential(credential.as_slice())
         .map_err(security_error)?;
     let manifest = measure(&path, gate, lease, cancel)?;
     if manifest.sha256_hex() != request.source_token {
@@ -675,13 +679,15 @@ fn run_import_with_ttl(
     let capability = gate
         .authorize_import_session(
             lease,
-            credential,
+            credential.as_slice(),
             request.provider,
             &path,
             *manifest.sha256(),
             ttl,
         )
         .map_err(security_error)?;
+    // Credential is never kept after minting the capability (§10).
+    drop(credential);
     // Revoked when this function returns or unwinds.
     let _revoke = RevokeOnDrop {
         gate,
@@ -736,7 +742,17 @@ fn map_vault_import_result(
                 coded("E_AUTHORIZATION", "The owner session was locked")
             }
         }
-        IndexError::Archive(archive) => archive_error(archive),
+        IndexError::Archive(archive) => {
+            let message = archive_error(archive);
+            if message.starts_with("E_AUTHORIZATION") && gate.validate_lease(lease).is_ok() {
+                coded(
+                    "E_IMPORT_AUTH_EXPIRED",
+                    "The import authorization ended before the job finished; needs confirmation again to continue",
+                )
+            } else {
+                message
+            }
+        }
         _ => coded("E_STORAGE_IO", "Encrypted archive storage could not be updated"),
     })
 }
@@ -802,7 +818,7 @@ pub(crate) fn run_vault_import_with_ttl(
     index_write_gate: &Mutex<()>,
     gate: &SecurityGate,
     lease: UnlockLease,
-    credential: &[u8],
+    credential: Zeroizing<Vec<u8>>,
     request: StartRequest<'_>,
     sink: &dyn Fn(ProgressEvent),
     cancel: &AtomicBool,
@@ -810,7 +826,7 @@ pub(crate) fn run_vault_import_with_ttl(
 ) -> Result<VaultImportReceipt, String> {
     check_provider(request.provider)?;
     let path = check_path(request.path)?;
-    gate.verify_owner_credential(credential)
+    gate.verify_owner_credential(credential.as_slice())
         .map_err(security_error)?;
     let manifest = measure(&path, gate, lease, cancel)?;
     if manifest.sha256_hex() != request.source_token {
@@ -823,13 +839,15 @@ pub(crate) fn run_vault_import_with_ttl(
     let capability = gate
         .authorize_import_session(
             lease,
-            credential,
+            credential.as_slice(),
             request.provider,
             &path,
             *manifest.sha256(),
             ttl,
         )
         .map_err(security_error)?;
+    // Credential is never kept after minting the capability (§10).
+    drop(credential);
     let _revoke = RevokeOnDrop {
         gate,
         job_id: capability.job_id(),
@@ -1133,10 +1151,10 @@ pub(super) async fn pick_import_source(
     mode: String,
     multiple: bool,
 ) -> Result<PickImportResponse, String> {
+    let lease = begin_unlocked(&state)?;
     check_provider(&provider)?;
     check_pick_mode(&mode, multiple)?;
     ensure_import_store_ready(&state)?;
-    let lease = begin_unlocked(&state)?;
     let dialog_guard = claim_dialog_slot(&state.picking_dialog, &state.running_import)?;
     let security = state.security.clone();
     let response = tauri::async_runtime::spawn_blocking(move || {
@@ -1203,8 +1221,8 @@ pub(super) async fn inspect_import_source(
     provider: String,
     selection: String,
 ) -> Result<SourceInspection, String> {
-    ensure_import_store_ready(&state)?;
     let lease = begin_unlocked(&state)?;
+    ensure_import_store_ready(&state)?;
     let path = resolve_selection(&selection, lease.epoch())?;
     let (guard, cancel) = claim_operation_slot(&state.picking_dialog, &state.running_import)?;
     let security = state.security.clone();
@@ -1229,12 +1247,14 @@ pub(super) async fn start_import(
     credential: String,
     members: Option<Vec<String>>,
 ) -> Result<ImportCommandReceipt, String> {
-    let credential = Zeroizing::new(credential);
-    let target = resolve_target(&state)?;
+    let mut credential = Zeroizing::new(credential);
     let lease = begin_unlocked(&state)?;
+    let target = resolve_target(&state)?;
     let path = resolve_selection(&selection, lease.epoch())?;
     let (guard, cancel) = claim_operation_slot(&state.picking_dialog, &state.running_import)?;
     let security = state.security.clone();
+    let credential_bytes = take_zeroizing_bytes(&mut credential);
+    drop(credential);
     let receipt = tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
         let sink = |event: ProgressEvent| {
@@ -1255,7 +1275,7 @@ pub(super) async fn start_import(
                 &index_write_gate,
                 &security,
                 lease,
-                credential.as_bytes(),
+                credential_bytes,
                 req,
                 &sink,
                 &cancel,
@@ -1266,7 +1286,7 @@ pub(super) async fn start_import(
                 &store,
                 &security,
                 lease,
-                credential.as_bytes(),
+                credential_bytes,
                 req,
                 &sink,
                 &cancel,
@@ -1291,6 +1311,7 @@ pub(super) async fn start_import_batch(
     credential: String,
 ) -> Result<Vec<BatchPartResult>, String> {
     let credential = Zeroizing::new(credential);
+    let lease = begin_unlocked(&state)?;
     check_provider(&provider)?;
     if parts.is_empty() {
         return Err(coded(
@@ -1305,7 +1326,6 @@ pub(super) async fn start_import_batch(
         ));
     }
     let target = resolve_target(&state)?;
-    let lease = begin_unlocked(&state)?;
     let mut seen = HashSet::new();
     let mut resolved = Vec::with_capacity(parts.len());
     for part in parts {
@@ -1511,7 +1531,7 @@ mod tests {
                 &self.store,
                 &self.gate,
                 self.gate.require_unlocked().unwrap(),
-                credential,
+                Zeroizing::new(credential.to_vec()),
                 StartRequest {
                     provider: "chatgpt",
                     path,
@@ -1574,7 +1594,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -1597,7 +1617,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -1614,7 +1634,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -1634,7 +1654,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -1672,7 +1692,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -1851,7 +1871,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             fx.gate.require_unlocked().unwrap(),
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -1895,7 +1915,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             fx.gate.require_unlocked().unwrap(),
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -1938,7 +1958,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             fx.gate.require_unlocked().unwrap(),
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -1970,7 +1990,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -1990,7 +2010,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -2430,7 +2450,7 @@ mod tests {
             &write_gate,
             &security,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: zip1.to_str().unwrap(),
@@ -2624,6 +2644,64 @@ mod tests {
             .unwrap_or("")
             .to_lowercase()
             .contains("needs confirmation again"));
+
+        // 4. Mid-job capability expiry INSIDE VaultCaptureStore publication returns
+        // E_IMPORT_AUTH_EXPIRED ("needs confirmation again") and resumes cleanly on rerun.
+        let mid_zip = home.path().join("mid-vault-expire.zip");
+        std::fs::write(&mid_zip, zip(&[("conversations.json", &export(4))])).unwrap();
+        let mid_insp = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "chatgpt",
+            mid_zip.to_str().unwrap(),
+        )
+        .unwrap();
+        let mid_err = run_vault_import_with_ttl(
+            &vault,
+            &write_gate,
+            &security,
+            lease,
+            Zeroizing::new(CRED.to_vec()),
+            StartRequest {
+                provider: "chatgpt",
+                path: mid_zip.to_str().unwrap(),
+                source_token: &mid_insp.source_token,
+                members: None,
+            },
+            &|event| {
+                if event.phase == "publishing" && event.done == 0 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            },
+            &AtomicBool::new(false),
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(
+            mid_err.starts_with("E_IMPORT_AUTH_EXPIRED"),
+            "expected E_IMPORT_AUTH_EXPIRED, got {mid_err}"
+        );
+        assert!(mid_err.to_lowercase().contains("needs confirmation again"));
+        let mid_resumed = run_vault_import_with_ttl(
+            &vault,
+            &write_gate,
+            &security,
+            lease,
+            Zeroizing::new(CRED.to_vec()),
+            StartRequest {
+                provider: "chatgpt",
+                path: mid_zip.to_str().unwrap(),
+                source_token: &mid_insp.source_token,
+                members: None,
+            },
+            &|_| {},
+            &AtomicBool::new(false),
+            CAPABILITY_TTL,
+        )
+        .unwrap();
+        assert!(mid_resumed.resumed);
+        assert_eq!(mid_resumed.projected, 4);
         assert!(VaultManifest::read(&vault_root).is_ok());
     }
 }

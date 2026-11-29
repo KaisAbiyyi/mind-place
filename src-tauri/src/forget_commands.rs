@@ -75,12 +75,50 @@ pub(crate) struct Hooks {
     pub before_commit: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
+fn sanitized_state_detail(error: &StateError) -> &'static str {
+    match error {
+        StateError::DocumentDenied => "document authority denied",
+        StateError::MemoryDenied => "source is redacted",
+        StateError::ObjectCorrupt => "document object integrity failure",
+        StateError::DocumentLimit => "document resource limit exceeded",
+        StateError::DocumentChanged => "document changed during reading",
+        StateError::Io(_) => "authoritative state storage I/O failed",
+        StateError::Sql(_) => "authoritative state database failed",
+        StateError::UnsafePath => "unsafe state path",
+        StateError::ForeignDatabase => "refusing to adopt foreign SQLite file",
+        StateError::FutureSchema(_) => "unsupported future state schema",
+        StateError::Corrupt => "invalid authoritative state or migration checksum",
+        StateError::Busy => "another state operation is running",
+        StateError::SqliteTooOld => "bundled SQLite version is below the supported floor",
+        StateError::InvalidValue => "invalid durable identifier or value",
+        StateError::VaultRequired => "source redaction requires the encrypted vault",
+        StateError::RevisionConflict => "curated revision conflict",
+        StateError::CuratedLimit => "curated record limit exceeded",
+        StateError::MigrationRequired { .. } => {
+            "encrypted authoritative state schema requires explicit migration"
+        }
+    }
+}
+
 fn state_error(error: StateError) -> String {
-    format!("{}:{}", error.code(), error)
+    format!("{}:{}", error.code(), sanitized_state_detail(&error))
 }
 
 fn index_error(error: IndexError) -> String {
-    format!("{}:{}", error.code(), error)
+    let detail = match &error {
+        IndexError::Io(_) => "encrypted archive storage I/O failed",
+        IndexError::Sql(_) => "encrypted archive catalog failed",
+        IndexError::Archive(_) => "encrypted archive operation failed",
+        IndexError::State(state) => sanitized_state_detail(state),
+        IndexError::UnsafePath => "unsafe index path",
+        IndexError::ForeignDatabase => "not a Mind Place derived index",
+        IndexError::InvalidIndex => "unknown or damaged derived index",
+        IndexError::InvalidEvidence => "archive integrity mismatch",
+        IndexError::Revoked => "operation cancelled by security boundary",
+        IndexError::InvalidQuery => "invalid query",
+        IndexError::StaleGeneration => "stale derived generation",
+    };
+    format!("{}:{}", error.code(), detail)
 }
 
 fn intents_lock(
@@ -937,5 +975,26 @@ mod tests {
         let resumed = r.vault.import_authorized_source(&resume_req).unwrap();
         assert!(!resumed.already_complete);
         assert!(tracked.0.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn state_and_index_errors_omit_os_paths_and_sqlite_diagnostics() {
+        let io_err = StateError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "C:\\Users\\secret-owner\\vault\\state.sqlite3: access denied",
+        ));
+        let formatted_state = state_error(io_err);
+        assert!(formatted_state.starts_with("MP_STATE_IO:"));
+        assert!(!formatted_state.contains("secret-owner"));
+        assert!(!formatted_state.contains("state.sqlite3"));
+
+        let sql_err = IndexError::Sql(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(14),
+            Some("unable to open C:\\Users\\secret-owner\\vault\\archive.sqlite3".into()),
+        ));
+        let formatted_index = index_error(sql_err);
+        assert!(formatted_index.starts_with("MP_INDEX_SQL:"));
+        assert!(!formatted_index.contains("secret-owner"));
+        assert!(!formatted_index.contains("archive.sqlite3"));
     }
 }

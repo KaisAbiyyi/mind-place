@@ -107,7 +107,7 @@ fn refuse_legacy_with_redactions(state_path: &Path) -> Result<(), String> {
     }
     let redacted = StateStore::open(state_path)
         .and_then(|authority| authority.has_source_redactions())
-        .map_err(|error| format!("{}:{}", error.code(), error))?;
+        .map_err(|error| format!("{}:legacy privacy policy unavailable", error.code()))?;
     if redacted {
         return Err(
             "MP_PRIVACY_REQUIRES_VAULT:legacy archive unavailable while a source is redacted"

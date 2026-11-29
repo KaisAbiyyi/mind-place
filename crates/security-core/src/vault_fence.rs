@@ -16,7 +16,13 @@ use std::{
     io::ErrorKind,
     marker::PhantomData,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
+
+type SharedWriterSlot = Arc<Mutex<Option<(usize, File)>>>;
+
+static HELD_SHARED_WRITERS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<Option<(usize, File)>>>>>> =
+    OnceLock::new();
 
 thread_local! {
     /// Privacy disclosure fences held by THIS thread, per lock file. A
@@ -72,20 +78,97 @@ pub const WRITER_LOCK_NAME: &str = ".vault-writer.lock";
 pub const PRIVACY_LOCK_NAME: &str = ".vault-privacy.lock";
 
 pub struct VaultWriterFence {
-    _file: File,
+    _exclusive: Option<File>,
+    shared: Option<SharedWriterSlot>,
+}
+
+impl Drop for VaultWriterFence {
+    fn drop(&mut self) {
+        let Some(slot) = self.shared.take() else {
+            return;
+        };
+        let released = {
+            let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+            match held.as_mut() {
+                Some((count, _)) if *count > 1 => {
+                    *count -= 1;
+                    None
+                }
+                Some(_) => held.take(),
+                None => None,
+            }
+        };
+        drop(released);
+    }
+}
+
+fn validate_writer_lock_target(vault_root: &Path) -> Result<PathBuf> {
+    for ancestor in vault_root.ancestors() {
+        if !ancestor.as_os_str().is_empty() {
+            crate::validate_path(ancestor)?;
+        }
+    }
+    if !vault_root.is_dir() {
+        return Err(SecurityError::InvalidConfig);
+    }
+    let path = vault_root.join(WRITER_LOCK_NAME);
+    crate::validate_path(&path)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() != 0 {
+                return Err(SecurityError::InvalidConfig);
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(SecurityError::Io(error)),
+    }
+    Ok(fs::canonicalize(vault_root)?.join(WRITER_LOCK_NAME))
 }
 
 impl VaultWriterFence {
+    /// Shared writer fence (`WRITER_LOCK_NAME`).
+    ///
+    /// Re-entrant within the same process: while any shared writer lock for a
+    /// vault root is held in this process, nested acquisitions reuse that held
+    /// OS handle instead of issuing a second `lock_shared` request (which on
+    /// Windows would queue behind a concurrent exclusive `snapshot` lock and
+    /// deadlock the thread trying to release the outer writer fence).
     pub fn writer(vault_root: &Path) -> Result<Self> {
-        let file = open_lock(vault_root, WRITER_LOCK_NAME)?;
-        FileExt::lock_shared(&file)?;
-        Ok(Self { _file: file })
+        let key = validate_writer_lock_target(vault_root)?;
+        let slot = {
+            let map = HELD_SHARED_WRITERS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                map.retain(|_, weak| weak.strong_count() > 0);
+                let created = Arc::new(Mutex::new(None));
+                map.insert(key, Arc::downgrade(&created));
+                created
+            }
+        };
+        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((count, _)) = held.as_mut() {
+            *count += 1;
+        } else {
+            let file = open_lock(vault_root, WRITER_LOCK_NAME)?;
+            FileExt::lock_shared(&file)?;
+            *held = Some((1, file));
+        }
+        drop(held);
+        Ok(Self {
+            _exclusive: None,
+            shared: Some(slot),
+        })
     }
 
     pub fn snapshot(vault_root: &Path) -> Result<Self> {
         let file = open_lock(vault_root, WRITER_LOCK_NAME)?;
         FileExt::lock_exclusive(&file)?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _exclusive: Some(file),
+            shared: None,
+        })
     }
 
     /// Shared disclosure fence. A source-redaction commit holds the matching
@@ -125,7 +208,10 @@ impl VaultWriterFence {
         }
         let file = privacy_file(vault_root)?;
         FileExt::lock_exclusive(&file)?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _exclusive: Some(file),
+            shared: None,
+        })
     }
 }
 
@@ -617,6 +703,34 @@ mod tests {
         fs::write(&lock, b"tampered").unwrap();
         assert!(VaultWriterFence::writer(home.path()).is_err());
         assert!(VaultWriterFence::snapshot(home.path()).is_err());
+    }
+
+    #[test]
+    fn nested_writer_does_not_deadlock_behind_concurrent_snapshot() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let home = tempfile::tempdir().unwrap();
+        let outer = VaultWriterFence::writer(home.path()).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let snap_root = home.path().to_path_buf();
+        let snapshot_thread = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _snap = VaultWriterFence::snapshot(&snap_root).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Give the snapshot thread time to queue its exclusive OS lock on Windows.
+        thread::sleep(Duration::from_millis(120));
+        assert!(done_rx.try_recv().is_err());
+
+        // Re-acquiring the writer fence on this process must not queue behind snapshot.
+        let inner = VaultWriterFence::writer(home.path()).unwrap();
+        assert!(done_rx.try_recv().is_err());
+        drop(inner);
+        assert!(done_rx.try_recv().is_err());
+        drop(outer);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        snapshot_thread.join().unwrap();
     }
 
     #[cfg(unix)]
