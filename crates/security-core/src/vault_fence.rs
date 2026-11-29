@@ -308,6 +308,26 @@ fn open_lock(vault_root: &Path, name: &str) -> Result<File> {
 mod tests {
     use super::*;
 
+    /// Releasing the import job lock must free it. On Linux `flock` belongs to
+    /// the open file description, and a child process spawned by a concurrent
+    /// test in this binary (`app_child_privacy_reader_excludes_a_separate_process`)
+    /// holds a duplicate of every descriptor between fork and exec, where
+    /// close-on-exec drops it. A released lock can therefore look held for that
+    /// short window. Retry for a bounded time; a lock that is really kept fails.
+    fn reacquire_after_release(root: &Path) -> ImportJobsLock {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(lock) = ImportJobsLock::try_acquire(root).unwrap() {
+                return lock;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a released import job lock was never freed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn app_child_disclosure_does_not_change_the_strict_legacy_inventory() {
         use crate::vault_migration::LegacyMigrationPreflight;
@@ -339,7 +359,7 @@ mod tests {
         // A second instance does not block; it is told the lock is taken.
         assert!(ImportJobsLock::try_acquire(&root).unwrap().is_none());
         drop(jobs);
-        assert!(ImportJobsLock::try_acquire(&root).unwrap().is_some());
+        drop(reacquire_after_release(&root));
         let recovery = LegacyMigrationPreflight::recovery_authorization_root(&legacy, &root);
         let mut after: Vec<_> = fs::read_dir(&legacy)
             .unwrap()
@@ -484,7 +504,7 @@ mod tests {
         let _privacy = VaultWriterFence::privacy(&root).unwrap();
         let _writer = VaultWriterFence::writer(&root).unwrap();
         drop(held);
-        assert!(ImportJobsLock::try_acquire(&root).unwrap().is_some());
+        drop(reacquire_after_release(&root));
         fs::write(&path, b"tampered").unwrap();
         assert!(ImportJobsLock::try_acquire(&root).is_err());
     }
