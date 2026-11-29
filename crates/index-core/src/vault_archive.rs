@@ -3,19 +3,18 @@
 //! native-host IPC and derived search indexing are fully ported and qualified.
 use crate::{documents::DocumentIndex, IndexError, IndexStore, Result};
 use mind_place_archive::{
-    markdown, validate_capture, validate_historical_capture, validate_live_capture,
-    validate_stored_capture, AssetResult, Capture, Conversation, ConversationSummary, ExportResult,
-    SaveReceipt, SnapshotSummary, MAX_CAPTURE_BYTES,
+    archive_id, markdown, snapshot_identity, validate_capture, validate_historical_capture,
+    validate_live_capture, validate_stored_capture, AssetResult, Capture, Conversation,
+    ConversationSummary, ExportResult, SaveReceipt, SnapshotSummary, MAX_CAPTURE_BYTES,
 };
 use mind_place_security::{
     vault::{ContentKind, CryptoVault},
     vault_fence::VaultWriterFence,
-    vault_storage::ImmutableVaultStorage,
+    vault_storage::{ImmutableVaultStorage, IMPORT_EVIDENCE_DIR, IMPORT_RAW_DIR},
     SecurityError, SecurityGate, UnlockLease,
 };
 use mind_place_state::{canonical_source_id, CipherKey, SourceDescriptor, SourceKey, StateStore};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use sha2::{Digest, Sha256};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::{
     fs,
     ops::{Deref, DerefMut},
@@ -25,7 +24,10 @@ use std::{
 use zeroize::Zeroize;
 
 const APPLICATION_ID: i64 = 0x4d505641; // MPVA (never legacy MPIX).
-const SCHEMA_VERSION: i64 = 2;
+/// v3 (MP-R1-WP01 phase 2, design §4.3): vault import tables, capture origin
+/// and the publication counter. Older builds refuse a v3 catalog
+/// (`InvalidIndex`): they accept only their own exact version.
+const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = "
 CREATE TABLE vault_captures(
     archive_id TEXT NOT NULL,
@@ -48,6 +50,138 @@ CREATE TABLE vault_current_snapshots(
     snapshot_id TEXT NOT NULL
 );
 ";
+
+/// Tables added by schema v3. Kept separate so the v2 -> v3 migration creates
+/// exactly what a fresh v3 catalog contains.
+const SCHEMA_V3_TABLES: &str = "
+CREATE TABLE import_jobs(
+    job_key TEXT NOT NULL PRIMARY KEY CHECK(length(job_key)=64),
+    provider TEXT NOT NULL,
+    importer_version TEXT NOT NULL,
+    importer_version_number INTEGER NOT NULL CHECK(importer_version_number>0),
+    manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),
+    phase TEXT NOT NULL
+        CHECK(phase IN ('staging','verified','complete','restage_required')),
+    stage_nonce BLOB NOT NULL CHECK(typeof(stage_nonce)='blob' AND length(stage_nonce)=16),
+    item_count INTEGER NOT NULL DEFAULT 0 CHECK(item_count>=0),
+    staged_root_sha256 TEXT CHECK(staged_root_sha256 IS NULL OR length(staged_root_sha256)=64),
+    published_through INTEGER CHECK(published_through IS NULL OR published_through>=0),
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    receipt_json TEXT,
+    CHECK(phase<>'complete' OR (completed_at IS NOT NULL AND receipt_json IS NOT NULL))
+);
+CREATE TABLE import_staged(
+    job_key TEXT NOT NULL,
+    seq INTEGER NOT NULL CHECK(seq>=0),
+    role TEXT NOT NULL CHECK(role IN ('item','raw')),
+    sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+    bytes INTEGER NOT NULL CHECK(bytes>=0),
+    PRIMARY KEY(job_key,seq,role)
+);
+CREATE TABLE import_intents(
+    job_key TEXT NOT NULL,
+    seq INTEGER NOT NULL CHECK(seq>=0),
+    evidence_id TEXT NOT NULL CHECK(length(evidence_id)=64),
+    payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256)=64),
+    PRIMARY KEY(job_key,seq)
+);
+CREATE TABLE import_evidence(
+    evidence_id TEXT NOT NULL PRIMARY KEY CHECK(length(evidence_id)=64),
+    payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256)=64),
+    payload_bytes INTEGER NOT NULL CHECK(payload_bytes>=0),
+    manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64),
+    member_path TEXT NOT NULL,
+    member_sha256 TEXT NOT NULL CHECK(length(member_sha256)=64),
+    offset INTEGER NOT NULL CHECK(offset>=0),
+    length INTEGER NOT NULL CHECK(length>=0)
+);
+CREATE TABLE import_dispositions(
+    evidence_id TEXT NOT NULL CHECK(length(evidence_id)=64),
+    importer_version_number INTEGER NOT NULL CHECK(importer_version_number>0),
+    job_key TEXT NOT NULL,
+    seq INTEGER NOT NULL CHECK(seq>=0),
+    outcome TEXT NOT NULL
+        CHECK(outcome IN ('projected','raw-only','rejected','source-removed')),
+    reason TEXT,
+    archive_id TEXT,
+    snapshot_id TEXT,
+    record_index INTEGER,
+    source_identifier TEXT,
+    envelope_domain TEXT,
+    source_key TEXT,
+    metadata_json TEXT,
+    PRIMARY KEY(evidence_id,importer_version_number,job_key),
+    CHECK(CASE WHEN outcome='projected'
+               THEN archive_id IS NOT NULL AND snapshot_id IS NOT NULL
+               ELSE archive_id IS NULL AND snapshot_id IS NULL END),
+    CHECK(outcome<>'source-removed' OR metadata_json IS NULL)
+);
+CREATE INDEX import_dispositions_source ON import_dispositions(source_key);
+CREATE INDEX import_dispositions_archive ON import_dispositions(archive_id);
+CREATE TABLE import_items_done(
+    job_key TEXT NOT NULL,
+    seq INTEGER NOT NULL CHECK(seq>=0),
+    evidence_id TEXT NOT NULL CHECK(length(evidence_id)=64),
+    outcome TEXT NOT NULL
+        CHECK(outcome IN ('projected','raw-only','rejected','source-removed')),
+    PRIMARY KEY(job_key,seq)
+);
+CREATE TABLE vault_capture_origin(
+    archive_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK(origin IN ('live','import','migrated','unknown')),
+    importer_version_number INTEGER,
+    publication_counter INTEGER NOT NULL UNIQUE CHECK(publication_counter>0),
+    PRIMARY KEY(archive_id,snapshot_id),
+    CHECK((origin='import') = (importer_version_number IS NOT NULL))
+);
+CREATE TABLE import_superseded(
+    archive_id TEXT NOT NULL PRIMARY KEY,
+    superseded_since_counter INTEGER NOT NULL CHECK(superseded_since_counter>0)
+);
+CREATE TABLE catalog_counters(
+    name TEXT NOT NULL PRIMARY KEY CHECK(name IN ('publication')),
+    value INTEGER NOT NULL CHECK(value>=0)
+);
+";
+
+/// Where an archived snapshot came from (design §4.3, §6). `Unknown` (an
+/// object that could not be read during the v3 migration) is protected like
+/// `Live`: it is never displaced as the current revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureOrigin {
+    Live,
+    // Constructed by the vault import publication path (phase 2, milestone 2).
+    #[allow(dead_code)]
+    Import,
+    Migrated,
+    Unknown,
+}
+
+impl CaptureOrigin {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Import => "import",
+            Self::Migrated => "migrated",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Origin implied by a stored capture's `capture_method`: DOM captures are
+    /// live, the historical methods were carried in by migration, anything
+    /// else is unknown (and therefore protected like live).
+    pub(crate) fn from_capture_method(method: &str) -> Self {
+        match method {
+            "manual-dom" | "automatic-dom" => Self::Live,
+            "export-import" | "takeout-import" | "legacy-import" | "generic-import" => {
+                Self::Migrated
+            }
+            _ => Self::Unknown,
+        }
+    }
+}
 
 pub struct VaultCaptureStore {
     root: PathBuf,
@@ -110,10 +244,43 @@ impl VaultCaptureStore {
             let _fence =
                 VaultWriterFence::writer(&store.root).map_err(|_| IndexError::InvalidEvidence)?;
             let mut db = store.connection()?;
-            Self::ensure_schema(&mut db, &store.root)?;
+            let storage = store.storage()?;
+            // v1/v2 -> v3 backfills each capture's origin from its own
+            // authenticated object, with the vault available (design §4.3).
+            let mut origin_of = |archive_id: &str, snapshot_id: &str| {
+                Self::stored_origin(&storage, gate, lease, archive_id, snapshot_id)
+            };
+            Self::ensure_schema(&mut db, &store.root, &mut origin_of)?;
             Self::integrity(&db)?;
         }
         Ok(store)
+    }
+
+    /// Origin of an existing capture object for the v3 backfill. A Lock
+    /// aborts the migration (nothing is committed); any other failure to
+    /// read or parse the object records `Unknown`, which is never displaced.
+    fn stored_origin(
+        storage: &ImmutableVaultStorage<'_>,
+        gate: &SecurityGate,
+        lease: UnlockLease,
+        archive_id: &str,
+        snapshot_id: &str,
+    ) -> Result<CaptureOrigin> {
+        #[derive(serde::Deserialize)]
+        struct Method {
+            capture_method: String,
+        }
+        let identity = Self::identity(archive_id, snapshot_id);
+        let origin = match storage.read(gate, lease, ContentKind::Archive, identity.as_bytes()) {
+            Ok(bytes) => serde_json::from_slice::<Method>(&bytes)
+                .map(|stored| CaptureOrigin::from_capture_method(&stored.capture_method))
+                .unwrap_or(CaptureOrigin::Unknown),
+            Err(SecurityError::Locked) => return Err(IndexError::Revoked),
+            Err(_) => CaptureOrigin::Unknown,
+        };
+        gate.validate_lease(lease)
+            .map_err(|_| IndexError::Revoked)?;
+        Ok(origin)
     }
 
     /// All desktop readers/writers must use vault-derived keys. A legacy
@@ -184,8 +351,21 @@ impl VaultCaptureStore {
         self.root.join("archive-index.sqlite3")
     }
 
+    /// Whether any catalog-described immutable object exists: captures in
+    /// `archive/`, or vault import objects in `import-raw/` and
+    /// `import-evidence/`. A lost catalog with any of them fails closed
+    /// instead of silently creating an empty catalog.
     pub(crate) fn archive_objects_present(root: &Path) -> Result<bool> {
-        let archive = root.join("archive");
+        for category in ["archive", IMPORT_RAW_DIR, IMPORT_EVIDENCE_DIR] {
+            if Self::category_objects_present(&root.join(category))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn category_objects_present(archive: &Path) -> Result<bool> {
+        let archive = archive.to_owned();
         let metadata = match fs::symlink_metadata(&archive) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -229,43 +409,126 @@ impl VaultCaptureStore {
         Ok(false)
     }
 
-    fn ensure_schema(db: &mut Connection, root: &Path) -> Result<()> {
-        let current: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        let app: i64 = db.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    /// Create a fresh v3 catalog, or migrate v1/v2 forward to v3 in ONE
+    /// immediate transaction (re-checked inside it, so two openers cannot both
+    /// migrate). Any other version or application id fails closed.
+    /// `origin_of(archive_id, snapshot_id)` reads an existing capture object
+    /// for the origin backfill; its error aborts and rolls back the migration.
+    fn ensure_schema(
+        db: &mut Connection,
+        root: &Path,
+        origin_of: &mut dyn FnMut(&str, &str) -> Result<CaptureOrigin>,
+    ) -> Result<()> {
+        let (current, app) = Self::catalog_version(db)?;
+        if current == SCHEMA_VERSION && app == APPLICATION_ID {
+            return Ok(());
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (current, app) = Self::catalog_version(&tx)?;
         if current == 0 && app == 0 {
             if Self::archive_objects_present(root)? {
                 return Err(IndexError::InvalidIndex);
             }
-            let tx = db.transaction()?;
             tx.execute_batch(SCHEMA)?;
-            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-        } else if current == 1 && app == APPLICATION_ID {
-            let tx = db.transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE vault_current_snapshots(
-                    archive_id TEXT NOT NULL PRIMARY KEY,
-                    snapshot_id TEXT NOT NULL
-                 );",
-            )?;
+            tx.execute_batch(SCHEMA_V3_TABLES)?;
             tx.execute(
-                "INSERT INTO vault_current_snapshots(archive_id,snapshot_id)
-                 SELECT c.archive_id,c.snapshot_id
-                 FROM vault_captures c
-                 WHERE c.rowid = (
-                    SELECT rowid FROM vault_captures x
-                    WHERE x.archive_id=c.archive_id
-                    ORDER BY x.captured_at DESC,x.snapshot_id DESC LIMIT 1
-                 )",
+                "INSERT INTO catalog_counters(name,value) VALUES('publication',0)",
                 [],
             )?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        } else if matches!(current, 1 | 2) && app == APPLICATION_ID {
+            if current == 1 {
+                Self::migrate_v1_to_v2(&tx)?;
+            }
+            Self::migrate_v2_to_v3(&tx, origin_of)?;
         } else if current != SCHEMA_VERSION || app != APPLICATION_ID {
             return Err(IndexError::InvalidIndex);
         }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    fn catalog_version(db: &Connection) -> Result<(i64, i64)> {
+        let current: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let app: i64 = db.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+        Ok((current, app))
+    }
+
+    fn migrate_v1_to_v2(tx: &Connection) -> Result<()> {
+        tx.execute_batch(
+            "CREATE TABLE vault_current_snapshots(
+                archive_id TEXT NOT NULL PRIMARY KEY,
+                snapshot_id TEXT NOT NULL
+             );",
+        )?;
+        tx.execute(
+            "INSERT INTO vault_current_snapshots(archive_id,snapshot_id)
+             SELECT c.archive_id,c.snapshot_id
+             FROM vault_captures c
+             WHERE c.rowid = (
+                SELECT rowid FROM vault_captures x
+                WHERE x.archive_id=c.archive_id
+                ORDER BY x.captured_at DESC,x.snapshot_id DESC LIMIT 1
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// v2 -> v3: create the import tables, backfill one origin row per
+    /// existing capture from its own object (`live` / `migrated` /
+    /// `unknown`), and number the existing captures in `captured_at` order
+    /// (ties by archive and snapshot id) as the publication counter.
+    fn migrate_v2_to_v3(
+        tx: &Connection,
+        origin_of: &mut dyn FnMut(&str, &str) -> Result<CaptureOrigin>,
+    ) -> Result<()> {
+        tx.execute_batch(SCHEMA_V3_TABLES)?;
+        let captures = {
+            let mut statement = tx.prepare(
+                "SELECT archive_id,snapshot_id FROM vault_captures
+                 ORDER BY captured_at,archive_id,snapshot_id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut counter = 0i64;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO vault_capture_origin(
+                    archive_id,snapshot_id,origin,importer_version_number,publication_counter
+                 ) VALUES(?1,?2,?3,NULL,?4)",
+            )?;
+            for (archive_id, snapshot_id) in &captures {
+                let origin = origin_of(archive_id, snapshot_id)?;
+                counter += 1;
+                insert.execute(params![archive_id, snapshot_id, origin.as_str(), counter])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO catalog_counters(name,value) VALUES('publication',?1)",
+            [counter],
+        )?;
+        Ok(())
+    }
+
+    /// Allocate the next publication counter inside the caller's transaction.
+    fn next_publication_counter(tx: &Connection) -> Result<i64> {
+        let changed = tx.execute(
+            "UPDATE catalog_counters SET value=value+1 WHERE name='publication'",
+            [],
+        )?;
+        if changed != 1 {
+            return Err(IndexError::InvalidIndex);
+        }
+        Ok(tx.query_row(
+            "SELECT value FROM catalog_counters WHERE name='publication'",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
     fn connection(&self) -> Result<VaultConnection> {
@@ -315,6 +578,58 @@ impl VaultCaptureStore {
         )?;
         if missing != 0 || orphaned != 0 {
             return Err(IndexError::InvalidIndex);
+        }
+        Self::integrity_v3(db)
+    }
+
+    /// Cross-table invariants of the v3 tables (single-table rules are CHECK
+    /// constraints). Every query must return zero violations.
+    fn integrity_v3(db: &Connection) -> Result<()> {
+        const VIOLATIONS: &[&str] = &[
+            // Exactly one origin row per capture and no origin without capture.
+            "SELECT count(*) FROM vault_captures c WHERE NOT EXISTS (
+                SELECT 1 FROM vault_capture_origin o
+                WHERE o.archive_id=c.archive_id AND o.snapshot_id=c.snapshot_id)",
+            "SELECT count(*) FROM vault_capture_origin o WHERE NOT EXISTS (
+                SELECT 1 FROM vault_captures c
+                WHERE c.archive_id=o.archive_id AND c.snapshot_id=o.snapshot_id)",
+            // One publication counter that covers every allocated value.
+            "SELECT CASE WHEN (SELECT count(*) FROM catalog_counters
+                               WHERE name='publication')=1 THEN 0 ELSE 1 END",
+            "SELECT count(*) FROM vault_capture_origin
+             WHERE publication_counter >
+                   (SELECT value FROM catalog_counters WHERE name='publication')",
+            "SELECT count(*) FROM import_superseded
+             WHERE superseded_since_counter >
+                   (SELECT value FROM catalog_counters WHERE name='publication')",
+            // A superseded conversation is hidden, never deleted.
+            "SELECT count(*) FROM import_superseded s WHERE NOT EXISTS (
+                SELECT 1 FROM vault_captures c WHERE c.archive_id=s.archive_id)",
+            // A projected disposition names an existing capture revision.
+            "SELECT count(*) FROM import_dispositions d WHERE d.outcome='projected'
+               AND NOT EXISTS (SELECT 1 FROM vault_captures c
+                   WHERE c.archive_id=d.archive_id AND c.snapshot_id=d.snapshot_id)",
+            // Every disposition except source-removed has its evidence row.
+            "SELECT count(*) FROM import_dispositions d WHERE d.outcome<>'source-removed'
+               AND NOT EXISTS (SELECT 1 FROM import_evidence e
+                   WHERE e.evidence_id=d.evidence_id)",
+            // A done row has the intent of the same item and its disposition.
+            "SELECT count(*) FROM import_items_done d WHERE NOT EXISTS (
+                SELECT 1 FROM import_intents i
+                WHERE i.job_key=d.job_key AND i.seq=d.seq AND i.evidence_id=d.evidence_id)",
+            "SELECT count(*) FROM import_items_done d WHERE NOT EXISTS (
+                SELECT 1 FROM import_dispositions x
+                WHERE x.evidence_id=d.evidence_id AND x.job_key=d.job_key
+                  AND x.seq=d.seq AND x.outcome=d.outcome)",
+            // Staged files belong to an existing job (discard removes both).
+            "SELECT count(*) FROM import_staged s WHERE NOT EXISTS (
+                SELECT 1 FROM import_jobs j WHERE j.job_key=s.job_key)",
+        ];
+        for query in VIOLATIONS {
+            let violations: i64 = db.query_row(query, [], |row| row.get(0))?;
+            if violations != 0 {
+                return Err(IndexError::InvalidIndex);
+            }
         }
         Ok(())
     }
@@ -397,19 +712,12 @@ impl VaultCaptureStore {
         } else {
             validate_live_capture(&mut capture)?;
         }
-        let id = format!(
-            "{:x}",
-            Sha256::digest(format!("{}:{}", capture.provider, capture.conversation_id).as_bytes())
-        );
+        // One shared identity implementation for both stores (archive-core).
+        let id = archive_id(&capture.provider, &capture.conversation_id);
         // Observation timestamps do not mint a new immutable revision.
         let mut normalized = capture.clone();
         normalized.captured_at.clear();
-        let snapshot_id = format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&normalized).map_err(|_| IndexError::InvalidEvidence)?
-            )
-        );
+        let snapshot_id = snapshot_identity(&capture).map_err(|_| IndexError::InvalidEvidence)?;
         let identity = Self::identity(&id, &snapshot_id);
         // Lock order: privacy exclusive -> nested shared writer leases.
         // The writer fence alone is SHARED and cannot serialize redaction.
@@ -574,6 +882,21 @@ impl VaultCaptureStore {
                 serde_json::to_string(&capture.warnings)
                     .map_err(|_| IndexError::InvalidEvidence)?
             ],
+        )?;
+        // Schema v3: every revision records where it came from and when it was
+        // published. A consented migration classifies by the stored method,
+        // exactly as the v2 -> v3 backfill does.
+        let origin = if migration {
+            CaptureOrigin::from_capture_method(&capture.capture_method)
+        } else {
+            CaptureOrigin::Live
+        };
+        let counter = Self::next_publication_counter(&tx)?;
+        tx.execute(
+            "INSERT INTO vault_capture_origin(
+                archive_id,snapshot_id,origin,importer_version_number,publication_counter
+             ) VALUES(?1,?2,?3,NULL,?4)",
+            params![id, snapshot_id, origin.as_str(), counter],
         )?;
         if !preserve_current {
             tx.execute(
@@ -1018,10 +1341,14 @@ impl VaultCaptureStore {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         key.unlock(&db)?;
-        Self::ensure_schema(&mut db, root).map_err(|_| IndexError::InvalidEvidence)?;
-        Self::integrity(&db).map_err(|_| IndexError::InvalidEvidence)?;
         let storage = ImmutableVaultStorage::new(root, vault, gate, lease)
             .map_err(|_| IndexError::InvalidEvidence)?;
+        let mut origin_of = |archive_id: &str, snapshot_id: &str| {
+            Self::stored_origin(&storage, gate, lease, archive_id, snapshot_id)
+        };
+        Self::ensure_schema(&mut db, root, &mut origin_of)
+            .map_err(|_| IndexError::InvalidEvidence)?;
+        Self::integrity(&db).map_err(|_| IndexError::InvalidEvidence)?;
         let mut statement = db.prepare("SELECT archive_id,snapshot_id,identity,provider,conversation_id,title,source_url,captured_at,message_count,completeness,warnings_json FROM vault_captures ORDER BY archive_id,snapshot_id")?;
         let mut rows = statement.query([])?;
         let mut expected_archive = std::collections::HashSet::new();
@@ -1046,20 +1373,9 @@ impl VaultCaptureStore {
             let capture: Capture =
                 serde_json::from_slice(&bytes).map_err(|_| IndexError::InvalidEvidence)?;
             validate_stored_capture(&capture)?;
-            let expected_id = format!(
-                "{:x}",
-                Sha256::digest(
-                    format!("{}:{}", capture.provider, capture.conversation_id).as_bytes()
-                )
-            );
-            let mut normalized = capture.clone();
-            normalized.captured_at.clear();
-            let expected_snapshot = format!(
-                "{:x}",
-                Sha256::digest(
-                    serde_json::to_vec(&normalized).map_err(|_| IndexError::InvalidEvidence)?
-                )
-            );
+            let expected_id = archive_id(&capture.provider, &capture.conversation_id);
+            let expected_snapshot =
+                snapshot_identity(&capture).map_err(|_| IndexError::InvalidEvidence)?;
             let warnings: Vec<String> = serde_json::from_str(&row.get::<_, String>(10)?)
                 .map_err(|_| IndexError::InvalidEvidence)?;
             if id != expected_id
@@ -1178,7 +1494,16 @@ mod vault_catalog_pagination_tests {
             .unwrap();
         db.pragma_update(None, "user_version", 1).unwrap();
 
-        VaultCaptureStore::ensure_schema(&mut db, home.path()).unwrap();
+        let mut asked = Vec::new();
+        VaultCaptureStore::ensure_schema(&mut db, home.path(), &mut |archive, snapshot| {
+            asked.push(format!("{archive}/{snapshot}"));
+            Ok(if snapshot == "older" {
+                CaptureOrigin::Live
+            } else {
+                CaptureOrigin::Unknown
+            })
+        })
+        .unwrap();
 
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1192,6 +1517,202 @@ mod vault_catalog_pagination_tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(current, "newer");
+        // v1 -> v3 in one step: origins backfilled in captured_at order.
+        assert_eq!(
+            asked,
+            ["synthetic-archive/older", "synthetic-archive/newer"]
+        );
+        let origins: Vec<(String, String, i64)> = db
+            .prepare(
+                "SELECT snapshot_id,origin,publication_counter FROM vault_capture_origin
+                 ORDER BY publication_counter",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            origins,
+            [
+                ("older".to_owned(), "live".to_owned(), 1),
+                ("newer".to_owned(), "unknown".to_owned(), 2)
+            ]
+        );
+        let counter: i64 = db
+            .query_row(
+                "SELECT value FROM catalog_counters WHERE name='publication'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(counter, 2);
+    }
+
+    #[test]
+    fn failed_origin_backfill_rolls_back_the_whole_migration() {
+        let home = tempfile::tempdir().unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "INSERT INTO vault_captures VALUES('a','s','capture/a/s','chatgpt','c','t','',
+               '2026-10-28T08:00:00Z',1,'complete','[]');
+             INSERT INTO vault_current_snapshots VALUES('a','s');",
+        )
+        .unwrap();
+        db.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+        // A Lock during the backfill surfaces as an error from the reader.
+        assert!(
+            VaultCaptureStore::ensure_schema(&mut db, home.path(), &mut |_, _| {
+                Err(IndexError::Revoked)
+            })
+            .is_err()
+        );
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let v3_tables: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master
+                 WHERE name IN ('vault_capture_origin','catalog_counters','import_jobs')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((version, v3_tables), (2, 0));
+        // A later successful open migrates it.
+        VaultCaptureStore::ensure_schema(&mut db, home.path(), &mut |_, _| Ok(CaptureOrigin::Live))
+            .unwrap();
+        VaultCaptureStore::integrity(&db).unwrap();
+    }
+
+    #[test]
+    fn future_or_foreign_catalog_versions_fail_closed() {
+        let home = tempfile::tempdir().unwrap();
+        for (version, app) in [(SCHEMA_VERSION + 1, APPLICATION_ID), (2, 0x4d504958)] {
+            let mut db = Connection::open_in_memory().unwrap();
+            db.execute_batch(SCHEMA).unwrap();
+            db.pragma_update(None, "application_id", app).unwrap();
+            db.pragma_update(None, "user_version", version).unwrap();
+            assert!(matches!(
+                VaultCaptureStore::ensure_schema(&mut db, home.path(), &mut |_, _| {
+                    Ok(CaptureOrigin::Live)
+                }),
+                Err(IndexError::InvalidIndex)
+            ));
+        }
+    }
+
+    #[test]
+    fn v3_integrity_rejects_broken_cross_table_invariants() {
+        let fresh = || {
+            let home = tempfile::tempdir().unwrap();
+            let mut db = Connection::open_in_memory().unwrap();
+            VaultCaptureStore::ensure_schema(&mut db, home.path(), &mut |_, _| {
+                Ok(CaptureOrigin::Live)
+            })
+            .unwrap();
+            db.execute_batch(
+                "INSERT INTO vault_captures VALUES('a','s','capture/a/s','chatgpt','c','t','',
+                   '2026-10-28T08:00:00Z',1,'complete','[]');
+                 INSERT INTO vault_current_snapshots VALUES('a','s');
+                 UPDATE catalog_counters SET value=1;
+                 INSERT INTO vault_capture_origin VALUES('a','s','live',NULL,1);",
+            )
+            .unwrap();
+            VaultCaptureStore::integrity(&db).unwrap();
+            db
+        };
+        let e = "e".repeat(64);
+        let j = "j".repeat(64);
+        let h = "0".repeat(64);
+        let broken = [
+            "DELETE FROM vault_capture_origin".to_owned(),
+            "INSERT INTO vault_capture_origin VALUES('x','y','live',NULL,2);
+             UPDATE catalog_counters SET value=2"
+                .to_owned(),
+            "UPDATE catalog_counters SET value=0".to_owned(),
+            "DELETE FROM catalog_counters".to_owned(),
+            "INSERT INTO import_superseded VALUES('missing',1)".to_owned(),
+            format!(
+                "INSERT INTO import_dispositions(evidence_id,importer_version_number,job_key,seq,
+                   outcome,archive_id,snapshot_id) VALUES('{e}',2,'{j}',0,'projected','a','s')"
+            ),
+            format!(
+                "INSERT INTO import_evidence VALUES('{e}','{h}',1,'{h}','m','{h}',0,1);
+                 INSERT INTO import_dispositions(evidence_id,importer_version_number,job_key,seq,
+                   outcome,archive_id,snapshot_id) VALUES('{e}',2,'{j}',0,'projected','a','gone')"
+            ),
+            format!(
+                "INSERT INTO import_evidence VALUES('{e}','{h}',1,'{h}','m','{h}',0,1);
+                 INSERT INTO import_dispositions(evidence_id,importer_version_number,job_key,seq,
+                   outcome) VALUES('{e}',2,'{j}',0,'raw-only');
+                 INSERT INTO import_items_done VALUES('{j}',0,'{e}','raw-only')"
+            ),
+            format!(
+                "INSERT INTO import_intents VALUES('{j}',0,'{e}','{h}');
+                 INSERT INTO import_items_done VALUES('{j}',0,'{e}','raw-only')"
+            ),
+            format!("INSERT INTO import_staged VALUES('{j}',0,'item','{h}',1)"),
+        ];
+        for statement in &broken {
+            let db = fresh();
+            db.execute_batch(statement).unwrap();
+            assert!(
+                matches!(
+                    VaultCaptureStore::integrity(&db),
+                    Err(IndexError::InvalidIndex)
+                ),
+                "integrity accepted: {statement}"
+            );
+        }
+        // The valid shapes pass: a source-removed item (no evidence row) and
+        // a raw-only item with its evidence, intent, disposition and done row.
+        let db = fresh();
+        db.execute_batch(&format!(
+            "INSERT INTO import_intents VALUES('{j}',0,'{e}','{h}');
+             INSERT INTO import_dispositions(evidence_id,importer_version_number,job_key,seq,
+               outcome,source_key) VALUES('{e}',2,'{j}',0,'source-removed','k');
+             INSERT INTO import_items_done VALUES('{j}',0,'{e}','source-removed');
+             INSERT INTO import_evidence VALUES('{h}','{h}',1,'{h}','m','{h}',0,1);
+             INSERT INTO import_intents VALUES('{j}',1,'{h}','{h}');
+             INSERT INTO import_dispositions(evidence_id,importer_version_number,job_key,seq,
+               outcome,archive_id,snapshot_id) VALUES('{h}',2,'{j}',1,'projected','a','s');
+             INSERT INTO import_items_done VALUES('{j}',1,'{h}','projected');"
+        ))
+        .unwrap();
+        VaultCaptureStore::integrity(&db).unwrap();
+        // Single-table rules are CHECK constraints.
+        for statement in [
+            "INSERT INTO vault_capture_origin VALUES('a','t','import',NULL,5)".to_owned(),
+            "INSERT INTO vault_capture_origin VALUES('a','t','live',2,5)".to_owned(),
+            "INSERT INTO vault_capture_origin VALUES('a','t','other',NULL,5)".to_owned(),
+            format!(
+                "INSERT INTO import_dispositions(evidence_id,importer_version_number,job_key,seq,
+                   outcome,archive_id) VALUES('{e}',2,'{j}',5,'raw-only','a')"
+            ),
+            format!(
+                "INSERT INTO import_dispositions(evidence_id,importer_version_number,job_key,seq,
+                   outcome,metadata_json) VALUES('{e}',2,'{j}',5,'source-removed','{{}}')"
+            ),
+            format!(
+                "INSERT INTO import_jobs(job_key,provider,importer_version,importer_version_number,
+                   manifest_sha256,phase,stage_nonce,created_at)
+                 VALUES('{j}','chatgpt','v',2,'{h}','complete',zeroblob(16),'t')"
+            ),
+            format!(
+                "INSERT INTO import_jobs(job_key,provider,importer_version,importer_version_number,
+                   manifest_sha256,phase,stage_nonce,created_at)
+                 VALUES('{j}','chatgpt','v',2,'{h}','staging',zeroblob(15),'t')"
+            ),
+        ] {
+            assert!(
+                db.execute_batch(&statement).is_err(),
+                "accepted: {statement}"
+            );
+        }
     }
 
     #[cfg(feature = "sqlcipher-preview")]
@@ -1873,5 +2394,363 @@ mod privacy_capture_race_tests {
         assert!(after.hits.iter().all(|hit| hit.source_id != secret));
         assert_eq!(after.candidate_count, after.hits.len());
         assert!(archive.read(&receipt.id, None).is_err());
+    }
+}
+
+/// MP-R1-WP01 phase 2 §4.3: forward migration of real encrypted catalogs.
+#[cfg(test)]
+mod schema_v3_migration_tests {
+    use super::*;
+    use mind_place_security::vault::{CryptoVault, RecoverySecret, VaultManifest};
+
+    struct Fixture {
+        home: tempfile::TempDir,
+        gate: SecurityGate,
+        lease: UnlockLease,
+        manifest: VaultManifest,
+        recovery: RecoverySecret,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let gate = SecurityGate::open(home.path().join("security.json")).unwrap();
+            gate.initialize(b"synthetic-schema-v3-migration").unwrap();
+            let lease = gate.require_unlocked().unwrap();
+            let (_, recovery, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+            manifest.persist_new(&home.path().join("vault")).unwrap();
+            Self {
+                home,
+                gate,
+                lease,
+                manifest,
+                recovery,
+            }
+        }
+        fn root(&self) -> PathBuf {
+            self.home.path().join("vault")
+        }
+        fn vault(&self) -> CryptoVault {
+            CryptoVault::restore_with_recovery(
+                &self.gate,
+                self.lease,
+                &self.manifest,
+                &self.recovery,
+            )
+            .unwrap()
+        }
+        fn open(&self) -> Result<VaultCaptureStore> {
+            VaultCaptureStore::open(self.root(), self.vault(), &self.gate, self.lease)
+        }
+    }
+
+    fn live(conversation_id: &str, at: &str) -> Capture {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "provider": "chatgpt",
+            "conversation_id": conversation_id,
+            "source_url": format!("https://chatgpt.com/c/{conversation_id}"),
+            "title": "Synthetic migration capture",
+            "captured_at": at,
+            "capture_method": "manual-dom",
+            "completeness": "partial",
+            "warnings": [],
+            "messages": [{
+                "id": "synthetic-message",
+                "role": "user",
+                "text": "synthetic schema migration evidence",
+                "format": "plain",
+                "attachments": []
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn generic(key: &str, at: &str) -> Capture {
+        let mut capture = live("123e4567-e89b-12d3-a456-426614174000", at);
+        capture.provider = "generic".to_owned();
+        capture.conversation_id = key.to_owned();
+        capture.source_url = format!("mindplace-import://generic/{key}");
+        capture.capture_method = "generic-import".to_owned();
+        capture
+    }
+
+    fn origins(store: &VaultCaptureStore) -> Vec<(String, String, i64)> {
+        let db = store.connection().unwrap();
+        let mut statement = db
+            .prepare(
+                "SELECT o.archive_id,o.origin,o.publication_counter
+                 FROM vault_capture_origin o ORDER BY o.publication_counter",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn counter(store: &VaultCaptureStore) -> i64 {
+        store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM catalog_counters WHERE name='publication'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Turn the v3 catalog back into the exact shape an older build wrote.
+    fn downgrade(store: &VaultCaptureStore, version: i64) {
+        let db = store.connection().unwrap();
+        db.execute_batch(
+            "DROP TABLE import_jobs; DROP TABLE import_staged; DROP TABLE import_intents;
+             DROP TABLE import_evidence; DROP TABLE import_dispositions;
+             DROP TABLE import_items_done; DROP TABLE vault_capture_origin;
+             DROP TABLE import_superseded; DROP TABLE catalog_counters;",
+        )
+        .unwrap();
+        if version == 1 {
+            db.execute_batch("DROP TABLE vault_current_snapshots;")
+                .unwrap();
+        }
+        db.pragma_update(None, "user_version", version).unwrap();
+    }
+
+    fn object_path(fixture: &Fixture, archive_id: &str, snapshot_id: &str) -> PathBuf {
+        let identity = VaultCaptureStore::identity(archive_id, snapshot_id);
+        let name = fixture
+            .vault()
+            .storage_name(
+                &fixture.gate,
+                fixture.lease,
+                ContentKind::Archive,
+                identity.as_bytes(),
+            )
+            .unwrap();
+        fixture.root().join("archive").join(&name[..2]).join(name)
+    }
+
+    #[test]
+    fn fresh_catalog_records_live_and_migrated_origins_with_a_counter() {
+        let fixture = Fixture::new();
+        let store = fixture.open().unwrap();
+        let a = store
+            .save(live(
+                "123e4567-e89b-12d3-a456-426614174001",
+                "2026-11-02T00:00:00Z",
+            ))
+            .unwrap();
+        let g = store
+            .save_internal(generic(&"a".repeat(64), "2026-11-01T00:00:00Z"), true)
+            .unwrap();
+        let m = store
+            .save_internal(
+                live(
+                    "123e4567-e89b-12d3-a456-426614174002",
+                    "2026-11-03T00:00:00Z",
+                ),
+                true,
+            )
+            .unwrap();
+        // An unchanged re-save allocates nothing.
+        assert!(
+            store
+                .save(live(
+                    "123e4567-e89b-12d3-a456-426614174001",
+                    "2026-11-04T00:00:00Z"
+                ))
+                .unwrap()
+                .unchanged
+        );
+        assert_eq!(
+            origins(&store),
+            [
+                (a.id.clone(), "live".to_owned(), 1),
+                (g.id.clone(), "migrated".to_owned(), 2),
+                // A migrated DOM capture is protected like a live one.
+                (m.id.clone(), "live".to_owned(), 3),
+            ]
+        );
+        assert_eq!(counter(&store), 3);
+        let version: i64 = store
+            .connection()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+    }
+
+    #[test]
+    fn v1_and_v2_catalogs_migrate_with_origin_backfill() {
+        for version in [1i64, 2] {
+            let fixture = Fixture::new();
+            let store = fixture.open().unwrap();
+            // Saved in an order that differs from captured_at order.
+            let b = store
+                .save(live(
+                    "123e4567-e89b-12d3-a456-426614174011",
+                    "2026-11-03T00:00:00Z",
+                ))
+                .unwrap();
+            let a = store
+                .save(live(
+                    "123e4567-e89b-12d3-a456-426614174010",
+                    "2026-11-02T00:00:00Z",
+                ))
+                .unwrap();
+            let g = store
+                .save_internal(generic(&"b".repeat(64), "2026-11-01T00:00:00Z"), true)
+                .unwrap();
+            let c = store
+                .save(live(
+                    "123e4567-e89b-12d3-a456-426614174012",
+                    "2026-11-04T00:00:00Z",
+                ))
+                .unwrap();
+            downgrade(&store, version);
+            drop(store);
+
+            // One object cannot be read: corrupted (v2) or missing (v1).
+            let lost = object_path(&fixture, &c.id, &c.snapshot_id);
+            if version == 2 {
+                let mut bytes = fs::read(&lost).unwrap();
+                *bytes.last_mut().unwrap() ^= 0x5a;
+                fs::write(&lost, bytes).unwrap();
+            } else {
+                fs::remove_file(&lost).unwrap();
+            }
+
+            let store = fixture.open().unwrap();
+            assert_eq!(
+                origins(&store),
+                [
+                    (g.id.clone(), "migrated".to_owned(), 1),
+                    (a.id.clone(), "live".to_owned(), 2),
+                    (b.id.clone(), "live".to_owned(), 3),
+                    (c.id.clone(), "unknown".to_owned(), 4),
+                ],
+                "schema v{version}"
+            );
+            assert_eq!(counter(&store), 4);
+            // Current pointers survive (v2) or are rebuilt (v1); reads work.
+            assert_eq!(store.read(&a.id, None).unwrap().snapshot_id, a.snapshot_id);
+            assert_eq!(store.read(&g.id, None).unwrap().snapshot_id, g.snapshot_id);
+            // New publications continue the counter.
+            let d = store
+                .save(live(
+                    "123e4567-e89b-12d3-a456-426614174013",
+                    "2026-11-05T00:00:00Z",
+                ))
+                .unwrap();
+            assert_eq!(
+                origins(&store).last().unwrap(),
+                &(d.id.clone(), "live".to_owned(), 5)
+            );
+            drop(store);
+            // Re-opening a v3 catalog does not re-run the backfill.
+            let store = fixture.open().unwrap();
+            assert_eq!(origins(&store).len(), 5);
+        }
+    }
+
+    #[test]
+    fn locked_vault_never_migrates_and_a_v3_catalog_refuses_an_older_reader_shape() {
+        let fixture = Fixture::new();
+        let store = fixture.open().unwrap();
+        store
+            .save(live(
+                "123e4567-e89b-12d3-a456-426614174020",
+                "2026-11-02T00:00:00Z",
+            ))
+            .unwrap();
+        downgrade(&store, 2);
+        drop(store);
+        let vault = fixture.vault();
+        fixture.gate.lock();
+        assert!(
+            VaultCaptureStore::open(fixture.root(), vault, &fixture.gate, fixture.lease).is_err()
+        );
+        fixture
+            .gate
+            .unlock(b"synthetic-schema-v3-migration")
+            .unwrap();
+        let lease = fixture.gate.require_unlocked().unwrap();
+        // Still v2: the locked attempt committed nothing.
+        {
+            let vault = fixture.vault_for(lease);
+            let key = vault
+                .derived_key(&fixture.gate, lease, b"archive-index/sqlcipher/v1")
+                .unwrap();
+            let mut raw = [0u8; 32];
+            raw.copy_from_slice(key.as_ref());
+            let key = CipherKey::new(raw, &fixture.gate, lease);
+            let db = Connection::open(fixture.root().join("archive-index.sqlite3")).unwrap();
+            key.unlock(&db).unwrap();
+            let version: i64 = db
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 2);
+        }
+        let reopened = VaultCaptureStore::open(
+            fixture.root(),
+            fixture.vault_for(lease),
+            &fixture.gate,
+            lease,
+        )
+        .unwrap();
+        assert_eq!(origins(&reopened).len(), 1);
+        // A catalog from a newer build fails closed here, as v3 does in a v2 build.
+        reopened
+            .connection()
+            .unwrap()
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(reopened);
+        assert!(matches!(
+            VaultCaptureStore::open(
+                fixture.root(),
+                fixture.vault_for(lease),
+                &fixture.gate,
+                lease
+            ),
+            Err(IndexError::InvalidIndex)
+        ));
+    }
+
+    impl Fixture {
+        fn vault_for(&self, lease: UnlockLease) -> CryptoVault {
+            CryptoVault::restore_with_recovery(&self.gate, lease, &self.manifest, &self.recovery)
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn lost_catalog_with_only_import_objects_fails_closed() {
+        for kind in [ContentKind::ImportRaw, ContentKind::ImportEvidence] {
+            let fixture = Fixture::new();
+            let store = fixture.open().unwrap();
+            drop(store);
+            let vault = fixture.vault();
+            let storage =
+                ImmutableVaultStorage::new(fixture.root(), &vault, &fixture.gate, fixture.lease)
+                    .unwrap();
+            storage
+                .write_immutable(&fixture.gate, fixture.lease, kind, b"synthetic", b"bytes")
+                .unwrap();
+            drop(storage);
+            fs::remove_file(fixture.root().join("archive-index.sqlite3")).unwrap();
+            assert!(!fixture.root().join("archive").exists());
+            assert!(matches!(fixture.open(), Err(IndexError::InvalidIndex)));
+            assert!(VaultCaptureStore::verify_backup_catalog(
+                &fixture.root(),
+                &fixture.vault(),
+                &fixture.gate,
+                fixture.lease
+            )
+            .is_err());
+            assert!(!fixture.root().join("archive-index.sqlite3").exists());
+        }
     }
 }
