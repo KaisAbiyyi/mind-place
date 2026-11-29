@@ -2030,6 +2030,7 @@ name = "mind-place-index"
 version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
+ "getrandom 0.4.3",
  "mind-place-archive",
  "mind-place-documents",
  "mind-place-security",
