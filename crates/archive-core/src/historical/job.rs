@@ -474,8 +474,8 @@ impl StagedItem {
     }
 }
 
-/// Coded, content-free import error (`E_*: detail`), as the plaintext job reports them.
-pub fn import_error(code: &str, detail: &str) -> ArchiveError {
+/// Coded, content-free historical error (`E_*: detail`), as the plaintext job reports them.
+pub fn historical_error(code: &str, detail: &str) -> ArchiveError {
     coded(code, detail)
 }
 

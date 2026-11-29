@@ -47,7 +47,7 @@ use std::{cell::Cell, collections::HashSet, sync::Mutex};
 pub const IMPORT_BATCH: usize = 64;
 
 fn coded(code: &str, detail: &str) -> IndexError {
-    IndexError::Archive(hist::import_error(code, detail))
+    IndexError::Archive(hist::historical_error(code, detail))
 }
 
 /// Security errors at vault primitives: a Lock is a revocation, anything else
@@ -429,11 +429,11 @@ impl StageSink for VaultSpoolSink<'_> {
         };
         staged().map_err(|error| match error {
             IndexError::Archive(error) => error,
-            IndexError::Revoked => hist::import_error(
+            IndexError::Revoked => hist::historical_error(
                 "E_AUTHORIZATION",
                 "Owner import authorization is invalid or revoked",
             ),
-            _ => hist::import_error("E_STAGING_IO", "The import spool could not be written"),
+            _ => hist::historical_error("E_STAGING_IO", "The import spool could not be written"),
         })
     }
 }

@@ -12,7 +12,7 @@ pub mod manifest;
 mod zip;
 
 pub use job::{
-    available_space, classify_capture, import_error, job_key, normalized_members, stage_source,
+    available_space, classify_capture, historical_error, job_key, normalized_members, stage_source,
     ImportJobLimits, ImportJobReceipt, ImportMember, ImportPoint, ImportProgress, IncompleteJob,
     ItemOutcome, ItemReceipt, MemberKind, MemberReceipt, NoProgress, SourceImportRequest,
     StageSink, StagedDisposition, StagedItem, StagedRoot, StagingOutcome, IMPORTER_VERSION,
