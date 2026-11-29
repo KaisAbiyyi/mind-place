@@ -66,6 +66,10 @@ pub mod inspection;
 #[cfg(feature = "sqlcipher-preview")]
 pub mod vault_archive;
 #[cfg(feature = "sqlcipher-preview")]
+pub mod vault_import;
+#[cfg(all(test, feature = "sqlcipher-preview"))]
+mod vault_import_tests;
+#[cfg(feature = "sqlcipher-preview")]
 pub mod vault_legacy_migration;
 #[cfg(feature = "sqlcipher-preview")]
 mod vault_legacy_objects;

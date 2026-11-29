@@ -483,3 +483,67 @@ fn owner_reauth_proof_is_epoch_bound_single_use_and_actor_isolated() {
         )
         .is_err());
 }
+
+/// MP-R1-WP01 phase 2 §7: an external import count is bound into the preview
+/// hash and re-counted on confirm, inside the same lock.
+#[test]
+fn import_impact_hook_is_bound_into_the_preview_and_recounted_on_confirm() {
+    use mind_place_state::ImportForgetImpact;
+    use std::cell::Cell;
+    let (_home, db, owner, _other, src, _shared) = fixture();
+    let plain = db.preview_source_forget(&owner, &src, "no hook").unwrap();
+    assert_eq!(plain.import_impact, None);
+    let count = Cell::new(0u64);
+    let seen = Cell::new(0usize);
+    let hook = |id: &str| -> mind_place_state::Result<ImportForgetImpact> {
+        assert_eq!(id, src);
+        seen.set(seen.get() + 1);
+        Ok(ImportForgetImpact {
+            evidence: count.get(),
+            dispositions: count.get(),
+        })
+    };
+    let preview = db
+        .preview_source_forget_with_import_impact(&owner, &src, "with hook", &hook)
+        .unwrap();
+    assert_eq!(preview.import_impact, Some(ImportForgetImpact::default()));
+    assert_ne!(preview.preview_sha256, plain.preview_sha256);
+    // An import between preview and confirm changes the count: refused.
+    count.set(1);
+    assert!(matches!(
+        db.confirm_source_forget_with_import_impact(
+            &owner,
+            &src,
+            &preview.one_time_token,
+            &preview.preview_sha256,
+            &hook,
+        ),
+        Err(StateError::MemoryDenied)
+    ));
+    // A confirm without the hook cannot match a hooked preview either.
+    let preview = db
+        .preview_source_forget_with_import_impact(&owner, &src, "again", &hook)
+        .unwrap();
+    assert!(db
+        .confirm_source_forget(
+            &owner,
+            &src,
+            &preview.one_time_token,
+            &preview.preview_sha256
+        )
+        .is_err());
+    let preview = db
+        .preview_source_forget_with_import_impact(&owner, &src, "final", &hook)
+        .unwrap();
+    db.confirm_source_forget_with_import_impact(
+        &owner,
+        &src,
+        &preview.one_time_token,
+        &preview.preview_sha256,
+        &hook,
+    )
+    .unwrap();
+    assert!(db.source_is_redacted(&src).unwrap());
+    // 3 hooked previews + 2 hooked confirms (one confirm intentionally omits the hook).
+    assert_eq!(seen.get(), 5);
+}

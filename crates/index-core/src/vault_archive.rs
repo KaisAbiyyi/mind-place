@@ -3,9 +3,9 @@
 //! native-host IPC and derived search indexing are fully ported and qualified.
 use crate::{documents::DocumentIndex, IndexError, IndexStore, Result};
 use mind_place_archive::{
-    archive_id, markdown, snapshot_identity, validate_capture, validate_historical_capture,
-    validate_live_capture, validate_stored_capture, AssetResult, Capture, Conversation,
-    ConversationSummary, ExportResult, SaveReceipt, SnapshotSummary, MAX_CAPTURE_BYTES,
+    archive_id, markdown, snapshot_identity, validate_live_capture, validate_stored_capture,
+    AssetResult, Capture, Conversation, ConversationSummary, ExportResult, SaveReceipt,
+    SnapshotSummary, MAX_CAPTURE_BYTES,
 };
 use mind_place_security::{
     vault::{ContentKind, CryptoVault},
@@ -152,8 +152,6 @@ CREATE TABLE catalog_counters(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CaptureOrigin {
     Live,
-    // Constructed by the vault import publication path (phase 2, milestone 2).
-    #[allow(dead_code)]
     Import,
     Migrated,
     Unknown,
@@ -184,16 +182,16 @@ impl CaptureOrigin {
 }
 
 pub struct VaultCaptureStore {
-    root: PathBuf,
-    vault: Arc<CryptoVault>,
-    gate: SecurityGate,
-    lease: UnlockLease,
+    pub(crate) root: PathBuf,
+    pub(crate) vault: Arc<CryptoVault>,
+    pub(crate) gate: SecurityGate,
+    pub(crate) lease: UnlockLease,
     cipher: Arc<CipherKey>,
 }
 
 /// A read may open a writable SQLCipher pager for WAL configuration. Keep
 /// its entire lifetime inside the same writer fence as backup and capture.
-struct VaultConnection {
+pub(crate) struct VaultConnection {
     db: Connection,
     _writer: VaultWriterFence,
 }
@@ -304,6 +302,7 @@ impl VaultCaptureStore {
     /// order: privacy -> writer -> SQLite), and keep it on the same thread
     /// until the response value is complete. Nested archive reads re-enter it.
     pub fn disclosure_fence(&self) -> Result<mind_place_security::vault_fence::PrivacyReadGuard> {
+        crate::vault_import::refuse_reentrant_call()?;
         VaultWriterFence::privacy_reader(&self.root).map_err(|_| IndexError::Revoked)
     }
 
@@ -516,7 +515,7 @@ impl VaultCaptureStore {
     }
 
     /// Allocate the next publication counter inside the caller's transaction.
-    fn next_publication_counter(tx: &Connection) -> Result<i64> {
+    pub(crate) fn next_publication_counter(tx: &Connection) -> Result<i64> {
         let changed = tx.execute(
             "UPDATE catalog_counters SET value=value+1 WHERE name='publication'",
             [],
@@ -531,7 +530,7 @@ impl VaultCaptureStore {
         )?)
     }
 
-    fn connection(&self) -> Result<VaultConnection> {
+    pub(crate) fn connection(&self) -> Result<VaultConnection> {
         self.gate
             .validate_lease(self.lease)
             .map_err(|_| IndexError::Revoked)?;
@@ -634,12 +633,12 @@ impl VaultCaptureStore {
         Ok(())
     }
 
-    fn storage(&self) -> Result<ImmutableVaultStorage<'_>> {
+    pub(crate) fn storage(&self) -> Result<ImmutableVaultStorage<'_>> {
         ImmutableVaultStorage::new(&self.root, &self.vault, &self.gate, self.lease)
             .map_err(|_| IndexError::InvalidEvidence)
     }
 
-    fn identity(archive_id: &str, snapshot_id: &str) -> String {
+    pub(crate) fn identity(archive_id: &str, snapshot_id: &str) -> String {
         format!("capture/{archive_id}/{snapshot_id}")
     }
 
@@ -678,6 +677,7 @@ impl VaultCaptureStore {
     }
 
     pub fn save(&self, capture: Capture) -> Result<SaveReceipt> {
+        crate::vault_import::refuse_reentrant_call()?;
         self.save_internal(capture, false)
     }
 
@@ -689,6 +689,7 @@ impl VaultCaptureStore {
         _consent: &mind_place_security::vault_migration::ExplicitMigrationConsent,
         capture: Capture,
     ) -> Result<SaveReceipt> {
+        crate::vault_import::refuse_reentrant_call()?;
         self.save_internal(capture, true)
     }
 
@@ -898,6 +899,9 @@ impl VaultCaptureStore {
              ) VALUES(?1,?2,?3,NULL,?4)",
             params![id, snapshot_id, origin.as_str(), counter],
         )?;
+        // A live or migrated capture is support for its conversation: it is
+        // never hidden as superseded (design §6).
+        tx.execute("DELETE FROM import_superseded WHERE archive_id=?1", [&id])?;
         if !preserve_current {
             tx.execute(
                 "INSERT INTO vault_current_snapshots(archive_id,snapshot_id)
@@ -922,6 +926,7 @@ impl VaultCaptureStore {
     }
 
     pub fn read(&self, archive_id: &str, revision: Option<&str>) -> Result<Conversation> {
+        crate::vault_import::refuse_reentrant_call()?;
         self.read_with_checkpoint(archive_id, revision, || {})
     }
 
@@ -1095,6 +1100,7 @@ impl VaultCaptureStore {
         archive_id: &str,
         revision: Option<&str>,
     ) -> Result<ExportResult> {
+        crate::vault_import::refuse_reentrant_call()?;
         let _privacy = VaultWriterFence::privacy_reader(&self.root)
             .map_err(|_| IndexError::InvalidEvidence)?;
         let authority = self.open_state_store()?;
@@ -1125,6 +1131,7 @@ impl VaultCaptureStore {
     }
 
     pub fn asset(&self, archive_id: &str, name: &str) -> Result<AssetResult> {
+        crate::vault_import::refuse_reentrant_call()?;
         let _privacy = VaultWriterFence::privacy_reader(&self.root)
             .map_err(|_| IndexError::InvalidEvidence)?;
         self.gate
@@ -1184,6 +1191,7 @@ impl VaultCaptureStore {
     }
 
     fn list_catalog(&self, query: &str, complete: bool) -> Result<Vec<ConversationSummary>> {
+        crate::vault_import::refuse_reentrant_call()?;
         let _privacy = VaultWriterFence::privacy_reader(&self.root)
             .map_err(|_| IndexError::InvalidEvidence)?;
         if query.len() > 1024 {
@@ -1232,7 +1240,9 @@ impl VaultCaptureStore {
                  JOIN vault_current_snapshots current
                    ON current.archive_id=c.archive_id
                   AND current.snapshot_id=c.snapshot_id
-                 WHERE (?1 IS NULL OR c.captured_at < ?1
+                 WHERE NOT EXISTS (
+                       SELECT 1 FROM import_superseded s WHERE s.archive_id=c.archive_id)
+                   AND (?1 IS NULL OR c.captured_at < ?1
                       OR (c.captured_at = ?1 AND c.archive_id < ?2))
                  ORDER BY c.captured_at DESC,c.archive_id DESC LIMIT ?3",
             )?;
@@ -1300,6 +1310,7 @@ impl VaultCaptureStore {
         destination: &Path,
         generation: u64,
     ) -> Result<mind_place_security::vault_backup::BackupMetadata> {
+        crate::vault_import::refuse_reentrant_call()?;
         crate::vault_online_backup::VaultOnlineBackup::create(
             &self.gate,
             self.lease,
@@ -1396,6 +1407,7 @@ impl VaultCaptureStore {
     }
 
     pub fn snapshots(&self, archive_id: &str) -> Result<Vec<SnapshotSummary>> {
+        crate::vault_import::refuse_reentrant_call()?;
         let _privacy = VaultWriterFence::privacy_reader(&self.root)
             .map_err(|_| IndexError::InvalidEvidence)?;
         let authority = self.open_state_store()?;
@@ -1436,6 +1448,8 @@ mod vault_catalog_pagination_tests {
     fn full_inventory_exceeds_sidebar_limit_without_dropping_old_fts_inputs() {
         let mut db = Connection::open_in_memory().expect("synthetic in-memory catalog");
         db.execute_batch(SCHEMA).expect("create catalog schema");
+        db.execute_batch(SCHEMA_V3_TABLES)
+            .expect("create v3 catalog tables");
         let tx = db.transaction().expect("begin");
         {
             let mut stmt = tx

@@ -163,6 +163,75 @@ impl<'a> ImmutableVaultStorage<'a> {
         Ok(path)
     }
 
+    /// Whether the object of `identity` is present as a regular file (no
+    /// decryption). Used to check that a finished import still has its objects.
+    pub fn contains(
+        &self,
+        gate: &SecurityGate,
+        lease: UnlockLease,
+        kind: ContentKind,
+        identity: &[u8],
+    ) -> Result<bool> {
+        gate.validate_lease(lease)?;
+        let path = self.location(gate, lease, kind, identity)?;
+        safe_ancestors(&path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(SecurityError::Io(error)),
+        }
+    }
+
+    /// Removes stale temporary files (`.tmp` + 6 characters, regular files
+    /// only) that a killed writer left in the shard folders of `kinds`, and in
+    /// every import spool folder. Takes the EXCLUSIVE writer fence, so no live
+    /// writer owns a temporary file while the sweep runs (import preflight,
+    /// design §5.1). Links and reparse points are refused, never followed.
+    pub fn sweep_stale_temporaries(
+        &self,
+        gate: &SecurityGate,
+        lease: UnlockLease,
+        kinds: &[ContentKind],
+    ) -> Result<usize> {
+        gate.validate_lease(lease)?;
+        let _exclusive = VaultWriterFence::snapshot(&self.root)?;
+        let mut folders = Vec::new();
+        for kind in kinds {
+            let category = match kind {
+                ContentKind::Archive => "archive",
+                ContentKind::DocumentObject => "document-objects",
+                ContentKind::Backup => "backups",
+                ContentKind::ImportRaw => IMPORT_RAW_DIR,
+                ContentKind::ImportEvidence => IMPORT_EVIDENCE_DIR,
+                ContentKind::MigrationJournal | ContentKind::ImportSpool => {
+                    return Err(SecurityError::InvalidConfig)
+                }
+            };
+            folders.extend(child_dirs(&self.root.join(category))?);
+        }
+        folders.extend(child_dirs(
+            &self.root.join(crate::vault_spool::IMPORT_SPOOL_DIR),
+        )?);
+        let mut removed = 0;
+        for folder in folders {
+            gate.validate_lease(lease)?;
+            for entry in fs::read_dir(&folder)? {
+                let path = entry?.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let temporary = name.len() == 10
+                    && name.starts_with(".tmp")
+                    && name[4..].bytes().all(|b| b.is_ascii_alphanumeric());
+                if temporary && metadata.is_file() {
+                    super::validate_path(&path)?;
+                    fs::remove_file(&path)?;
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// An existing immutable object is accepted only when it authenticates
     /// and its plaintext equals `payload` exactly; otherwise `Crypto`.
     fn adopt_identical(
@@ -256,6 +325,26 @@ impl<'a> ImmutableVaultStorage<'a> {
         Ok(assembled)
     }
 }
+/// Real child directories of `parent` (missing parent: none). A link or
+/// reparse point anywhere is refused.
+fn child_dirs(parent: &Path) -> Result<Vec<PathBuf>> {
+    safe_ancestors(parent)?;
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(SecurityError::Io(error)),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        super::validate_path(&path)?;
+        if fs::symlink_metadata(&path)?.is_dir() {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn safe_ancestors(path: &Path) -> Result<()> {
     for component in path.ancestors() {
         if !component.as_os_str().is_empty() {

@@ -299,6 +299,35 @@ impl<'a> ImportSpool<'a> {
     }
 }
 
+/// Deletes every job's spool folder under `root` (after a source forget,
+/// design §7). Returns how many folders were removed. Missing is not an error;
+/// a link or reparse point is refused, never followed.
+pub fn delete_all_spools(root: &Path, gate: &SecurityGate, lease: UnlockLease) -> Result<usize> {
+    gate.validate_lease(lease)?;
+    let _writer_fence = VaultWriterFence::writer(root)?;
+    let spools = root.join(IMPORT_SPOOL_DIR);
+    safe_ancestors(&spools)?;
+    let entries = match fs::read_dir(&spools) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(SecurityError::Io(error)),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        gate.validate_lease(lease)?;
+        let path = entry?.path();
+        safe_ancestors(&path)?;
+        if fs::symlink_metadata(&path)?.is_dir() {
+            fs::remove_dir_all(&path)?;
+            removed += 1;
+        } else {
+            return Err(SecurityError::UnsafePath);
+        }
+    }
+    sync_parent(&spools)?;
+    Ok(removed)
+}
+
 /// Streaming reader over one spool file. Each call to `next_chunk`
 /// authenticates and returns at most one 1 MiB plaintext chunk.
 pub struct SpoolReader<'s, 'a> {
