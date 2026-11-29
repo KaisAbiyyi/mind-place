@@ -3,17 +3,18 @@
 //! and Privacy). Synthetic and committed sanitized fixtures only.
 use crate::vault_archive::VaultCaptureStore;
 use crate::vault_import::{knobs, VaultImportReceipt, VaultImportRequest};
+use crate::vault_online_backup::VaultOnlineBackup;
 use crate::IndexError;
 use mind_place_archive::historical::{
     ImportMember, ImportPoint, ImportProgress, ManifestLimits, MemberKind, NoProgress,
     SourceImportRequest, SourceManifest,
 };
-use mind_place_archive::{ArchiveError, Capture};
+use mind_place_archive::{archive_id, ArchiveError, Capture};
 use mind_place_security::{
     vault::{ContentKind, CryptoVault, RecoverySecret, VaultManifest},
     vault_fence::ImportJobsLock,
     vault_spool::IMPORT_SPOOL_DIR,
-    vault_storage::ImmutableVaultStorage,
+    vault_storage::{ImmutableVaultStorage, IMPORT_EVIDENCE_DIR, IMPORT_RAW_DIR},
     ImportAuthorizationCapability, SecurityGate, UnlockLease,
 };
 use mind_place_state::{
@@ -1277,4 +1278,165 @@ fn large_a_40_mib_item_and_a_64_mib_raw_payload_import() {
     assert_eq!(receipt.records_scanned, 2);
     assert_eq!(receipt.raw_only + receipt.projected + receipt.rejected, 2);
     assert!(receipt.raw_bytes_preserved > 100 * 1024 * 1024);
+}
+
+// ------------------------------------------------------------------ backups
+
+#[test]
+fn backup_and_restore_cover_import_objects_exclude_spool_and_require_restage() {
+    let fx = Fx::new();
+    let dir1 = fx.source("done-export", &[("conversations.json", &standard_export())]);
+    let receipt = fx.run("chatgpt", &dir1, &NoProgress).unwrap();
+    assert_eq!(receipt.projected, 2);
+
+    // Pause a second job right after Verified so import-spool/ exists and a job
+    // sits in phase='verified' with import_staged rows.
+    let dir2 = fx.source(
+        "paused-export",
+        &[("conversations.json", &export(&[conv(C, "Third", "gamma")]))],
+    );
+    let cap2 = fx.authorize("chatgpt", &dir2);
+    assert!(fx
+        .run_with("chatgpt", &dir2, &cap2, &crash_at(ImportPoint::Verified), 1)
+        .is_err());
+    assert!(fx.root().join(IMPORT_SPOOL_DIR).exists());
+    assert_eq!(
+        fx.count("SELECT count(*) FROM import_jobs WHERE phase='verified'"),
+        1
+    );
+    assert!(fx.count("SELECT count(*) FROM import_staged") > 0);
+
+    let vault =
+        CryptoVault::restore_with_recovery(&fx.gate, fx.lease(), &fx.manifest, &fx.recovery)
+            .unwrap();
+    let backup = fx.home.path().join("backup-with-spool");
+    let meta =
+        VaultOnlineBackup::create(&fx.gate, fx.lease(), &vault, &fx.root(), &backup, 1).unwrap();
+    assert_eq!(meta.version, 2);
+    assert!(!backup.join("payload").join(IMPORT_SPOOL_DIR).exists());
+
+    let restored_root = fx.home.path().join("restored-vault");
+    VaultOnlineBackup::restore(&fx.gate, fx.lease(), &backup, &restored_root, &fx.recovery)
+        .unwrap();
+    assert!(!restored_root.join(IMPORT_SPOOL_DIR).exists());
+
+    let vault2 =
+        CryptoVault::restore_with_recovery(&fx.gate, fx.lease(), &fx.manifest, &fx.recovery)
+            .unwrap();
+    let restored = VaultCaptureStore::open(&restored_root, vault2, &fx.gate, fx.lease()).unwrap();
+    assert!(restored.read(&archive_id("chatgpt", A), None).is_ok());
+    assert!(restored.read(&archive_id("chatgpt", B), None).is_ok());
+    let (restage_jobs, staged_rows): (i64, i64) = restored
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT
+                (SELECT count(*) FROM import_jobs WHERE phase='restage_required'),
+                (SELECT count(*) FROM import_staged)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(restage_jobs, 1);
+    assert_eq!(staged_rows, 0);
+
+    // Resuming the restored job re-stages cleanly from the source and completes.
+    let members2 = Fx::members("chatgpt", &dir2);
+    let source2 = SourceImportRequest::new(&fx.gate, fx.lease(), &cap2, &members2);
+    let mut req2 = VaultImportRequest::new(source2);
+    req2.disk_space_factor = 1;
+    let resumed = restored.import_authorized_source(&req2).unwrap();
+    assert!(!resumed.already_complete);
+    assert_eq!(resumed.projected, 1);
+    assert!(restored.read(&archive_id("chatgpt", C), None).is_ok());
+}
+
+#[test]
+fn backup_allows_intent_only_crash_states_and_refuses_unknown_or_temp_objects() {
+    let fx = Fx::new();
+    let dir = fx.source(
+        "crash-export",
+        &[("conversations.json", &standard_export())],
+    );
+    let cap = fx.authorize("chatgpt", &dir);
+
+    for (gen_num, point) in [
+        (1u64, ImportPoint::BeforeItem { seq: 0 }),
+        (2u64, ImportPoint::AfterRaw { seq: 0 }),
+        (3u64, ImportPoint::AfterEvidence { seq: 0 }),
+    ] {
+        assert!(fx
+            .run_with("chatgpt", &dir, &cap, &crash_at(point), 1)
+            .is_err());
+        let vault =
+            CryptoVault::restore_with_recovery(&fx.gate, fx.lease(), &fx.manifest, &fx.recovery)
+                .unwrap();
+        let backup = fx.home.path().join(format!("backup-crash-{gen_num}"));
+        VaultOnlineBackup::create(&fx.gate, fx.lease(), &vault, &fx.root(), &backup, gen_num)
+            .unwrap();
+        let restored = fx.home.path().join(format!("restore-crash-{gen_num}"));
+        VaultOnlineBackup::restore(&fx.gate, fx.lease(), &backup, &restored, &fx.recovery).unwrap();
+    }
+
+    // Complete the job so done-row objects exist cleanly.
+    let receipt = fx.run_with("chatgpt", &dir, &cap, &NoProgress, 1).unwrap();
+    assert_eq!(receipt.projected, 2);
+
+    // Drop an unknown 64-hex object in import-raw/: refused.
+    let orphan_raw = fx
+        .root()
+        .join(IMPORT_RAW_DIR)
+        .join("aa")
+        .join("aa".repeat(32));
+    std::fs::create_dir_all(orphan_raw.parent().unwrap()).unwrap();
+    std::fs::write(&orphan_raw, b"synthetic orphan").unwrap();
+    let vault =
+        CryptoVault::restore_with_recovery(&fx.gate, fx.lease(), &fx.manifest, &fx.recovery)
+            .unwrap();
+    assert!(VaultOnlineBackup::create(
+        &fx.gate,
+        fx.lease(),
+        &vault,
+        &fx.root(),
+        &fx.home.path().join("bad-raw"),
+        4
+    )
+    .is_err());
+    std::fs::remove_file(&orphan_raw).unwrap();
+
+    // Drop an unknown 64-hex object in import-evidence/: refused.
+    let orphan_ev = fx
+        .root()
+        .join(IMPORT_EVIDENCE_DIR)
+        .join("bb")
+        .join("bb".repeat(32));
+    std::fs::create_dir_all(orphan_ev.parent().unwrap()).unwrap();
+    std::fs::write(&orphan_ev, b"synthetic orphan").unwrap();
+    assert!(VaultOnlineBackup::create(
+        &fx.gate,
+        fx.lease(),
+        &vault,
+        &fx.root(),
+        &fx.home.path().join("bad-ev"),
+        5
+    )
+    .is_err());
+    std::fs::remove_file(&orphan_ev).unwrap();
+
+    // Drop a stale .tmp file in import-raw/: refused.
+    let stale_tmp = fx
+        .root()
+        .join(IMPORT_RAW_DIR)
+        .join("aa")
+        .join("aa.tmp123456");
+    std::fs::write(&stale_tmp, b"stale tmp").unwrap();
+    assert!(VaultOnlineBackup::create(
+        &fx.gate,
+        fx.lease(),
+        &vault,
+        &fx.root(),
+        &fx.home.path().join("bad-tmp"),
+        6
+    )
+    .is_err());
 }

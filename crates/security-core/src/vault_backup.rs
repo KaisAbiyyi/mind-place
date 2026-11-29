@@ -13,7 +13,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_FILES: usize = 100_000;
 // Keep the historical file cap while bounding combined enumeration and
 // directory-only fan-out independently.
@@ -583,7 +583,11 @@ fn allowed(relative: &Path) -> bool {
             components.next().is_none()
         }
         Some(Component::Normal(first))
-            if first == "archive" || first == "document-objects" || first == "backups" =>
+            if first == "archive"
+                || first == "document-objects"
+                || first == "backups"
+                || first == crate::vault_storage::IMPORT_RAW_DIR
+                || first == crate::vault_storage::IMPORT_EVIDENCE_DIR =>
         {
             components.next().is_some()
         }
@@ -659,10 +663,19 @@ fn inventory_with_limits(root: &Path, limits: InventoryLimits) -> Result<Vec<Pat
                 }
                 files.push(PathBuf::from(name));
             }
-            "archive" | "document-objects" | "backups" if meta.is_dir() => {
+            name if (name == "archive"
+                || name == "document-objects"
+                || name == "backups"
+                || name == crate::vault_storage::IMPORT_RAW_DIR
+                || name == crate::vault_storage::IMPORT_EVIDENCE_DIR)
+                && meta.is_dir() =>
+            {
                 budget.record_directory(1)?;
                 gather(root, &path, &mut files, &mut budget)?;
             }
+            // In-progress staging spool holds ciphertext-only scratch data and is
+            // excluded from backups; restored staging/verified jobs become restage_required.
+            name if name == crate::vault_spool::IMPORT_SPOOL_DIR && meta.is_dir() => {}
             // Unknown/unmigrated state, WAL, plaintext cache, directory, or
             // unclassified app-owned file makes the backup unsafe/incomplete.
             _ => return Err(SecurityError::InvalidConfig),
@@ -733,7 +746,7 @@ fn starts_with(path: &Path, needle: &[u8]) -> Result<bool> {
 }
 fn bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
     safe(path)?;
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     if file.metadata()?.len() > max as u64 {
         return Err(SecurityError::InvalidConfig);
     }
@@ -1609,5 +1622,102 @@ mod tests {
             "Lock completed before restore publication"
         );
         locker.join().unwrap();
+    }
+
+    #[test]
+    fn backup_v2_covers_import_dirs_excludes_spool_and_refuses_other_versions() {
+        let (temp, gate, lease, vault, recovery) = fixture();
+        let root = temp.path().join("vault");
+        let store = ImmutableVaultStorage::new(&root, &vault, &gate, lease).unwrap();
+        store
+            .write_immutable(
+                &gate,
+                lease,
+                ContentKind::ImportRaw,
+                &[0x11; 32],
+                b"synthetic raw import object",
+            )
+            .unwrap();
+        store
+            .write_immutable(
+                &gate,
+                lease,
+                ContentKind::ImportEvidence,
+                &[0x22; 32],
+                b"synthetic evidence import object",
+            )
+            .unwrap();
+        // Mutable spool on disk must be excluded from backups.
+        fs::create_dir_all(root.join(crate::vault_spool::IMPORT_SPOOL_DIR).join("abcd")).unwrap();
+        fs::write(
+            root.join(crate::vault_spool::IMPORT_SPOOL_DIR)
+                .join("abcd")
+                .join("0000000000000000.item"),
+            b"synthetic spool ciphertext",
+        )
+        .unwrap();
+
+        let backup = temp.path().join("backup-v2");
+        let meta = PortableBackup::create(&gate, lease, &vault, &root, &backup, 1).unwrap();
+        assert_eq!(meta.version, 2);
+        assert_eq!(meta.count, 3);
+        assert!(!backup
+            .join("payload")
+            .join(crate::vault_spool::IMPORT_SPOOL_DIR)
+            .exists());
+
+        let restored = temp.path().join("restored-v2");
+        let restored_meta =
+            PortableBackup::restore(&gate, lease, &backup, &restored, &recovery).unwrap();
+        assert_eq!(restored_meta.version, 2);
+        assert_eq!(restored_meta.count, 3);
+        assert!(!restored.join(crate::vault_spool::IMPORT_SPOOL_DIR).exists());
+
+        // Injecting import-spool into a backup payload is refused on restore.
+        fs::create_dir_all(
+            backup
+                .join("payload")
+                .join(crate::vault_spool::IMPORT_SPOOL_DIR)
+                .join("dead"),
+        )
+        .unwrap();
+        fs::write(
+            backup
+                .join("payload")
+                .join(crate::vault_spool::IMPORT_SPOOL_DIR)
+                .join("dead/file"),
+            b"x",
+        )
+        .unwrap();
+        assert!(PortableBackup::restore(
+            &gate,
+            lease,
+            &backup,
+            &temp.path().join("rejected-spool"),
+            &recovery
+        )
+        .is_err());
+
+        // Clean up injected spool entry and test v1/v3 metadata rejection.
+        fs::remove_dir_all(
+            backup
+                .join("payload")
+                .join(crate::vault_spool::IMPORT_SPOOL_DIR),
+        )
+        .unwrap();
+        for bad_version in [1u32, 3u32] {
+            let mut m: BackupMetadata =
+                serde_json::from_slice(&fs::read(backup.join("bundle.json")).unwrap()).unwrap();
+            m.version = bad_version;
+            fs::write(backup.join("bundle.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+            assert!(PortableBackup::restore(
+                &gate,
+                lease,
+                &backup,
+                &temp.path().join(format!("bad-ver-{bad_version}")),
+                &recovery
+            )
+            .is_err());
+        }
     }
 }

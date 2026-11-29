@@ -15,6 +15,8 @@ use mind_place_security::{
 };
 use mind_place_state::{canonical_source_id, CipherKey, SourceDescriptor, SourceKey, StateStore};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     ops::{Deref, DerefMut},
@@ -22,6 +24,29 @@ use std::{
     sync::Arc,
 };
 use zeroize::Zeroize;
+
+#[derive(Debug, Default)]
+pub(crate) struct BackupCatalogObjects {
+    pub archive: std::collections::HashSet<String>,
+    pub raw_required: std::collections::HashSet<String>,
+    pub raw_optional: std::collections::HashSet<String>,
+    pub evidence_required: std::collections::HashSet<String>,
+    pub evidence_optional: std::collections::HashSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupEvidenceFacts {
+    schema_version: u32,
+    evidence_id: String,
+    manifest_sha256: String,
+    member_path: String,
+    member_sha256: String,
+    offset: u64,
+    length: u64,
+    payload_sha256: String,
+    payload_bytes: u64,
+}
 
 const APPLICATION_ID: i64 = 0x4d505641; // MPVA (never legacy MPIX).
 /// v3 (MP-R1-WP01 phase 2, design §4.3): vault import tables, capture origin
@@ -1322,19 +1347,20 @@ impl VaultCaptureStore {
     }
 
     /// Backup/restore validation must walk every immutable revision, including
-    /// non-current captures, without recreating or trusting a missing catalog.
+    /// non-current captures, without recreating or trusting a missing catalog,
+    /// and check done/intent-only import objects (design §8).
     pub(crate) fn verify_backup_catalog(
         root: &Path,
         vault: &CryptoVault,
         gate: &SecurityGate,
         lease: UnlockLease,
-    ) -> Result<std::collections::HashSet<String>> {
+    ) -> Result<BackupCatalogObjects> {
         let path = root.join("archive-index.sqlite3");
         if !path.exists() {
             return if Self::archive_objects_present(root)? {
                 Err(IndexError::InvalidEvidence)
             } else {
-                Ok(std::collections::HashSet::new())
+                Ok(BackupCatalogObjects::default())
             };
         }
         let derived = vault
@@ -1360,50 +1386,275 @@ impl VaultCaptureStore {
         Self::ensure_schema(&mut db, root, &mut origin_of)
             .map_err(|_| IndexError::InvalidEvidence)?;
         Self::integrity(&db).map_err(|_| IndexError::InvalidEvidence)?;
-        let mut statement = db.prepare("SELECT archive_id,snapshot_id,identity,provider,conversation_id,title,source_url,captured_at,message_count,completeness,warnings_json FROM vault_captures ORDER BY archive_id,snapshot_id")?;
-        let mut rows = statement.query([])?;
-        let mut expected_archive = std::collections::HashSet::new();
-        while let Some(row) = rows.next()? {
-            gate.validate_lease(lease)
-                .map_err(|_| IndexError::Revoked)?;
-            let id: String = row.get(0)?;
-            let snapshot: String = row.get(1)?;
-            let identity: String = row.get(2)?;
-            if identity != Self::identity(&id, &snapshot) {
-                return Err(IndexError::InvalidEvidence);
-            }
-            let object_name = vault
-                .storage_name(gate, lease, ContentKind::Archive, identity.as_bytes())
-                .map_err(|_| IndexError::InvalidEvidence)?;
-            if !expected_archive.insert(object_name) {
-                return Err(IndexError::InvalidEvidence);
-            }
-            let bytes = storage
-                .read(gate, lease, ContentKind::Archive, identity.as_bytes())
-                .map_err(|_| IndexError::InvalidEvidence)?;
-            let capture: Capture =
-                serde_json::from_slice(&bytes).map_err(|_| IndexError::InvalidEvidence)?;
-            validate_stored_capture(&capture)?;
-            let expected_id = archive_id(&capture.provider, &capture.conversation_id);
-            let expected_snapshot =
-                snapshot_identity(&capture).map_err(|_| IndexError::InvalidEvidence)?;
-            let warnings: Vec<String> = serde_json::from_str(&row.get::<_, String>(10)?)
-                .map_err(|_| IndexError::InvalidEvidence)?;
-            if id != expected_id
-                || snapshot != expected_snapshot
-                || capture.provider != row.get::<_, String>(3)?
-                || capture.conversation_id != row.get::<_, String>(4)?
-                || capture.title != row.get::<_, String>(5)?
-                || capture.source_url != row.get::<_, String>(6)?
-                || capture.captured_at != row.get::<_, String>(7)?
-                || capture.messages.len() as i64 != row.get::<_, i64>(8)?
-                || capture.completeness != row.get::<_, String>(9)?
-                || capture.warnings != warnings
-            {
-                return Err(IndexError::InvalidEvidence);
+        let mut expected = BackupCatalogObjects::default();
+        {
+            let mut statement = db.prepare("SELECT archive_id,snapshot_id,identity,provider,conversation_id,title,source_url,captured_at,message_count,completeness,warnings_json FROM vault_captures ORDER BY archive_id,snapshot_id")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                gate.validate_lease(lease)
+                    .map_err(|_| IndexError::Revoked)?;
+                let id: String = row.get(0)?;
+                let snapshot: String = row.get(1)?;
+                let identity: String = row.get(2)?;
+                if identity != Self::identity(&id, &snapshot) {
+                    return Err(IndexError::InvalidEvidence);
+                }
+                let object_name = vault
+                    .storage_name(gate, lease, ContentKind::Archive, identity.as_bytes())
+                    .map_err(|_| IndexError::InvalidEvidence)?;
+                if !expected.archive.insert(object_name) {
+                    return Err(IndexError::InvalidEvidence);
+                }
+                let bytes = storage
+                    .read(gate, lease, ContentKind::Archive, identity.as_bytes())
+                    .map_err(|_| IndexError::InvalidEvidence)?;
+                let capture: Capture =
+                    serde_json::from_slice(&bytes).map_err(|_| IndexError::InvalidEvidence)?;
+                validate_stored_capture(&capture)?;
+                let expected_id = archive_id(&capture.provider, &capture.conversation_id);
+                let expected_snapshot =
+                    snapshot_identity(&capture).map_err(|_| IndexError::InvalidEvidence)?;
+                let warnings: Vec<String> = serde_json::from_str(&row.get::<_, String>(10)?)
+                    .map_err(|_| IndexError::InvalidEvidence)?;
+                if id != expected_id
+                    || snapshot != expected_snapshot
+                    || capture.provider != row.get::<_, String>(3)?
+                    || capture.conversation_id != row.get::<_, String>(4)?
+                    || capture.title != row.get::<_, String>(5)?
+                    || capture.source_url != row.get::<_, String>(6)?
+                    || capture.captured_at != row.get::<_, String>(7)?
+                    || capture.messages.len() as i64 != row.get::<_, i64>(8)?
+                    || capture.completeness != row.get::<_, String>(9)?
+                    || capture.warnings != warnings
+                {
+                    return Err(IndexError::InvalidEvidence);
+                }
             }
         }
-        Ok(expected_archive)
+        // Done rows (outcome other than source-removed) require both raw and
+        // evidence objects.
+        let mut verified_raw = std::collections::HashSet::new();
+        {
+            let mut statement = db.prepare(
+                "SELECT DISTINCT e.evidence_id, e.payload_sha256, e.payload_bytes,
+                        e.manifest_sha256, e.member_path, e.member_sha256, e.offset, e.length
+                 FROM import_items_done d
+                 JOIN import_evidence e ON e.evidence_id = d.evidence_id
+                 WHERE d.outcome <> 'source-removed'
+                 ORDER BY e.evidence_id",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                gate.validate_lease(lease)
+                    .map_err(|_| IndexError::Revoked)?;
+                let evidence_id: String = row.get(0)?;
+                let payload_sha256: String = row.get(1)?;
+                let payload_bytes: i64 = row.get(2)?;
+                let manifest_sha256: String = row.get(3)?;
+                let member_path: String = row.get(4)?;
+                let member_sha256: String = row.get(5)?;
+                let offset: i64 = row.get(6)?;
+                let length: i64 = row.get(7)?;
+                if payload_bytes < 0 || offset < 0 || length < 0 {
+                    return Err(IndexError::InvalidEvidence);
+                }
+                let ev_name = vault
+                    .storage_name(
+                        gate,
+                        lease,
+                        ContentKind::ImportEvidence,
+                        evidence_id.as_bytes(),
+                    )
+                    .map_err(|_| IndexError::InvalidEvidence)?;
+                expected.evidence_required.insert(ev_name);
+                let ev_bytes = storage
+                    .read(
+                        gate,
+                        lease,
+                        ContentKind::ImportEvidence,
+                        evidence_id.as_bytes(),
+                    )
+                    .map_err(|_| IndexError::InvalidEvidence)?;
+                let facts: BackupEvidenceFacts =
+                    serde_json::from_slice(&ev_bytes).map_err(|_| IndexError::InvalidEvidence)?;
+                if facts.schema_version != 1
+                    || facts.evidence_id != evidence_id
+                    || facts.manifest_sha256 != manifest_sha256
+                    || facts.member_path != member_path
+                    || facts.member_sha256 != member_sha256
+                    || facts.offset != offset as u64
+                    || facts.length != length as u64
+                    || facts.payload_sha256 != payload_sha256
+                    || facts.payload_bytes != payload_bytes as u64
+                {
+                    return Err(IndexError::InvalidEvidence);
+                }
+                let raw_name = vault
+                    .storage_name(
+                        gate,
+                        lease,
+                        ContentKind::ImportRaw,
+                        payload_sha256.as_bytes(),
+                    )
+                    .map_err(|_| IndexError::InvalidEvidence)?;
+                expected.raw_required.insert(raw_name);
+                if verified_raw.insert(payload_sha256.clone()) {
+                    let raw_bytes = storage
+                        .read(
+                            gate,
+                            lease,
+                            ContentKind::ImportRaw,
+                            payload_sha256.as_bytes(),
+                        )
+                        .map_err(|_| IndexError::InvalidEvidence)?;
+                    if raw_bytes.len() as u64 != payload_bytes as u64
+                        || format!("{:x}", Sha256::digest(&raw_bytes)) != payload_sha256
+                    {
+                        return Err(IndexError::InvalidEvidence);
+                    }
+                }
+            }
+        }
+        // Intent-only rows (no done row) allow optional objects from a crash
+        // between intent and commit without failing backup or restore.
+        {
+            let mut statement = db.prepare(
+                "SELECT DISTINCT i.evidence_id, i.payload_sha256
+                 FROM import_intents i
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM import_items_done d
+                     WHERE d.job_key = i.job_key AND d.seq = i.seq
+                 )
+                 ORDER BY i.evidence_id",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                gate.validate_lease(lease)
+                    .map_err(|_| IndexError::Revoked)?;
+                let evidence_id: String = row.get(0)?;
+                let payload_sha256: String = row.get(1)?;
+                let ev_name = vault
+                    .storage_name(
+                        gate,
+                        lease,
+                        ContentKind::ImportEvidence,
+                        evidence_id.as_bytes(),
+                    )
+                    .map_err(|_| IndexError::InvalidEvidence)?;
+                if !expected.evidence_required.contains(&ev_name)
+                    && expected.evidence_optional.insert(ev_name)
+                    && storage
+                        .contains(
+                            gate,
+                            lease,
+                            ContentKind::ImportEvidence,
+                            evidence_id.as_bytes(),
+                        )
+                        .map_err(|_| IndexError::InvalidEvidence)?
+                {
+                    let ev_bytes = storage
+                        .read(
+                            gate,
+                            lease,
+                            ContentKind::ImportEvidence,
+                            evidence_id.as_bytes(),
+                        )
+                        .map_err(|_| IndexError::InvalidEvidence)?;
+                    let facts: BackupEvidenceFacts = serde_json::from_slice(&ev_bytes)
+                        .map_err(|_| IndexError::InvalidEvidence)?;
+                    if facts.schema_version != 1
+                        || facts.evidence_id != evidence_id
+                        || facts.payload_sha256 != payload_sha256
+                    {
+                        return Err(IndexError::InvalidEvidence);
+                    }
+                }
+                let raw_name = vault
+                    .storage_name(
+                        gate,
+                        lease,
+                        ContentKind::ImportRaw,
+                        payload_sha256.as_bytes(),
+                    )
+                    .map_err(|_| IndexError::InvalidEvidence)?;
+                if !expected.raw_required.contains(&raw_name)
+                    && expected.raw_optional.insert(raw_name)
+                    && verified_raw.insert(payload_sha256.clone())
+                    && storage
+                        .contains(
+                            gate,
+                            lease,
+                            ContentKind::ImportRaw,
+                            payload_sha256.as_bytes(),
+                        )
+                        .map_err(|_| IndexError::InvalidEvidence)?
+                {
+                    let raw_bytes = storage
+                        .read(
+                            gate,
+                            lease,
+                            ContentKind::ImportRaw,
+                            payload_sha256.as_bytes(),
+                        )
+                        .map_err(|_| IndexError::InvalidEvidence)?;
+                    if format!("{:x}", Sha256::digest(&raw_bytes)) != payload_sha256 {
+                        return Err(IndexError::InvalidEvidence);
+                    }
+                }
+            }
+        }
+        Ok(expected)
+    }
+
+    /// Backups exclude `import-spool/`, so any restored job still in `staging`
+    /// or `verified` transitions to `restage_required` before publication (§8).
+    pub(crate) fn mark_restored_import_jobs(
+        root: &Path,
+        vault: &CryptoVault,
+        gate: &SecurityGate,
+        lease: UnlockLease,
+    ) -> Result<()> {
+        let path = root.join("archive-index.sqlite3");
+        if !path.exists() {
+            return Ok(());
+        }
+        let derived = vault
+            .derived_key(gate, lease, b"archive-index/sqlcipher/v1")
+            .map_err(|_| IndexError::Revoked)?;
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(derived.as_ref());
+        let key = CipherKey::new(raw, gate, lease);
+        raw.zeroize();
+        let mut db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        key.unlock(&db)?;
+        let pending: i64 = db.query_row(
+            "SELECT count(*) FROM import_jobs WHERE phase IN ('staging','verified')",
+            [],
+            |row| row.get(0),
+        )?;
+        if pending == 0 {
+            return Ok(());
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM import_staged WHERE job_key IN (
+                SELECT job_key FROM import_jobs WHERE phase IN ('staging','verified')
+             )",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE import_jobs SET phase='restage_required'
+             WHERE phase IN ('staging','verified')",
+            [],
+        )?;
+        gate.validate_lease(lease)
+            .map_err(|_| IndexError::Revoked)?;
+        tx.commit()?;
+        Self::integrity(&db).map_err(|_| IndexError::InvalidEvidence)?;
+        Ok(())
     }
 
     pub fn snapshots(&self, archive_id: &str) -> Result<Vec<SnapshotSummary>> {
