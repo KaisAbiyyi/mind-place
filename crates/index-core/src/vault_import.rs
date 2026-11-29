@@ -949,7 +949,7 @@ impl VaultCaptureStore {
                     }
                 }
             }
-            root.add(&bytes);
+            root.add_item(&item, &bytes)?;
         }
         if root.finish(job.item_count) != expected_root {
             return Err(coded(

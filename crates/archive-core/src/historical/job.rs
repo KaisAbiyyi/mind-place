@@ -1230,9 +1230,17 @@ impl Default for StagedRoot {
 }
 
 impl StagedRoot {
-    pub fn add(&mut self, item_json: &[u8]) {
-        self.0.update(Sha256::digest(item_json));
+    /// Adds one staged item to the root hash.
+    ///
+    /// Clears `capture.captured_at` on projected records (mirroring
+    /// `identity::snapshot_identity`) so restaging an unchanged export
+    /// without provider timestamps reproduces the exact same `staged_root_sha256`.
+    pub fn add_item(&mut self, staged: &StagedItem, raw_item_json: &[u8]) -> Result<()> {
+        self.0
+            .update(staged_item_root_digest(staged, raw_item_json)?);
+        Ok(())
     }
+
     pub fn finish(mut self, count: u64) -> String {
         self.0.update(count.to_be_bytes());
         hex(&self.0.finalize())
@@ -1255,10 +1263,9 @@ pub fn stage_source(
             provider: request.capability.provider(),
             seq: 0,
             raw_total: 0,
-            root: Sha256::new(),
+            root: StagedRoot::default(),
             tracker: ConversationIdTracker::default(),
         };
-        stager.root.update(ROOT_DOMAIN);
         let mut member_receipts = Vec::new();
         for (index, member) in members.iter().enumerate() {
             stager.sink.before_member()?;
@@ -1396,10 +1403,9 @@ pub fn stage_source(
                 unpreserved_bytes: bytes.saturating_sub(record_bytes),
             });
         }
-        stager.root.update(stager.seq.to_be_bytes());
         Ok(StagingOutcome {
             item_count: stager.seq,
-            staged_root_sha256: hex(&stager.root.finalize()),
+            staged_root_sha256: stager.root.finish(stager.seq),
             members: member_receipts,
         })
     }
@@ -1814,7 +1820,7 @@ struct Stager<'a> {
     provider: &'a str,
     seq: u64,
     raw_total: u64,
-    root: Sha256,
+    root: StagedRoot,
     tracker: ConversationIdTracker,
 }
 
@@ -1904,7 +1910,7 @@ impl Stager<'_> {
             return Err(coded("E_SOURCE_LIMIT", "A staged import item is too large"));
         }
         self.sink.stage(self.seq, &envelope.payload_bytes, &bytes)?;
-        self.root.update(staged_item_root_digest(&staged, &bytes)?);
+        self.root.add_item(&staged, &bytes)?;
         self.request
             .progress
             .checkpoint(ImportPoint::Staged { seq: self.seq })?;
@@ -2125,8 +2131,7 @@ fn write_state(job_dir: &Path, state: &JobState) -> Result<()> {
 
 /// Re-hashes every staged item file and compares with the root recorded when staging finished.
 fn verify_staged_root(job_dir: &Path, state: &JobState) -> Result<()> {
-    let mut root = Sha256::new();
-    root.update(ROOT_DOMAIN);
+    let mut root = StagedRoot::default();
     for seq in 0..state.item_count {
         let bytes = bounded_read(
             &job_dir.join("items").join(format!("{seq:08}.json")),
@@ -2134,10 +2139,9 @@ fn verify_staged_root(job_dir: &Path, state: &JobState) -> Result<()> {
         )
         .map_err(|_| coded("E_STAGING_CORRUPT", "A staged import item is missing"))?;
         let item = StagedItem::from_json(&bytes)?;
-        root.update(staged_item_root_digest(&item, &bytes)?);
+        root.add_item(&item, &bytes)?;
     }
-    root.update(state.item_count.to_be_bytes());
-    if Some(hex(&root.finalize())) != state.staged_root_sha256 {
+    if Some(root.finish(state.item_count)) != state.staged_root_sha256 {
         return Err(coded(
             "E_STAGING_CORRUPT",
             "The staged import does not match its recorded hash",

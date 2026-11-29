@@ -1502,3 +1502,58 @@ fn restage_after_backup_with_missing_provider_timestamps_converges() {
     assert_eq!(resumed.projected, 1);
     assert!(restored.read(&archive_id("chatgpt", A), None).is_ok());
 }
+
+#[test]
+fn verified_spool_resume_reuses_stage_nonce_without_restaging() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = Fx::new();
+    let dir = fx.source(
+        "verified-resume",
+        &[("conversations.json", &standard_export())],
+    );
+    let cap = fx.authorize("chatgpt", &dir);
+    assert!(fx
+        .run_with("chatgpt", &dir, &cap, &crash_at(ImportPoint::Verified), 1)
+        .is_err());
+
+    let nonce_before: Vec<u8> = fx
+        .store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT stage_nonce FROM import_jobs WHERE phase='verified'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    let saw_staged = Arc::new(AtomicBool::new(false));
+    let saw_staged_hook = saw_staged.clone();
+    let check_no_restage = Hook(move |point| {
+        if matches!(point, ImportPoint::Staged { .. }) {
+            saw_staged_hook.store(true, Ordering::Release);
+        }
+        Ok(())
+    });
+
+    let receipt = fx
+        .run_with("chatgpt", &dir, &cap, &check_no_restage, 1)
+        .unwrap();
+    assert!(!receipt.already_complete);
+    assert!(receipt.resumed);
+    assert_eq!(receipt.projected, 2);
+    assert_eq!(receipt.raw_only, 2);
+    assert!(!saw_staged.load(Ordering::Acquire));
+
+    let nonce_after: Vec<u8> = fx
+        .store
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT stage_nonce FROM import_jobs WHERE phase='complete'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(nonce_before, nonce_after);
+}
