@@ -21,6 +21,26 @@ Owner-run, on Windows x64, on **real** exports, into a **disposable** archive. A
 
 ## Run (one provider at a time)
 
+Encrypted vault mode (Phase 2, recommended):
+
+```powershell
+cargo build --release -p mind-place-index --features sqlcipher-preview --example import_trio_local
+```
+
+```powershell
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local -- --vault claude D:\mp-import-l1\exports\claude-export.zip D:\mp-import-l1\run-claude-vault-1
+```
+
+```powershell
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local -- --vault chatgpt D:\mp-import-l1\exports\chatgpt-export.zip D:\mp-import-l1\run-chatgpt-vault-1
+```
+
+```powershell
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local -- --vault gemini D:\mp-import-l1\exports\takeout.zip D:\mp-import-l1\run-gemini-vault-1
+```
+
+Legacy plaintext mode (Phase 1 reference, without `--vault`):
+
 ```powershell
 cargo build --release -p mind-place-archive --example import_trio_local
 ```

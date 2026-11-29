@@ -236,6 +236,41 @@ pub struct VaultImportReceipt {
     pub index_sync: IndexSyncOutcome,
 }
 
+/// Content-free integrity audit returned by [`VaultCaptureStore::verify_import_integrity_for_harness`]
+/// for the local qualification harness (`import_trio_local --vault`, design §15).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VaultImportAudit {
+    pub raw_objects: u64,
+    pub raw_hash_mismatch: u64,
+    pub evidence_objects: u64,
+    pub evidence_mismatch: u64,
+    pub archive_objects: u64,
+    pub archive_mismatch: u64,
+    pub reason_categories: std::collections::BTreeMap<String, u64>,
+    pub gemini_unread_time_shapes: std::collections::BTreeMap<String, u64>,
+}
+
+/// Strips quoted fragments (which might echo a provider field) and digits from
+/// fixed importer reasons so only the structural category remains.
+pub fn content_free_category(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().take(256) {
+        match c {
+            '\'' | '"' | '`' => {
+                out.push('…');
+                break;
+            }
+            c if c.is_ascii_digit() => {
+                if !out.ends_with('#') {
+                    out.push('#');
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Single-use proof for [`VaultCaptureStore::save_authorized_import`]. Minted
 /// only by the vault import job after the per-item checks of §5, while it
 /// holds the privacy fence. Consumed by value; neither `Clone` nor `Copy`.
@@ -1768,5 +1803,157 @@ impl VaultCaptureStore {
                 .map_err(|_| IndexError::Revoked)
         })?;
         Ok(())
+    }
+
+    /// Reads and hash-checks every published raw, evidence and projection object
+    /// for `job_key` through encrypted vault reads (design §15 harness).
+    pub fn verify_import_integrity_for_harness(
+        &self,
+        job_key: &str,
+        provider: &str,
+    ) -> Result<VaultImportAudit> {
+        use mind_place_archive::importers::gemini_takeout::GeminiTakeoutParser;
+        use std::collections::HashSet;
+
+        #[derive(Deserialize)]
+        struct HarnessEvidenceFacts {
+            schema_version: u32,
+            evidence_id: String,
+            payload_sha256: String,
+            payload_bytes: u64,
+        }
+
+        refuse_reentrant_call()?;
+        let _privacy = VaultWriterFence::privacy_reader(&self.root)
+            .map_err(|_| IndexError::InvalidEvidence)?;
+        self.gate
+            .validate_lease(self.lease)
+            .map_err(|_| IndexError::Revoked)?;
+        let storage = self.storage()?;
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = {
+            let db = self.connection()?;
+            let mut stmt = db.prepare(
+                "SELECT d.evidence_id, d.outcome, i.payload_sha256, x.reason, x.archive_id, x.snapshot_id
+                 FROM import_items_done d
+                 JOIN import_intents i ON i.job_key=d.job_key AND i.seq=d.seq
+                 LEFT JOIN import_dispositions x
+                   ON x.evidence_id=d.evidence_id AND x.job_key=d.job_key AND x.seq=d.seq
+                 WHERE d.job_key=?1
+                 ORDER BY d.seq",
+            )?;
+            let mapped = stmt.query_map([job_key], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?;
+            mapped.collect::<rusqlite::Result<_>>()?
+        };
+
+        let mut audit = VaultImportAudit::default();
+        let mut seen_raw = HashSet::new();
+        let mut seen_evidence = HashSet::new();
+        let mut seen_archive = HashSet::new();
+        for (evidence_id, outcome, payload_sha256, reason, archive_id, snapshot_id) in rows {
+            self.gate
+                .validate_lease(self.lease)
+                .map_err(|_| IndexError::Revoked)?;
+            if matches!(outcome.as_str(), "raw-only" | "rejected") {
+                let key = content_free_category(reason.as_deref().unwrap_or("(none)"));
+                *audit.reason_categories.entry(key).or_default() += 1;
+            }
+            if outcome == "source-removed" {
+                continue;
+            }
+            if seen_raw.insert(payload_sha256.clone()) {
+                audit.raw_objects += 1;
+                match storage.read(
+                    &self.gate,
+                    self.lease,
+                    ContentKind::ImportRaw,
+                    payload_sha256.as_bytes(),
+                ) {
+                    Ok(bytes) => {
+                        if format!("{:x}", Sha256::digest(bytes.as_slice())) != payload_sha256 {
+                            audit.raw_hash_mismatch += 1;
+                        } else if provider == "gemini" {
+                            if let Some(shape) =
+                                GeminiTakeoutParser::unread_time_line_shape(bytes.as_slice())
+                            {
+                                *audit.gemini_unread_time_shapes.entry(shape).or_default() += 1;
+                            }
+                        }
+                    }
+                    Err(SecurityError::Locked) => return Err(IndexError::Revoked),
+                    Err(_) => audit.raw_hash_mismatch += 1,
+                }
+            }
+            if seen_evidence.insert(evidence_id.clone()) {
+                audit.evidence_objects += 1;
+                match storage.read(
+                    &self.gate,
+                    self.lease,
+                    ContentKind::ImportEvidence,
+                    evidence_id.as_bytes(),
+                ) {
+                    Ok(bytes) => {
+                        match serde_json::from_slice::<HarnessEvidenceFacts>(bytes.as_slice()) {
+                            Ok(facts)
+                                if facts.schema_version == 1
+                                    && facts.evidence_id == evidence_id
+                                    && facts.payload_sha256 == payload_sha256
+                                    && facts.payload_bytes > 0 => {}
+                            Ok(facts)
+                                if facts.schema_version == 1
+                                    && facts.evidence_id == evidence_id
+                                    && facts.payload_sha256 == payload_sha256
+                                    && facts.payload_bytes == 0 => {}
+                            _ => audit.evidence_mismatch += 1,
+                        }
+                    }
+                    Err(SecurityError::Locked) => return Err(IndexError::Revoked),
+                    Err(_) => audit.evidence_mismatch += 1,
+                }
+            }
+            if outcome == "projected" {
+                let (Some(archive_id), Some(snapshot_id)) = (archive_id, snapshot_id) else {
+                    audit.archive_mismatch += 1;
+                    continue;
+                };
+                let identity = Self::identity(&archive_id, &snapshot_id);
+                if seen_archive.insert(identity.clone()) {
+                    audit.archive_objects += 1;
+                    match storage.read(
+                        &self.gate,
+                        self.lease,
+                        ContentKind::Archive,
+                        identity.as_bytes(),
+                    ) {
+                        Ok(bytes) => {
+                            let valid = serde_json::from_slice::<Capture>(bytes.as_slice())
+                                .ok()
+                                .is_some_and(|c| validate_stored_capture(&c).is_ok());
+                            if !valid {
+                                audit.archive_mismatch += 1;
+                            }
+                        }
+                        Err(SecurityError::Locked) => return Err(IndexError::Revoked),
+                        Err(_) => audit.archive_mismatch += 1,
+                    }
+                }
+            }
+        }
+        Ok(audit)
     }
 }
