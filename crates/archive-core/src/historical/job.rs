@@ -11,14 +11,14 @@
 
 use super::manifest::{coded, hex, unhex32, HashingReader, ManifestLimits, SourceManifest};
 use super::zip::archive_error_from_io;
+use crate::identity::{archive_id, snapshot_identity};
 use crate::importers::chatgpt_export::{ChatGptExportParser, ConversationIdTracker};
 use crate::importers::claude_export::ClaudeExportParser;
 use crate::importers::gemini_takeout::{GeminiTakeoutParser, MAX_TAKEOUT_HTML_BYTES};
 use crate::importers::{BoundedArrayLimits, ReconciledItem, RecordSpan};
 use crate::store::{
-    archive_id_for, atomic_write, bounded_read, checked_dir, hex_id, is_contained_real_dir,
-    is_transient_sharing, no_link, persist_retry, retry_transient, snapshot_identity,
-    sweep_conversation_temp_files, sweep_temp_files,
+    atomic_write, bounded_read, checked_dir, hex_id, is_contained_real_dir, is_transient_sharing,
+    no_link, persist_retry, retry_transient, sweep_conversation_temp_files, sweep_temp_files,
 };
 use crate::{ArchiveError, ArchiveStore, Capture, Result, MAX_CAPTURE_BYTES};
 use fs2::FileExt;
@@ -30,7 +30,16 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Part of the job key: a spool staged by another importer version is never reused.
-pub const IMPORTER_VERSION: &str = "mp-import-raw-01/1";
+///
+/// Bumped together with `IMPORTER_VERSION_NUMBER` whenever a parser change can change any
+/// disposition (outcome, reason, projection, metadata) for the same source bytes
+/// (MP-R1-WP01 phase 2 design §3). `/2`: the WP01 phase 1 parser changes (Claude importer,
+/// ChatGPT DAG projection, Gemini card times) changed dispositions for identical bytes.
+pub const IMPORTER_VERSION: &str = "mp-import-raw-01/2";
+
+/// Numeric form of `IMPORTER_VERSION`, stored with every vault disposition and imported
+/// snapshot. Display, audit and diagnosis only; current-revision ordering never uses it.
+pub const IMPORTER_VERSION_NUMBER: u32 = 2;
 
 const STATE_FILE: &str = "state.json";
 const MANIFEST_FILE: &str = "manifest.json";
@@ -353,7 +362,7 @@ struct JobState {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StagedSpan {
+pub(crate) struct StagedSpan {
     member_index: u32,
     member_path: String,
     member_sha256: String,
@@ -362,9 +371,10 @@ struct StagedSpan {
     span: RecordSpan,
 }
 
+/// What a staged record becomes at publication.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-enum StagedDisposition {
+pub enum StagedDisposition {
     Projected {
         capture: Box<Capture>,
         snapshot_id: String,
@@ -378,9 +388,11 @@ enum StagedDisposition {
     },
 }
 
+/// One staged record: the parser's bytes-free envelope, its source span and disposition. The
+/// raw payload is staged separately. Shared by the plaintext job and the vault job.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StagedItem {
+pub struct StagedItem {
     schema_version: u32,
     seq: u64,
     source: StagedSpan,
@@ -391,6 +403,102 @@ struct StagedItem {
     payload_bytes: u64,
     metadata_json: String,
     disposition: StagedDisposition,
+}
+
+impl StagedItem {
+    /// Parses a staged item record (bounded, unknown fields refused).
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_ITEM_JSON_BYTES {
+            return Err(coded(
+                "E_STAGING_CORRUPT",
+                "A staged import item is too large",
+            ));
+        }
+        serde_json::from_slice(bytes)
+            .map_err(|_| coded("E_STAGING_CORRUPT", "A staged import item is unreadable"))
+    }
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+    pub fn envelope_domain(&self) -> &str {
+        &self.envelope_domain
+    }
+    pub fn source_identifier(&self) -> &str {
+        &self.source_identifier
+    }
+    pub fn payload_sha256(&self) -> &str {
+        &self.payload_sha256
+    }
+    pub fn payload_bytes(&self) -> u64 {
+        self.payload_bytes
+    }
+    pub fn metadata_json(&self) -> &str {
+        &self.metadata_json
+    }
+    pub fn member_path(&self) -> &str {
+        &self.source.member_path
+    }
+    pub fn member_sha256(&self) -> &str {
+        &self.source.member_sha256
+    }
+    pub fn member_bytes(&self) -> u64 {
+        self.source.member_bytes
+    }
+    pub fn record_index(&self) -> u64 {
+        self.source.record_index
+    }
+    pub fn offset(&self) -> u64 {
+        self.source.span.offset
+    }
+    pub fn length(&self) -> u64 {
+        self.source.span.length
+    }
+    pub fn disposition(&self) -> &StagedDisposition {
+        &self.disposition
+    }
+    pub fn into_disposition(self) -> StagedDisposition {
+        self.disposition
+    }
+    /// The RAW-01 evidence id of this record (source facts only).
+    pub fn evidence_id(&self, manifest_sha256: &[u8; 32]) -> String {
+        evidence_id_from_parts(
+            manifest_sha256,
+            &self.source.member_path,
+            self.source.span.offset,
+            self.source.span.length,
+            &self.payload_sha256,
+        )
+    }
+}
+
+/// Coded, content-free historical error (`E_*: detail`), as the plaintext job reports them.
+pub fn historical_error(code: &str, detail: &str) -> ArchiveError {
+    coded(code, detail)
+}
+
+/// Bytes available to this user on the volume holding `path` (disk preflight).
+pub fn available_space(path: &Path) -> Result<u64> {
+    Ok(fs2::available_space(path)?)
+}
+
+/// Members checked and ordered exactly as the plaintext job does (provider, account files,
+/// kind versus file name, duplicates, count).
+pub fn normalized_members(request: &SourceImportRequest<'_>) -> Result<Vec<ImportMember>> {
+    normalize_members(request, request.capability.provider())
+}
+
+/// The job key for `importer_version` (the plaintext job uses [`IMPORTER_VERSION`]).
+pub fn job_key(
+    importer_version: &str,
+    provider: &str,
+    manifest: &SourceManifest,
+    members: &[ImportMember],
+    limits: &ImportJobLimits,
+) -> String {
+    job_key_for_version(importer_version, provider, manifest, members, limits)
 }
 
 /// Provenance only: identical bytes on every replay of the same item, no job, time or
@@ -450,7 +558,8 @@ struct Prepared {
 }
 
 /// Validates a staged capture at the write boundary; the reason is generic and carries no content.
-fn classify_capture(
+/// Returns the validated capture with its snapshot and archive ids (the shared identity).
+pub fn classify_capture(
     mut capture: Capture,
     provider: &str,
 ) -> std::result::Result<(Capture, String, String), String> {
@@ -466,7 +575,7 @@ fn classify_capture(
         return Err("projection rejected: attachment storage is not supported here".into());
     }
     let snapshot_id = snapshot_identity(&capture).map_err(|_| "projection rejected".to_owned())?;
-    let archive_id = archive_id_for(&capture.provider, &capture.conversation_id);
+    let archive_id = archive_id(&capture.provider, &capture.conversation_id);
     Ok((capture, snapshot_id, archive_id))
 }
 
@@ -1056,19 +1165,110 @@ impl ArchiveStore {
     ) -> Result<()> {
         let items_dir = job_dir.join("items");
         checked_dir(&items_dir)?;
+        let mut sink = PlaintextStageSink {
+            store: self,
+            items_dir: &items_dir,
+        };
+        let staged = stage_source(request, manifest, members, &mut sink)?;
+        state.item_count = staged.item_count;
+        state.staged_root_sha256 = Some(staged.staged_root_sha256);
+        state.members = staged.members;
+        state.phase = JobPhase::Verified;
+        Ok(())
+    }
+}
+
+/// Receives every staged record, in order, from [`stage_source`].
+pub trait StageSink {
+    /// Called before each member is opened.
+    fn before_member(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Persists one staged record: `raw` is the exact source slice, `item_json` the staged item
+    /// (bytes-free envelope, span and disposition). An error aborts staging.
+    fn stage(&mut self, seq: u64, raw: &[u8], item_json: &[u8]) -> Result<()>;
+}
+
+/// The plaintext job's spool: `items/<seq>.raw` then `items/<seq>.json`.
+struct PlaintextStageSink<'a> {
+    store: &'a ArchiveStore,
+    items_dir: &'a Path,
+}
+
+impl StageSink for PlaintextStageSink<'_> {
+    fn before_member(&mut self) -> Result<()> {
+        self.store.ensure_not_encrypted_vault()
+    }
+    fn stage(&mut self, seq: u64, raw: &[u8], item_json: &[u8]) -> Result<()> {
+        atomic_write(&self.items_dir.join(format!("{seq:08}.raw")), raw, true)?;
+        atomic_write(
+            &self.items_dir.join(format!("{seq:08}.json")),
+            item_json,
+            true,
+        )
+    }
+}
+
+/// Result of staging a whole source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingOutcome {
+    pub item_count: u64,
+    /// Hex root over the ordered staged item records (see [`StagedRoot`]).
+    pub staged_root_sha256: String,
+    pub members: Vec<MemberReceipt>,
+}
+
+/// Root hash over the ordered staged item records: domain, SHA-256 of each item record, count.
+pub struct StagedRoot(Sha256);
+
+impl Default for StagedRoot {
+    fn default() -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(ROOT_DOMAIN);
+        Self(hasher)
+    }
+}
+
+impl StagedRoot {
+    /// Adds one staged item to the root hash.
+    ///
+    /// Clears `capture.captured_at` on projected records (mirroring
+    /// `identity::snapshot_identity`) so restaging an unchanged export
+    /// without provider timestamps reproduces the exact same `staged_root_sha256`.
+    pub fn add_item(&mut self, staged: &StagedItem, raw_item_json: &[u8]) -> Result<()> {
+        self.0
+            .update(staged_item_root_digest(staged, raw_item_json)?);
+        Ok(())
+    }
+
+    pub fn finish(mut self, count: u64) -> String {
+        self.0.update(count.to_be_bytes());
+        hex(&self.0.finalize())
+    }
+}
+
+/// Parses every member through the hashing reader and hands each record to `sink`, in order.
+/// The bytes parsed are the bytes hashed: each member must equal its manifest entry. Shared by
+/// the plaintext job and the vault job (MP-R1-WP01 phase 2 §5.3).
+pub fn stage_source(
+    request: &SourceImportRequest<'_>,
+    manifest: &SourceManifest,
+    members: &[ImportMember],
+    sink: &mut dyn StageSink,
+) -> Result<StagingOutcome> {
+    {
         let mut stager = Stager {
             request,
-            items_dir: &items_dir,
+            sink,
             provider: request.capability.provider(),
             seq: 0,
             raw_total: 0,
-            root: Sha256::new(),
+            root: StagedRoot::default(),
             tracker: ConversationIdTracker::default(),
         };
-        stager.root.update(ROOT_DOMAIN);
         let mut member_receipts = Vec::new();
         for (index, member) in members.iter().enumerate() {
-            self.ensure_not_encrypted_vault()?;
+            stager.sink.before_member()?;
             let entry = manifest
                 .entry(&member.path)
                 .ok_or_else(|| coded("E_MEMBER_UNKNOWN", "An import member is not measured"))?;
@@ -1203,14 +1403,15 @@ impl ArchiveStore {
                 unpreserved_bytes: bytes.saturating_sub(record_bytes),
             });
         }
-        stager.root.update(stager.seq.to_be_bytes());
-        state.item_count = stager.seq;
-        state.staged_root_sha256 = Some(hex(&stager.root.finalize()));
-        state.members = member_receipts;
-        state.phase = JobPhase::Verified;
-        Ok(())
+        Ok(StagingOutcome {
+            item_count: stager.seq,
+            staged_root_sha256: stager.root.finish(stager.seq),
+            members: member_receipts,
+        })
     }
+}
 
+impl ArchiveStore {
     fn publish_items(
         &self,
         request: &SourceImportRequest<'_>,
@@ -1615,11 +1816,11 @@ struct MemberCtx {
 
 struct Stager<'a> {
     request: &'a SourceImportRequest<'a>,
-    items_dir: &'a Path,
+    sink: &'a mut dyn StageSink,
     provider: &'a str,
     seq: u64,
     raw_total: u64,
-    root: Sha256,
+    root: StagedRoot,
     tracker: ConversationIdTracker,
 }
 
@@ -1704,26 +1905,37 @@ impl Stager<'_> {
             metadata_json: envelope.metadata_json.clone(),
             disposition,
         };
-        atomic_write(
-            &self.items_dir.join(format!("{:08}.raw", self.seq)),
-            &envelope.payload_bytes,
-            true,
-        )?;
         let bytes = serde_json::to_vec(&staged)?;
         if bytes.len() > MAX_ITEM_JSON_BYTES {
             return Err(coded("E_SOURCE_LIMIT", "A staged import item is too large"));
         }
-        atomic_write(
-            &self.items_dir.join(format!("{:08}.json", self.seq)),
-            &bytes,
-            true,
-        )?;
-        self.root.update(Sha256::digest(&bytes));
+        self.sink.stage(self.seq, &envelope.payload_bytes, &bytes)?;
+        self.root.add_item(&staged, &bytes)?;
         self.request
             .progress
             .checkpoint(ImportPoint::Staged { seq: self.seq })?;
         self.seq += 1;
         Ok(())
+    }
+}
+
+/// Computes an item's contribution to `staged_root_sha256`.
+///
+/// Mirrors `identity::snapshot_identity`: observation `captured_at` (which falls
+/// back to `now_utc()` when an export omits conversation timestamps) is cleared
+/// before hashing so restaging an unchanged source reproduces the same root.
+fn staged_item_root_digest(staged: &StagedItem, raw_item_json: &[u8]) -> Result<[u8; 32]> {
+    match &staged.disposition {
+        StagedDisposition::Projected { .. } => {
+            let mut normalized = staged.clone();
+            if let StagedDisposition::Projected { capture, .. } = &mut normalized.disposition {
+                capture.captured_at.clear();
+            }
+            Ok(Sha256::digest(serde_json::to_vec(&normalized)?).into())
+        }
+        StagedDisposition::RawOnly { .. } | StagedDisposition::Rejected { .. } => {
+            Ok(Sha256::digest(raw_item_json).into())
+        }
     }
 }
 
@@ -1796,9 +2008,19 @@ fn job_key_for(
     members: &[ImportMember],
     limits: &ImportJobLimits,
 ) -> String {
+    job_key_for_version(IMPORTER_VERSION, provider, manifest, members, limits)
+}
+
+fn job_key_for_version(
+    importer_version: &str,
+    provider: &str,
+    manifest: &SourceManifest,
+    members: &[ImportMember],
+    limits: &ImportJobLimits,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"mind-place/import-job/v1\0");
-    frame(&mut hasher, IMPORTER_VERSION.as_bytes());
+    frame(&mut hasher, importer_version.as_bytes());
     frame(&mut hasher, provider.as_bytes());
     hasher.update(manifest.sha256());
     hasher.update((limits.chatgpt_stream.max_record_bytes as u64).to_be_bytes());
@@ -1909,18 +2131,17 @@ fn write_state(job_dir: &Path, state: &JobState) -> Result<()> {
 
 /// Re-hashes every staged item file and compares with the root recorded when staging finished.
 fn verify_staged_root(job_dir: &Path, state: &JobState) -> Result<()> {
-    let mut root = Sha256::new();
-    root.update(ROOT_DOMAIN);
+    let mut root = StagedRoot::default();
     for seq in 0..state.item_count {
         let bytes = bounded_read(
             &job_dir.join("items").join(format!("{seq:08}.json")),
             MAX_ITEM_JSON_BYTES,
         )
         .map_err(|_| coded("E_STAGING_CORRUPT", "A staged import item is missing"))?;
-        root.update(Sha256::digest(&bytes));
+        let item = StagedItem::from_json(&bytes)?;
+        root.add_item(&item, &bytes)?;
     }
-    root.update(state.item_count.to_be_bytes());
-    if Some(hex(&root.finalize())) != state.staged_root_sha256 {
+    if Some(root.finish(state.item_count)) != state.staged_root_sha256 {
         return Err(coded(
             "E_STAGING_CORRUPT",
             "The staged import does not match its recorded hash",

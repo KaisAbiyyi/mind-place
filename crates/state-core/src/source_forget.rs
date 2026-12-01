@@ -29,6 +29,38 @@ pub struct SourceForgetPreview {
     /// False: archive/object enumeration and backup disposition are mandatory.
     pub physical_inventory_complete: bool,
     pub retained_backup_review_required: bool,
+    /// Import evidence that names this source, counted by the encrypted
+    /// archive inside this step's privacy lock and bound into
+    /// `preview_sha256` (MP-R1-WP01 phase 2 §7). `None` without a hook.
+    pub import_impact: Option<ImportForgetImpact>,
+}
+
+/// Vault import records that name a source (counted by index-core).
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct ImportForgetImpact {
+    /// Distinct import evidence records.
+    pub evidence: u64,
+    /// Import disposition rows (all importer versions and jobs).
+    pub dispositions: u64,
+}
+
+/// Counts import records for a source id. It runs INSIDE the forget step's
+/// own exclusive privacy lock and state transaction, so an import cannot
+/// change the count between this call and the commit. It must not take the
+/// privacy fence itself.
+pub type ImportImpactHook<'a> = &'a dyn Fn(&str) -> Result<ImportForgetImpact>;
+
+/// Binds the import count into the preview hash. Without a hook the hash is
+/// exactly the earlier one.
+fn bind_import_impact(impact_sha256: String, import: Option<ImportForgetImpact>) -> String {
+    match import {
+        None => impact_sha256,
+        Some(import) => sha(format!(
+            "mp-r1-import-impact/v1\0{impact_sha256}\0{}\0{}",
+            import.evidence, import.dispositions
+        )
+        .as_bytes()),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -226,7 +258,72 @@ impl StateStore {
         source_id: &str,
         reason: &str,
     ) -> Result<SourceForgetPreview> {
-        self.preview_forget(Actor::Admin(admin_token_sha256), source_id, reason)
+        self.preview_forget(Actor::Admin(admin_token_sha256), source_id, reason, None)
+    }
+
+    /// As [`Self::preview_source_forget`], also counting vault import records
+    /// of the source inside the privacy lock and binding them into the hash.
+    pub fn preview_source_forget_with_import_impact(
+        &self,
+        admin_token_sha256: &str,
+        source_id: &str,
+        reason: &str,
+        import_impact: ImportImpactHook<'_>,
+    ) -> Result<SourceForgetPreview> {
+        self.preview_forget(
+            Actor::Admin(admin_token_sha256),
+            source_id,
+            reason,
+            Some(import_impact),
+        )
+    }
+
+    /// As [`Self::preview_source_forget_as_owner`], with the import count.
+    pub fn preview_source_forget_as_owner_with_import_impact(
+        &self,
+        owner: OwnerReauthentication,
+        source_id: &str,
+        reason: &str,
+        import_impact: ImportImpactHook<'_>,
+    ) -> Result<SourceForgetPreview> {
+        self.preview_forget(Actor::Owner(owner), source_id, reason, Some(import_impact))
+    }
+
+    /// As [`Self::confirm_source_forget`]; re-counts import records under the
+    /// same lock, so an import since the preview invalidates it.
+    pub fn confirm_source_forget_with_import_impact(
+        &self,
+        admin_token_sha256: &str,
+        source_id: &str,
+        one_time_token: &str,
+        preview_sha256: &str,
+        import_impact: ImportImpactHook<'_>,
+    ) -> Result<SourceForgetProgress> {
+        self.confirm_forget(
+            Actor::Admin(admin_token_sha256),
+            source_id,
+            one_time_token,
+            preview_sha256,
+            Some(import_impact),
+        )
+    }
+
+    /// As [`Self::confirm_source_forget_as_owner`], with the import re-count.
+    pub fn confirm_source_forget_as_owner_with_import_impact(
+        &self,
+        owner: OwnerReauthentication,
+        source_id: &str,
+        one_time_token: &str,
+        preview_sha256: &str,
+        import_impact: ImportImpactHook<'_>,
+    ) -> Result<SourceForgetProgress> {
+        self.confirm_forget(
+            Actor::Owner(owner),
+            source_id,
+            one_time_token,
+            preview_sha256,
+            Some(import_impact),
+        )
     }
 
     /// Trusted desktop path: the local owner, freshly re-authenticated in the
@@ -237,7 +334,7 @@ impl StateStore {
         source_id: &str,
         reason: &str,
     ) -> Result<SourceForgetPreview> {
-        self.preview_forget(Actor::Owner(owner), source_id, reason)
+        self.preview_forget(Actor::Owner(owner), source_id, reason, None)
     }
 
     fn preview_forget(
@@ -245,6 +342,7 @@ impl StateStore {
         actor: Actor<'_>,
         source_id: &str,
         reason: &str,
+        import_hook: Option<ImportImpactHook<'_>>,
     ) -> Result<SourceForgetPreview> {
         require_vault(self)?;
         if reason.trim().is_empty() || reason.len() > 4096 {
@@ -259,6 +357,8 @@ impl StateStore {
             return Err(StateError::MemoryDenied);
         }
         let (claims, shared, impact_sha256) = impact(&tx, source_id, &actor)?;
+        let import_impact = import_hook.map(|hook| hook(source_id)).transpose()?;
+        let impact_sha256 = bind_import_impact(impact_sha256, import_impact);
         let mut token = [0u8; 32];
         getrandom::fill(&mut token).map_err(|_| StateError::Corrupt)?;
         let one_time_token = hex(&token);
@@ -293,6 +393,7 @@ impl StateStore {
             expires_at_ms,
             physical_inventory_complete: false,
             retained_backup_review_required: true,
+            import_impact,
         })
     }
 
@@ -312,6 +413,7 @@ impl StateStore {
             source_id,
             one_time_token,
             preview_sha256,
+            None,
         )
     }
 
@@ -329,6 +431,7 @@ impl StateStore {
             source_id,
             one_time_token,
             preview_sha256,
+            None,
         )
     }
 
@@ -338,6 +441,7 @@ impl StateStore {
         source_id: &str,
         one_time_token: &str,
         preview_sha256: &str,
+        import_hook: Option<ImportImpactHook<'_>>,
     ) -> Result<SourceForgetProgress> {
         require_vault(self)?;
         if !source_id_valid(source_id)
@@ -374,6 +478,9 @@ impl StateStore {
             return Err(StateError::MemoryDenied);
         }
         let (_, _, actual) = impact(&tx, source_id, &actor)?;
+        // Re-counted under the same exclusive privacy lock as the commit.
+        let import_impact = import_hook.map(|hook| hook(source_id)).transpose()?;
+        let actual = bind_import_impact(actual, import_impact);
         if actual != intent.impact_sha256 || actual != preview_sha256 {
             return Err(StateError::MemoryDenied);
         }

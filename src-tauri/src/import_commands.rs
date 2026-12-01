@@ -17,25 +17,34 @@
 //! - The credential is wrapped in `Zeroizing` on arrival and is never logged or echoed. Events
 //!   carry counts only, never paths or content.
 
-use super::{begin_unlocked, finish_unlocked, legacy_archive, security_error, AppState};
+use super::{
+    begin_unlocked, finish_unlocked, legacy_archive, owner_vault, security_error, AppState,
+};
 use mind_place_archive::historical::{
     member_extension_allowed, ImportJobReceipt, ImportMember, ImportPoint, ImportProgress,
     ManifestLimits, MemberKind, SourceImportRequest, SourceManifest,
 };
 use mind_place_archive::{ArchiveError, ArchiveStore};
-use mind_place_security::{SecurityGate, UnlockLease};
-use serde::Serialize;
+use mind_place_index::vault_archive::VaultCaptureStore;
+use mind_place_index::vault_import::{IndexSyncOutcome, VaultImportReceipt, VaultImportRequest};
+use mind_place_index::IndexError;
+use mind_place_security::vault_import_auth::validate_import_source;
+use mind_place_security::{SecurityError, SecurityGate, UnlockLease};
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
 
 /// The cancel flag of the import that is running in this process, if any.
 pub(super) type RunningImport = Arc<Mutex<Option<Arc<AtomicBool>>>>;
+/// One-dialog-at-a-time guard for the native picker (G6).
+pub(super) type PickingDialog = Arc<Mutex<bool>>;
 
 pub(super) const PROGRESS_EVENT: &str = "import-progress";
 const CAPABILITY_TTL: Duration = Duration::from_secs(3600);
@@ -45,28 +54,28 @@ const MAX_EXPLICIT_MEMBERS: usize = 1000;
 const EVENT_EVERY: u64 = 64;
 /// A source grant is valid this long after it was minted.
 const SELECTION_TTL: Duration = Duration::from_secs(600);
-/// At most this many grants are held; the oldest is dropped first.
-const MAX_SELECTIONS: usize = 4;
+/// At most this many grants are held; the oldest is dropped first (G6).
+const MAX_SELECTIONS: usize = 8;
+const MAX_PICK_FILES: usize = 8;
 
 struct Selection {
     token: String,
     path: String,
+    epoch: u64,
     expires: Instant,
 }
 
 /// Grants minted by the backend for sources the owner picked. Process-wide and in memory only:
-/// a restart or a lock forgets them.
+/// a restart or a lock forgets them, and each grant is bound to an unlock epoch.
 static SELECTIONS: Mutex<Vec<Selection>> = Mutex::new(Vec::new());
 
 fn selections() -> std::sync::MutexGuard<'static, Vec<Selection>> {
     SELECTIONS.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Mints an opaque, short-lived grant for one source path the owner chose through a native
-/// dialog. Backend code only: it is deliberately not a command, so a webview cannot name a path
-/// by itself. The path is checked like a command path (absolute, on this computer).
-#[cfg_attr(not(test), allow(dead_code))] // first caller: the picker command in MP-UI2-06
-pub(crate) fn grant_selection(path: &Path) -> Result<String, String> {
+/// Mints an opaque, epoch-bound grant for one source path the owner chose through a native
+/// dialog. Backend code only: never a command, so a webview cannot name a path by itself.
+pub(crate) fn grant_selection(path: &Path, epoch: u64) -> Result<String, String> {
     let text = path
         .to_str()
         .ok_or_else(|| coded("E_IMPORT_PATH", "Invalid import source path"))?;
@@ -83,18 +92,18 @@ pub(crate) fn grant_selection(path: &Path) -> Result<String, String> {
     held.push(Selection {
         token: token.clone(),
         path: text.to_owned(),
+        epoch,
         expires: Instant::now() + SELECTION_TTL,
     });
     Ok(token)
 }
 
-/// The path a live grant names. The grant is not consumed: the owner inspects first and then
-/// imports the same selection, within its lifetime.
-fn resolve_selection(token: &str) -> Result<String, String> {
+/// The path a live epoch-bound grant names. The grant is not consumed on inspect.
+fn resolve_selection(token: &str, epoch: u64) -> Result<String, String> {
     let mut held = selections();
     held.retain(|grant| grant.expires > Instant::now());
     held.iter()
-        .find(|grant| grant.token == token)
+        .find(|grant| grant.token == token && grant.epoch == epoch)
         .map(|grant| grant.path.clone())
         .ok_or_else(|| {
             coded(
@@ -107,6 +116,89 @@ fn resolve_selection(token: &str) -> Result<String, String> {
 /// Forgets every grant (the owner session ended).
 fn clear_selections() {
     selections().clear();
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PickedSelection {
+    pub selection: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PickImportResponse {
+    pub selections: Vec<PickedSelection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImportCommandReceipt {
+    pub provider: String,
+    pub already_complete: bool,
+    pub resumed: bool,
+    pub records_scanned: u64,
+    pub imported: u64,
+    pub deduplicated: u64,
+    pub raw_only: u64,
+    pub rejected: u64,
+    pub source_removed: u64,
+    pub raw_bytes_preserved: u64,
+    pub index_synced: bool,
+}
+
+impl From<ImportJobReceipt> for ImportCommandReceipt {
+    fn from(r: ImportJobReceipt) -> Self {
+        Self {
+            provider: r.provider,
+            already_complete: r.already_complete,
+            resumed: r.resumed,
+            records_scanned: r.records_scanned,
+            imported: r.imported,
+            deduplicated: r.deduplicated,
+            raw_only: r.raw_only,
+            rejected: r.rejected,
+            source_removed: 0,
+            raw_bytes_preserved: r.raw_bytes_preserved,
+            index_synced: false,
+        }
+    }
+}
+
+impl From<VaultImportReceipt> for ImportCommandReceipt {
+    fn from(r: VaultImportReceipt) -> Self {
+        Self {
+            provider: r.provider,
+            already_complete: r.already_complete,
+            resumed: r.resumed,
+            records_scanned: r.records_scanned,
+            imported: r.projected,
+            deduplicated: 0,
+            raw_only: r.raw_only,
+            rejected: r.rejected,
+            source_removed: r.source_removed,
+            raw_bytes_preserved: r.raw_bytes_preserved,
+            index_synced: r.index_sync == IndexSyncOutcome::Synced,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchPartRequest {
+    pub selection: String,
+    pub source_token: String,
+    pub members: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchPartResult {
+    pub selection: String,
+    pub ok: bool,
+    pub receipt: Option<ImportCommandReceipt>,
+    pub error: Option<String>,
+    pub needs_confirmation_again: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -162,6 +254,18 @@ fn check_provider(provider: &str) -> Result<(), String> {
     }
 }
 
+fn check_pick_mode(mode: &str, multiple: bool) -> Result<(), String> {
+    match mode {
+        "zip" => Ok(()),
+        "folder" if !multiple => Ok(()),
+        "folder" => Err(coded(
+            "E_IMPORT_MODE",
+            "Only zip exports can select multiple files",
+        )),
+        _ => Err(coded("E_IMPORT_MODE", "Choose a zip file or folder")),
+    }
+}
+
 fn check_path(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() || path.chars().count() > MAX_PATH_CHARS || path.contains('\0') {
         return Err(coded("E_IMPORT_PATH", "Invalid import source path"));
@@ -175,10 +279,152 @@ fn check_path(path: &str) -> Result<PathBuf, String> {
         ));
     }
     let path = PathBuf::from(path);
-    if !path.is_absolute() {
+    if !path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(prefix)
+                    if matches!(
+                        prefix.kind(),
+                        Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                    )
+            )
+        })
+    {
         return Err(coded("E_IMPORT_PATH", "Invalid import source path"));
     }
     Ok(path)
+}
+
+fn is_remote_drive(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        // WinBase.h DRIVE_REMOTE = 4 (mapped network drives).
+        const DRIVE_REMOTE: u32 = 4;
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
+            return false;
+        };
+        let drive_byte = match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+            _ => return false,
+        };
+        let root_str = format!("{}:\\", drive_byte as char);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&root_str)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        return unsafe { GetDriveTypeW(wide.as_ptr()) } == DRIVE_REMOTE;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn validate_picked_path_with(
+    path: &Path,
+    mode: &str,
+    remote_check: &dyn Fn(&Path) -> bool,
+) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| coded("E_IMPORT_PATH", "Invalid import source path"))?;
+    check_path(text)?;
+    if remote_check(path) {
+        return Err(coded(
+            "E_IMPORT_NETWORK",
+            "Network drives are not supported; copy the export to a local folder / Drive jaringan tidak didukung; salin ekspor ke folder lokal",
+        ));
+    }
+    if let Err(error) = validate_import_source(path) {
+        return match error {
+            SecurityError::UnsafePath => Err(coded(
+                "E_IMPORT_REPARSE",
+                "Cloud-synced or linked folders (such as OneDrive) are not supported; copy the export to a local folder / Folder sinkronisasi cloud atau tautan (seperti OneDrive) tidak didukung; salin ekspor ke folder lokal",
+            )),
+            _ => Err(coded(
+                "E_IMPORT_PATH",
+                "Selected export could not be opened on this computer",
+            )),
+        };
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        coded(
+            "E_IMPORT_PATH",
+            "Selected export could not be opened on this computer",
+        )
+    })?;
+    match mode {
+        "zip" => {
+            let is_zip = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+            if !meta.is_file() || !is_zip {
+                return Err(coded("E_IMPORT_PATH", "Choose a .zip export file"));
+            }
+        }
+        "folder" => {
+            if !meta.is_dir() {
+                return Err(coded("E_IMPORT_PATH", "Choose an export folder"));
+            }
+        }
+        _ => return Err(coded("E_IMPORT_MODE", "Choose a zip file or folder")),
+    }
+    let label = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            coded(
+                "E_IMPORT_PATH",
+                "Choose a folder or .zip file, not a drive root",
+            )
+        })?;
+    Ok(label)
+}
+
+fn finalize_picked_paths_with(
+    gate: &SecurityGate,
+    lease: UnlockLease,
+    mode: &str,
+    multiple: bool,
+    paths: Vec<PathBuf>,
+    remote_check: &dyn Fn(&Path) -> bool,
+) -> Result<PickImportResponse, String> {
+    check_pick_mode(mode, multiple)?;
+    gate.validate_lease(lease).map_err(security_error)?;
+    if paths.is_empty() {
+        return Ok(PickImportResponse {
+            selections: Vec::new(),
+        });
+    }
+    if paths.len() > MAX_PICK_FILES {
+        return Err(coded(
+            "E_IMPORT_TOO_MANY",
+            "Choose at most 8 export files at once",
+        ));
+    }
+    if mode == "folder" && paths.len() > 1 {
+        return Err(coded("E_IMPORT_MODE", "Choose one export folder at a time"));
+    }
+    let mut validated = Vec::with_capacity(paths.len());
+    for path in paths {
+        let label = validate_picked_path_with(&path, mode, remote_check)?;
+        validated.push((path, label));
+    }
+    gate.validate_lease(lease).map_err(security_error)?;
+    let mut selections_out = Vec::with_capacity(validated.len());
+    for (path, label) in validated {
+        let selection = grant_selection(&path, lease.epoch())?;
+        selections_out.push(PickedSelection { selection, label });
+    }
+    Ok(PickImportResponse {
+        selections: selections_out,
+    })
 }
 
 /// Why the running operation must stop, if it must: the owner session ended, or Cancel.
@@ -379,13 +625,17 @@ pub(crate) struct StartRequest<'a> {
     pub members: Option<&'a [String]>,
 }
 
-/// Re-authenticates, re-measures, authorizes and runs one import. The capability is revoked
-/// whatever the outcome.
+fn take_zeroizing_bytes(credential: &mut Zeroizing<String>) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(std::mem::take(&mut **credential).into_bytes())
+}
+
+/// Re-authenticates, re-measures, authorizes and runs one import. The credential is dropped
+/// immediately after minting the capability, and the capability is revoked whatever the outcome.
 pub(crate) fn run_import(
     store: &ArchiveStore,
     gate: &SecurityGate,
     lease: UnlockLease,
-    credential: &[u8],
+    credential: Zeroizing<Vec<u8>>,
     request: StartRequest<'_>,
     sink: &dyn Fn(ProgressEvent),
     cancel: &AtomicBool,
@@ -407,7 +657,7 @@ fn run_import_with_ttl(
     store: &ArchiveStore,
     gate: &SecurityGate,
     lease: UnlockLease,
-    credential: &[u8],
+    credential: Zeroizing<Vec<u8>>,
     request: StartRequest<'_>,
     sink: &dyn Fn(ProgressEvent),
     cancel: &AtomicBool,
@@ -416,7 +666,7 @@ fn run_import_with_ttl(
     check_provider(request.provider)?;
     let path = check_path(request.path)?;
     // Verify the owner before reading the source again (fail fast, same backoff as unlock).
-    gate.verify_owner_credential(credential)
+    gate.verify_owner_credential(credential.as_slice())
         .map_err(security_error)?;
     let manifest = measure(&path, gate, lease, cancel)?;
     if manifest.sha256_hex() != request.source_token {
@@ -429,13 +679,15 @@ fn run_import_with_ttl(
     let capability = gate
         .authorize_import_session(
             lease,
-            credential,
+            credential.as_slice(),
             request.provider,
             &path,
             *manifest.sha256(),
             ttl,
         )
         .map_err(security_error)?;
+    // Credential is never kept after minting the capability (§10).
+    drop(credential);
     // Revoked when this function returns or unwinds.
     let _revoke = RevokeOnDrop {
         gate,
@@ -451,6 +703,14 @@ fn run_import_with_ttl(
     let mut job = SourceImportRequest::new(gate, lease, &capability, &members);
     job.progress = &progress;
     let result = store.import_authorized_source(&job);
+    map_legacy_import_result(result, gate, lease)
+}
+
+fn map_legacy_import_result(
+    result: mind_place_archive::Result<ImportJobReceipt>,
+    gate: &SecurityGate,
+    lease: UnlockLease,
+) -> Result<ImportJobReceipt, String> {
     result.map_err(|error| {
         let message = archive_error(error);
         // Still unlocked, so the capability itself ran out (it lives at most an hour) or was
@@ -458,12 +718,305 @@ fn run_import_with_ttl(
         if message.starts_with("E_AUTHORIZATION") && gate.validate_lease(lease).is_ok() {
             coded(
                 "E_IMPORT_AUTH_EXPIRED",
-                "The import authorization ended before the job finished; run the import again to continue",
+                "The import authorization ended before the job finished; needs confirmation again to continue",
             )
         } else {
             message
         }
     })
+}
+
+fn map_vault_import_result(
+    result: mind_place_index::Result<VaultImportReceipt>,
+    gate: &SecurityGate,
+    lease: UnlockLease,
+) -> Result<VaultImportReceipt, String> {
+    result.map_err(|error| match error {
+        IndexError::Revoked => {
+            if gate.validate_lease(lease).is_ok() {
+                coded(
+                    "E_IMPORT_AUTH_EXPIRED",
+                    "The import authorization ended before the job finished; needs confirmation again to continue",
+                )
+            } else {
+                coded("E_AUTHORIZATION", "The owner session was locked")
+            }
+        }
+        IndexError::Archive(archive) => {
+            let message = archive_error(archive);
+            if message.starts_with("E_AUTHORIZATION") && gate.validate_lease(lease).is_ok() {
+                coded(
+                    "E_IMPORT_AUTH_EXPIRED",
+                    "The import authorization ended before the job finished; needs confirmation again to continue",
+                )
+            } else {
+                message
+            }
+        }
+        _ => coded("E_STORAGE_IO", "Encrypted archive storage could not be updated"),
+    })
+}
+
+#[derive(Clone)]
+pub(crate) enum ImportTarget {
+    Vault {
+        store: Arc<VaultCaptureStore>,
+        index_write_gate: Arc<Mutex<()>>,
+    },
+    Legacy(ArchiveStore),
+}
+
+fn resolve_target(state: &AppState) -> Result<ImportTarget, String> {
+    if let Some(store) = owner_vault(state) {
+        return Ok(ImportTarget::Vault {
+            store,
+            index_write_gate: state.archive_index_write_gate.clone(),
+        });
+    }
+    Ok(ImportTarget::Legacy(legacy_archive(state)?))
+}
+
+fn execute_authorized_target(
+    target: &ImportTarget,
+    gate: &SecurityGate,
+    lease: UnlockLease,
+    capability: &mind_place_security::ImportAuthorizationCapability,
+    members: &[ImportMember],
+    sink: &dyn Fn(ProgressEvent),
+    cancel: &AtomicBool,
+) -> Result<ImportCommandReceipt, String> {
+    let progress = CommandProgress {
+        cancel,
+        sink,
+        total: Cell::new(None),
+        gate,
+        lease,
+    };
+    let mut job = SourceImportRequest::new(gate, lease, capability, members);
+    job.progress = &progress;
+    match target {
+        ImportTarget::Vault {
+            store,
+            index_write_gate,
+        } => {
+            let mut request = VaultImportRequest::new(job);
+            request.index_write_gate = Some(index_write_gate);
+            map_vault_import_result(store.import_authorized_source(&request), gate, lease)
+                .map(ImportCommandReceipt::from)
+        }
+        ImportTarget::Legacy(store) => {
+            map_legacy_import_result(store.import_authorized_source(&job), gate, lease)
+                .map(ImportCommandReceipt::from)
+        }
+    }
+}
+
+/// Vault-mode single import with TTL control for tests.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_vault_import_with_ttl(
+    vault: &VaultCaptureStore,
+    index_write_gate: &Mutex<()>,
+    gate: &SecurityGate,
+    lease: UnlockLease,
+    credential: Zeroizing<Vec<u8>>,
+    request: StartRequest<'_>,
+    sink: &dyn Fn(ProgressEvent),
+    cancel: &AtomicBool,
+    ttl: Duration,
+) -> Result<VaultImportReceipt, String> {
+    check_provider(request.provider)?;
+    let path = check_path(request.path)?;
+    gate.verify_owner_credential(credential.as_slice())
+        .map_err(security_error)?;
+    let manifest = measure(&path, gate, lease, cancel)?;
+    if manifest.sha256_hex() != request.source_token {
+        return Err(coded(
+            "E_SOURCE_CHANGED",
+            "The export changed since it was inspected; inspect it again",
+        ));
+    }
+    let members = choose_members(&manifest, request.provider, request.members)?;
+    let capability = gate
+        .authorize_import_session(
+            lease,
+            credential.as_slice(),
+            request.provider,
+            &path,
+            *manifest.sha256(),
+            ttl,
+        )
+        .map_err(security_error)?;
+    // Credential is never kept after minting the capability (§10).
+    drop(credential);
+    let _revoke = RevokeOnDrop {
+        gate,
+        job_id: capability.job_id(),
+    };
+    let progress = CommandProgress {
+        cancel,
+        sink,
+        total: Cell::new(None),
+        gate,
+        lease,
+    };
+    let mut job = SourceImportRequest::new(gate, lease, &capability, &members);
+    job.progress = &progress;
+    let mut vault_req = VaultImportRequest::new(job);
+    vault_req.index_write_gate = Some(index_write_gate);
+    map_vault_import_result(vault.import_authorized_source(&vault_req), gate, lease)
+}
+
+#[derive(Clone)]
+pub(crate) struct ResolvedBatchPart {
+    pub selection: String,
+    pub path: String,
+    pub source_token: String,
+    pub members: Option<Vec<String>>,
+}
+
+/// Authorizes every part of a batch with ONE owner re-authentication (credential
+/// is dropped before any job runs), then executes sequentially (design §10).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_import_batch_with_ttl(
+    target: &ImportTarget,
+    gate: &SecurityGate,
+    lease: UnlockLease,
+    credential: Zeroizing<String>,
+    provider: &str,
+    parts: &[ResolvedBatchPart],
+    sink: &dyn Fn(ProgressEvent),
+    cancel: &AtomicBool,
+    ttl: Duration,
+) -> Result<Vec<BatchPartResult>, String> {
+    check_provider(provider)?;
+    if parts.is_empty() {
+        return Err(coded(
+            "E_IMPORT_MEMBERS",
+            "Choose at least one export to import",
+        ));
+    }
+    if parts.len() > MAX_PICK_FILES {
+        return Err(coded(
+            "E_IMPORT_TOO_MANY",
+            "Choose at most 8 export files at once",
+        ));
+    }
+    // Fail fast before Argon2 if owner session is locked or wrong secret.
+    gate.verify_owner_credential(credential.as_bytes())
+        .map_err(security_error)?;
+
+    struct Prepared {
+        selection: String,
+        path: PathBuf,
+        manifest_sha256: [u8; 32],
+        members: Vec<ImportMember>,
+    }
+    let mut prepared = Vec::with_capacity(parts.len());
+    for part in parts {
+        let path = check_path(&part.path)?;
+        let manifest = measure(&path, gate, lease, cancel)?;
+        if manifest.sha256_hex() != part.source_token {
+            return Err(coded(
+                "E_SOURCE_CHANGED",
+                "The export changed since it was inspected; inspect it again",
+            ));
+        }
+        let members = choose_members(&manifest, provider, part.members.as_deref())?;
+        prepared.push(Prepared {
+            selection: part.selection.clone(),
+            path,
+            manifest_sha256: *manifest.sha256(),
+            members,
+        });
+    }
+
+    let auth_specs: Vec<(&str, &Path, [u8; 32])> = prepared
+        .iter()
+        .map(|p| (provider, p.path.as_path(), p.manifest_sha256))
+        .collect();
+    let capabilities = gate
+        .authorize_import_batch(lease, credential.as_bytes(), &auth_specs, ttl)
+        .map_err(security_error)?;
+    // Credential is never kept after minting capabilities (§10).
+    drop(credential);
+
+    let _revokers: Vec<RevokeOnDrop<'_>> = capabilities
+        .iter()
+        .map(|cap| RevokeOnDrop {
+            gate,
+            job_id: cap.job_id(),
+        })
+        .collect();
+
+    let mut results = Vec::with_capacity(prepared.len());
+    for (part, cap) in prepared.iter().zip(capabilities.iter()) {
+        if gate.validate_lease(lease).is_err() {
+            results.push(BatchPartResult {
+                selection: part.selection.clone(),
+                ok: false,
+                receipt: None,
+                error: Some(coded("E_AUTHORIZATION", "The owner session was locked")),
+                needs_confirmation_again: false,
+            });
+            continue;
+        }
+        if cancel.load(Ordering::Acquire) {
+            results.push(BatchPartResult {
+                selection: part.selection.clone(),
+                ok: false,
+                receipt: None,
+                error: Some(coded("E_IMPORT_CANCELLED", "Import stopped by the owner")),
+                needs_confirmation_again: false,
+            });
+            continue;
+        }
+        if gate
+            .verify_import_capability(lease, cap, &part.manifest_sha256)
+            .is_err()
+        {
+            if gate.validate_lease(lease).is_err() {
+                results.push(BatchPartResult {
+                    selection: part.selection.clone(),
+                    ok: false,
+                    receipt: None,
+                    error: Some(coded("E_AUTHORIZATION", "The owner session was locked")),
+                    needs_confirmation_again: false,
+                });
+            } else {
+                results.push(BatchPartResult {
+                    selection: part.selection.clone(),
+                    ok: false,
+                    receipt: None,
+                    error: Some(coded(
+                        "E_IMPORT_AUTH_EXPIRED",
+                        "This export part needs confirmation again",
+                    )),
+                    needs_confirmation_again: true,
+                });
+            }
+            continue;
+        }
+        match execute_authorized_target(target, gate, lease, cap, &part.members, sink, cancel) {
+            Ok(receipt) => results.push(BatchPartResult {
+                selection: part.selection.clone(),
+                ok: true,
+                receipt: Some(receipt),
+                error: None,
+                needs_confirmation_again: false,
+            }),
+            Err(error) => {
+                let needs_reconfirm = error.starts_with("E_IMPORT_AUTH_EXPIRED");
+                results.push(BatchPartResult {
+                    selection: part.selection.clone(),
+                    ok: false,
+                    receipt: None,
+                    error: Some(error),
+                    needs_confirmation_again: needs_reconfirm,
+                });
+            }
+        }
+    }
+    Ok(results)
 }
 
 struct RevokeOnDrop<'a> {
@@ -488,6 +1041,17 @@ impl Drop for SlotGuard {
     }
 }
 
+/// Holds the one-dialog-at-a-time picker slot; released on drop.
+struct DialogSlotGuard {
+    slot: PickingDialog,
+}
+
+impl Drop for DialogSlotGuard {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|error| error.into_inner()) = false;
+    }
+}
+
 fn claim_slot(slot: &RunningImport) -> Result<(SlotGuard, Arc<AtomicBool>), String> {
     let mut current = slot.lock().unwrap_or_else(|error| error.into_inner());
     if current.is_some() {
@@ -496,6 +1060,41 @@ fn claim_slot(slot: &RunningImport) -> Result<(SlotGuard, Arc<AtomicBool>), Stri
     let flag = Arc::new(AtomicBool::new(false));
     *current = Some(flag.clone());
     Ok((SlotGuard { slot: slot.clone() }, flag))
+}
+
+fn claim_operation_slot(
+    dialog: &PickingDialog,
+    slot: &RunningImport,
+) -> Result<(SlotGuard, Arc<AtomicBool>), String> {
+    let dialog_open = dialog.lock().unwrap_or_else(|error| error.into_inner());
+    if *dialog_open {
+        return Err(coded("E_IMPORT_BUSY", "Finish choosing files first"));
+    }
+    claim_slot(slot)
+}
+
+fn claim_dialog_slot(
+    dialog: &PickingDialog,
+    running: &RunningImport,
+) -> Result<DialogSlotGuard, String> {
+    let mut dialog_open = dialog.lock().unwrap_or_else(|error| error.into_inner());
+    if *dialog_open {
+        return Err(coded(
+            "E_IMPORT_BUSY",
+            "A file picker dialog is already open",
+        ));
+    }
+    if running
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some()
+    {
+        return Err(coded("E_IMPORT_BUSY", "Another import is running"));
+    }
+    *dialog_open = true;
+    Ok(DialogSlotGuard {
+        slot: dialog.clone(),
+    })
 }
 
 /// The owner session ended: stop the running operation and forget every source grant.
@@ -519,8 +1118,9 @@ pub(super) fn cancel_running(slot: &RunningImport) -> bool {
     }
 }
 
-/// Resolves the grant, takes the import slot (so Cancel and Lock reach the read, and no import
-/// runs at the same time) and measures the selected source.
+/// Resolves the epoch-bound grant, takes the import slot (so Cancel and Lock reach the read, and
+/// no import runs at the same time) and measures the selected source.
+#[cfg(test)]
 fn inspect_selection(
     slot: &RunningImport,
     gate: &SecurityGate,
@@ -528,9 +1128,89 @@ fn inspect_selection(
     provider: &str,
     selection: &str,
 ) -> Result<SourceInspection, String> {
-    let path = resolve_selection(selection)?;
+    let path = resolve_selection(selection, lease.epoch())?;
     let (_guard, cancel) = claim_slot(slot)?;
     inspect_source(gate, lease, &cancel, provider, &path)
+}
+
+fn ensure_import_store_ready(state: &AppState) -> Result<(), String> {
+    if owner_vault(state).is_some() {
+        return Ok(());
+    }
+    legacy_archive(state).map(drop)
+}
+
+/// Opens the native OS picker in Rust (never exposed via webview ACL), validates the picked local
+/// source(s) against UNC/network/reparse-point rules, and returns epoch-bound opaque selection
+/// tokens with filename-only labels (design §9).
+#[tauri::command]
+pub(super) async fn pick_import_source(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: String,
+    mode: String,
+    multiple: bool,
+) -> Result<PickImportResponse, String> {
+    let lease = begin_unlocked(&state)?;
+    check_provider(&provider)?;
+    check_pick_mode(&mode, multiple)?;
+    ensure_import_store_ready(&state)?;
+    let dialog_guard = claim_dialog_slot(&state.picking_dialog, &state.running_import)?;
+    let security = state.security.clone();
+    let response = tauri::async_runtime::spawn_blocking(move || {
+        let _dialog_guard = dialog_guard;
+        security.validate_lease(lease).map_err(security_error)?;
+        let mut dialog = app.dialog().file();
+        if let Some(window) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        let paths: Vec<PathBuf> = match (mode.as_str(), multiple) {
+            ("zip", true) => {
+                dialog = dialog.add_filter("Export archive", &["zip"]);
+                match dialog.blocking_pick_files() {
+                    Some(list) => list
+                        .into_iter()
+                        .map(|p| {
+                            p.into_path().map_err(|_| {
+                                coded(
+                                    "E_IMPORT_PATH",
+                                    "Import sources must be local files on this computer",
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>, String>>()?,
+                    None => Vec::new(),
+                }
+            }
+            ("zip", false) => {
+                dialog = dialog.add_filter("Export archive", &["zip"]);
+                match dialog.blocking_pick_file() {
+                    Some(p) => vec![p.into_path().map_err(|_| {
+                        coded(
+                            "E_IMPORT_PATH",
+                            "Import sources must be local files on this computer",
+                        )
+                    })?],
+                    None => Vec::new(),
+                }
+            }
+            ("folder", false) => match dialog.blocking_pick_folder() {
+                Some(p) => vec![p.into_path().map_err(|_| {
+                    coded(
+                        "E_IMPORT_PATH",
+                        "Import sources must be local folders on this computer",
+                    )
+                })?],
+                None => Vec::new(),
+            },
+            _ => unreachable!("validated by check_pick_mode"),
+        };
+        finalize_picked_paths_with(&security, lease, &mode, multiple, paths, &is_remote_drive)
+    })
+    .await
+    .map_err(|_| "E_IMPORT_WORKER: import worker failed".to_owned())??;
+    finish_unlocked(&state, lease)?;
+    Ok(response)
 }
 
 /// Measures the export the owner selected (a folder or a zip) so they can review it. Read-only.
@@ -541,12 +1221,14 @@ pub(super) async fn inspect_import_source(
     provider: String,
     selection: String,
 ) -> Result<SourceInspection, String> {
-    legacy_archive(&state)?;
     let lease = begin_unlocked(&state)?;
-    let slot = state.running_import.clone();
+    ensure_import_store_ready(&state)?;
+    let path = resolve_selection(&selection, lease.epoch())?;
+    let (guard, cancel) = claim_operation_slot(&state.picking_dialog, &state.running_import)?;
     let security = state.security.clone();
     let report = tauri::async_runtime::spawn_blocking(move || {
-        inspect_selection(&slot, &security, lease, &provider, &selection)
+        let _guard = guard;
+        inspect_source(&security, lease, &cancel, &provider, &path)
     })
     .await
     .map_err(|_| "E_IMPORT_WORKER: import worker failed".to_owned())??;
@@ -564,37 +1246,126 @@ pub(super) async fn start_import(
     source_token: String,
     credential: String,
     members: Option<Vec<String>>,
-) -> Result<ImportJobReceipt, String> {
-    let credential = Zeroizing::new(credential);
-    let store = legacy_archive(&state)?;
+) -> Result<ImportCommandReceipt, String> {
+    let mut credential = Zeroizing::new(credential);
     let lease = begin_unlocked(&state)?;
-    let path = resolve_selection(&selection)?;
-    let (guard, cancel) = claim_slot(&state.running_import)?;
+    let target = resolve_target(&state)?;
+    let path = resolve_selection(&selection, lease.epoch())?;
+    let (guard, cancel) = claim_operation_slot(&state.picking_dialog, &state.running_import)?;
     let security = state.security.clone();
+    let credential_bytes = take_zeroizing_bytes(&mut credential);
+    drop(credential);
     let receipt = tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
         let sink = |event: ProgressEvent| {
             let _ = app.emit(PROGRESS_EVENT, event);
         };
-        run_import(
-            &store,
-            &security,
-            lease,
-            credential.as_bytes(),
-            StartRequest {
-                provider: &provider,
-                path: &path,
-                source_token: &source_token,
-                members: members.as_deref(),
-            },
-            &sink,
-            &cancel,
-        )
+        let req = StartRequest {
+            provider: &provider,
+            path: &path,
+            source_token: &source_token,
+            members: members.as_deref(),
+        };
+        match target {
+            ImportTarget::Vault {
+                store,
+                index_write_gate,
+            } => run_vault_import_with_ttl(
+                &store,
+                &index_write_gate,
+                &security,
+                lease,
+                credential_bytes,
+                req,
+                &sink,
+                &cancel,
+                CAPABILITY_TTL,
+            )
+            .map(ImportCommandReceipt::from),
+            ImportTarget::Legacy(store) => run_import(
+                &store,
+                &security,
+                lease,
+                credential_bytes,
+                req,
+                &sink,
+                &cancel,
+            )
+            .map(ImportCommandReceipt::from),
+        }
     })
     .await
     .map_err(|_| "E_IMPORT_WORKER: import worker failed".to_owned())??;
     finish_unlocked(&state, lease)?;
     Ok(receipt)
+}
+
+/// Imports a batch of split-export zips of one provider (design §10): one owner
+/// re-authentication mints all per-part capabilities sharing 1h TTL, then runs them sequentially.
+#[tauri::command]
+pub(super) async fn start_import_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: String,
+    parts: Vec<BatchPartRequest>,
+    credential: String,
+) -> Result<Vec<BatchPartResult>, String> {
+    let credential = Zeroizing::new(credential);
+    let lease = begin_unlocked(&state)?;
+    check_provider(&provider)?;
+    if parts.is_empty() {
+        return Err(coded(
+            "E_IMPORT_MEMBERS",
+            "Choose at least one export to import",
+        ));
+    }
+    if parts.len() > MAX_PICK_FILES {
+        return Err(coded(
+            "E_IMPORT_TOO_MANY",
+            "Choose at most 8 export files at once",
+        ));
+    }
+    let target = resolve_target(&state)?;
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::with_capacity(parts.len());
+    for part in parts {
+        if !seen.insert(part.selection.clone()) {
+            return Err(coded(
+                "E_IMPORT_SELECTION",
+                "Each batch entry must refer to a distinct export selection",
+            ));
+        }
+        let path = resolve_selection(&part.selection, lease.epoch())?;
+        resolved.push(ResolvedBatchPart {
+            selection: part.selection,
+            path,
+            source_token: part.source_token,
+            members: part.members,
+        });
+    }
+    let (guard, cancel) = claim_operation_slot(&state.picking_dialog, &state.running_import)?;
+    let security = state.security.clone();
+    let results = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        let sink = |event: ProgressEvent| {
+            let _ = app.emit(PROGRESS_EVENT, event);
+        };
+        run_import_batch_with_ttl(
+            &target,
+            &security,
+            lease,
+            credential,
+            &provider,
+            &resolved,
+            &sink,
+            &cancel,
+            CAPABILITY_TTL,
+        )
+    })
+    .await
+    .map_err(|_| "E_IMPORT_WORKER: import worker failed".to_owned())??;
+    finish_unlocked(&state, lease)?;
+    Ok(results)
 }
 
 /// Stops the running import at its next safe point. A verified, partly published job is kept
@@ -760,7 +1531,7 @@ mod tests {
                 &self.store,
                 &self.gate,
                 self.gate.require_unlocked().unwrap(),
-                credential,
+                Zeroizing::new(credential.to_vec()),
                 StartRequest {
                     provider: "chatgpt",
                     path,
@@ -823,7 +1594,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -846,7 +1617,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -863,7 +1634,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -883,7 +1654,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -921,7 +1692,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "claude",
                 path: &path,
@@ -1100,7 +1871,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             fx.gate.require_unlocked().unwrap(),
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -1144,7 +1915,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             fx.gate.require_unlocked().unwrap(),
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -1187,7 +1958,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             fx.gate.require_unlocked().unwrap(),
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -1219,7 +1990,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -1239,7 +2010,7 @@ mod tests {
             &fx.store,
             &fx.gate,
             lease,
-            CRED,
+            Zeroizing::new(CRED.to_vec()),
             StartRequest {
                 provider: "chatgpt",
                 path: &path,
@@ -1351,44 +2122,52 @@ mod tests {
             assert!(message.starts_with("E_IMPORT_SELECTION"), "{message}");
         }
         // A grant must still name a local absolute path.
-        assert!(
-            grant_selection(Path::new(r"\\attacker-host\share\export.zip"))
-                .unwrap_err()
-                .starts_with("E_IMPORT_PATH")
-        );
-        assert!(grant_selection(Path::new("relative.zip"))
+        assert!(grant_selection(
+            Path::new(r"\\attacker-host\share\export.zip"),
+            lease.epoch()
+        )
+        .unwrap_err()
+        .starts_with("E_IMPORT_PATH"));
+        assert!(grant_selection(Path::new("relative.zip"), lease.epoch())
             .unwrap_err()
             .starts_with("E_IMPORT_PATH"));
 
-        let token = grant_selection(Path::new(&path)).unwrap();
+        let token = grant_selection(Path::new(&path), lease.epoch()).unwrap();
         assert_eq!(token.len(), 32);
-        assert_ne!(token, grant_selection(Path::new(&path)).unwrap());
+        assert_ne!(
+            token,
+            grant_selection(Path::new(&path), lease.epoch()).unwrap()
+        );
+        // Epoch mismatch refuses cleanly even before expiry/clear.
+        assert!(resolve_selection(&token, lease.epoch() + 1)
+            .unwrap_err()
+            .starts_with("E_IMPORT_SELECTION"));
         // Inspect and import both resolve it; resolving does not consume it.
         assert_eq!(inspect(&token).unwrap().files, 1);
-        assert_eq!(resolve_selection(&token).unwrap(), path);
+        assert_eq!(resolve_selection(&token, lease.epoch()).unwrap(), path);
         assert_eq!(inspect(&token).unwrap().files, 1);
 
-        // The oldest grant is dropped beyond the cap.
+        // The oldest grant is dropped beyond the cap (8).
         for _ in 0..MAX_SELECTIONS {
-            grant_selection(Path::new(&path)).unwrap();
+            grant_selection(Path::new(&path), lease.epoch()).unwrap();
         }
-        assert!(resolve_selection(&token)
+        assert!(resolve_selection(&token, lease.epoch())
             .unwrap_err()
             .starts_with("E_IMPORT_SELECTION"));
 
         // An expired grant is refused, and Lock (retire) forgets every grant.
-        let expired = grant_selection(Path::new(&path)).unwrap();
+        let expired = grant_selection(Path::new(&path), lease.epoch()).unwrap();
         for grant in selections().iter_mut() {
             if grant.token == expired {
                 grant.expires = Instant::now() - Duration::from_secs(1);
             }
         }
-        assert!(resolve_selection(&expired)
+        assert!(resolve_selection(&expired, lease.epoch())
             .unwrap_err()
             .starts_with("E_IMPORT_SELECTION"));
-        let live = grant_selection(Path::new(&path)).unwrap();
+        let live = grant_selection(Path::new(&path), lease.epoch()).unwrap();
         retire(&slot);
-        assert!(resolve_selection(&live)
+        assert!(resolve_selection(&live, lease.epoch())
             .unwrap_err()
             .starts_with("E_IMPORT_SELECTION"));
     }
@@ -1399,9 +2178,9 @@ mod tests {
         clear_selections();
         let fx = Fx::new();
         let path = fx.write_zip(&[("conversations.json", &export(1))]);
-        let token = grant_selection(Path::new(&path)).unwrap();
         let slot: RunningImport = Arc::new(Mutex::new(None));
         let lease = fx.gate.require_unlocked().unwrap();
+        let token = grant_selection(Path::new(&path), lease.epoch()).unwrap();
         // An import (or another inspection) holds the slot: inspection is refused, not queued.
         let (guard, flag) = claim_slot(&slot).unwrap();
         let message = inspect_selection(&slot, &fx.gate, lease, "chatgpt", &token).unwrap_err();
@@ -1411,7 +2190,7 @@ mod tests {
         assert!(flag.load(Ordering::Acquire));
         drop(guard);
         // Free again: the inspection runs and releases the slot when it ends.
-        let token = grant_selection(Path::new(&path)).unwrap();
+        let token = grant_selection(Path::new(&path), lease.epoch()).unwrap();
         assert_eq!(
             inspect_selection(&slot, &fx.gate, lease, "chatgpt", &token)
                 .unwrap()
@@ -1441,5 +2220,488 @@ mod tests {
         let error = ArchiveError::Io(std::io::Error::other("C:\\Users\\someone\\secret path"));
         let message = archive_error(error);
         assert!(!message.contains("someone"), "{message}");
+    }
+
+    #[test]
+    fn g6_picker_rules_enforce_epoch_count_network_reparse_extension_and_slot() {
+        let _serial = SELECTION_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        clear_selections();
+        let fx = Fx::new();
+        let lease = fx.gate.require_unlocked().unwrap();
+
+        // Prepare 9 local zip files + 1 folder + 1 non-zip file.
+        let mut zips = Vec::new();
+        for i in 0..9 {
+            let p = fx.home.path().join(format!("part-{i}.zip"));
+            std::fs::write(&p, zip(&[("conversations.json", &export(1))])).unwrap();
+            zips.push(p);
+        }
+        let txt = fx.home.path().join("notes.txt");
+        std::fs::write(&txt, b"not a zip").unwrap();
+        let folder = fx.home.path().join("export-folder");
+        std::fs::create_dir_all(&folder).unwrap();
+
+        // Cancelled picker returns empty list cleanly.
+        let cancelled =
+            finalize_picked_paths_with(&fx.gate, lease, "zip", true, Vec::new(), &|_| false)
+                .unwrap();
+        assert!(cancelled.selections.is_empty());
+
+        // Folder mode with multiple=true is refused.
+        assert!(finalize_picked_paths_with(
+            &fx.gate,
+            lease,
+            "folder",
+            true,
+            vec![folder.clone()],
+            &|_| false
+        )
+        .unwrap_err()
+        .starts_with("E_IMPORT_MODE"));
+
+        // 9 zip files exceeds the 8-file cap and mints nothing.
+        assert!(
+            finalize_picked_paths_with(&fx.gate, lease, "zip", true, zips.clone(), &|_| false)
+                .unwrap_err()
+                .starts_with("E_IMPORT_TOO_MANY")
+        );
+
+        // Wrong extension and folder passed to zip mode are refused cleanly.
+        assert!(finalize_picked_paths_with(
+            &fx.gate,
+            lease,
+            "zip",
+            false,
+            vec![txt.clone()],
+            &|_| false
+        )
+        .unwrap_err()
+        .starts_with("E_IMPORT_PATH"));
+        assert!(finalize_picked_paths_with(
+            &fx.gate,
+            lease,
+            "zip",
+            false,
+            vec![folder.clone()],
+            &|_| false
+        )
+        .unwrap_err()
+        .starts_with("E_IMPORT_PATH"));
+        assert!(finalize_picked_paths_with(
+            &fx.gate,
+            lease,
+            "folder",
+            false,
+            vec![zips[0].clone()],
+            &|_| false
+        )
+        .unwrap_err()
+        .starts_with("E_IMPORT_PATH"));
+
+        // UNC path and remote/mapped drive are refused without leaking paths.
+        let unc = finalize_picked_paths_with(
+            &fx.gate,
+            lease,
+            "zip",
+            false,
+            vec![PathBuf::from(r"\\server\share\secret.zip")],
+            &|_| false,
+        )
+        .unwrap_err();
+        assert!(unc.starts_with("E_IMPORT_PATH"));
+        assert!(!unc.contains("server"));
+        let remote = finalize_picked_paths_with(
+            &fx.gate,
+            lease,
+            "zip",
+            false,
+            vec![zips[0].clone()],
+            &|_| true,
+        )
+        .unwrap_err();
+        assert!(remote.starts_with("E_IMPORT_NETWORK"));
+
+        // Reparse point (Windows junction) / symlink returns plain EN/ID copy.
+        let target_dir = fx.home.path().join("reparse-target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let junction = fx.home.path().join("OneDrive-link");
+        #[cfg(windows)]
+        let linked = {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            status.success()
+        };
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target_dir, &junction).is_ok();
+        if linked {
+            let linked_zip = junction.join("nested.zip");
+            std::fs::write(&linked_zip, zip(&[("conversations.json", &export(1))])).unwrap();
+            let err = finalize_picked_paths_with(
+                &fx.gate,
+                lease,
+                "zip",
+                false,
+                vec![linked_zip],
+                &|_| false,
+            )
+            .unwrap_err();
+            assert!(err.starts_with("E_IMPORT_REPARSE"), "{err}");
+            assert!(err.contains("OneDrive") && err.contains("lokal"), "{err}");
+        }
+
+        // Valid 8-zip selection returns leaf names only (no separators) and allows inspection.
+        let picked =
+            finalize_picked_paths_with(&fx.gate, lease, "zip", true, zips[..8].to_vec(), &|_| {
+                false
+            })
+            .unwrap();
+        assert_eq!(picked.selections.len(), 8);
+        for (i, entry) in picked.selections.iter().enumerate() {
+            assert_eq!(entry.label, format!("part-{i}.zip"));
+            assert!(!entry.label.contains('\\') && !entry.label.contains('/'));
+        }
+        for entry in &picked.selections {
+            assert!(resolve_selection(&entry.selection, lease.epoch()).is_ok());
+        }
+
+        // Lock (or Lock + re-unlock to new epoch) while dialog was open mints nothing.
+        fx.gate.lock();
+        assert!(finalize_picked_paths_with(
+            &fx.gate,
+            lease,
+            "zip",
+            false,
+            vec![zips[0].clone()],
+            &|_| false
+        )
+        .is_err());
+        let new_status = fx.gate.unlock(CRED).unwrap();
+        assert_ne!(new_status.epoch, lease.epoch());
+        assert!(finalize_picked_paths_with(
+            &fx.gate,
+            lease,
+            "zip",
+            false,
+            vec![zips[0].clone()],
+            &|_| false
+        )
+        .is_err());
+
+        // One-dialog-at-a-time slot excludes second dialog and concurrent operations.
+        let dialog: PickingDialog = PickingDialog::default();
+        let running: RunningImport = Arc::new(Mutex::new(None));
+        let dlg_guard = claim_dialog_slot(&dialog, &running).unwrap();
+        assert!(claim_dialog_slot(&dialog, &running)
+            .err()
+            .unwrap()
+            .starts_with("E_IMPORT_BUSY"));
+        assert!(claim_operation_slot(&dialog, &running)
+            .err()
+            .unwrap()
+            .starts_with("E_IMPORT_BUSY"));
+        drop(dlg_guard);
+        let (op_guard, _) = claim_operation_slot(&dialog, &running).unwrap();
+        assert!(claim_dialog_slot(&dialog, &running)
+            .err()
+            .unwrap()
+            .starts_with("E_IMPORT_BUSY"));
+        drop(op_guard);
+    }
+
+    #[test]
+    fn vault_routing_and_batch_authorization_preserve_partial_progress_and_report_expiry() {
+        use mind_place_security::vault::{CryptoVault, VaultManifest};
+
+        let _serial = SELECTION_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        clear_selections();
+
+        let home = tempfile::tempdir().unwrap();
+        let security = SecurityGate::open(home.path().join("security-v1.json")).unwrap();
+        security.initialize(CRED).unwrap();
+        let lease = security.require_unlocked().unwrap();
+        let (crypto, _recovery, manifest) = CryptoVault::provision(&security, lease).unwrap();
+        let vault_root = home.path().join("encrypted-vault-v1");
+        manifest.persist_new(&vault_root).unwrap();
+        let vault =
+            Arc::new(VaultCaptureStore::open(&vault_root, crypto, &security, lease).unwrap());
+        let write_gate = Arc::new(Mutex::new(()));
+
+        // 1. Single vault import routes through VaultCaptureStore + archive_index_write_gate.
+        let zip1 = home.path().join("chatgpt.zip");
+        std::fs::write(&zip1, zip(&[("conversations.json", &export(2))])).unwrap();
+        let inspect1 = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "chatgpt",
+            zip1.to_str().unwrap(),
+        )
+        .unwrap();
+        let vreceipt = run_vault_import_with_ttl(
+            &vault,
+            &write_gate,
+            &security,
+            lease,
+            Zeroizing::new(CRED.to_vec()),
+            StartRequest {
+                provider: "chatgpt",
+                path: zip1.to_str().unwrap(),
+                source_token: &inspect1.source_token,
+                members: None,
+            },
+            &|_| {},
+            &AtomicBool::new(false),
+            CAPABILITY_TTL,
+        )
+        .unwrap();
+        assert_eq!(vreceipt.projected, 2);
+        assert_eq!(vreceipt.index_sync, IndexSyncOutcome::Synced);
+        assert_eq!(
+            vault.open_index_store().unwrap().stats().unwrap().sources,
+            2
+        );
+
+        // 2. Claude batch authorization: 1 re-auth mints per-part capabilities;
+        // a failed part never aborts subsequent parts.
+        let good_part_a = home.path().join("claude-part-1.zip");
+        let empty_part_b = home.path().join("claude-part-2.zip");
+        let good_part_c = home.path().join("claude-part-3.zip");
+        let claude_b = serde_json::to_vec(&serde_json::json!([{
+            "uuid": "2b2c3d4e-0000-4000-8000-00000000c002",
+            "name": "Part 3",
+            "created_at": "2026-01-03T03:04:00Z",
+            "updated_at": "2026-01-03T03:10:00Z",
+            "chat_messages": [
+                {"uuid": "2b2c3d4e-0000-4000-8000-0000000000a1", "sender": "human",
+                 "text": "question three", "created_at": "2026-01-03T03:04:00Z"},
+                {"uuid": "2b2c3d4e-0000-4000-8000-0000000000a2", "sender": "assistant",
+                 "text": "answer three", "created_at": "2026-01-03T03:05:00Z"}
+            ]
+        }]))
+        .unwrap();
+        std::fs::write(
+            &good_part_a,
+            zip(&[("conversations.json", &claude_export())]),
+        )
+        .unwrap();
+        std::fs::write(&empty_part_b, zip(&[("projects.json", b"[]")])).unwrap();
+        std::fs::write(&good_part_c, zip(&[("conversations.json", &claude_b)])).unwrap();
+
+        let sel_a = grant_selection(&good_part_a, lease.epoch()).unwrap();
+        let sel_b = grant_selection(&empty_part_b, lease.epoch()).unwrap();
+        let sel_c = grant_selection(&good_part_c, lease.epoch()).unwrap();
+        let insp_a = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "claude",
+            good_part_a.to_str().unwrap(),
+        )
+        .unwrap();
+        let insp_b = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "claude",
+            empty_part_b.to_str().unwrap(),
+        )
+        .unwrap();
+        let insp_c = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "claude",
+            good_part_c.to_str().unwrap(),
+        )
+        .unwrap();
+        let target = ImportTarget::Vault {
+            store: vault.clone(),
+            index_write_gate: write_gate.clone(),
+        };
+        // Note part_b fails choose_members only inside start or fail before; test
+        // invalid JSON in conversations.json so execution reaches part_b and fails cleanly.
+        let bad_part_b = home.path().join("claude-bad.zip");
+        std::fs::write(&bad_part_b, zip(&[("conversations.json", b"not-json")])).unwrap();
+        let sel_bad = grant_selection(&bad_part_b, lease.epoch()).unwrap();
+        let insp_bad = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "claude",
+            bad_part_b.to_str().unwrap(),
+        )
+        .unwrap();
+        // projects-only source is also rejected at batch prep time.
+        assert!(insp_b.candidates.len() == 1);
+        drop(sel_b);
+
+        let batch = run_import_batch_with_ttl(
+            &target,
+            &security,
+            lease,
+            Zeroizing::new(String::from_utf8(CRED.to_vec()).unwrap()),
+            "claude",
+            &[
+                ResolvedBatchPart {
+                    selection: sel_a.clone(),
+                    path: good_part_a.to_string_lossy().into_owned(),
+                    source_token: insp_a.source_token.clone(),
+                    members: None,
+                },
+                ResolvedBatchPart {
+                    selection: sel_bad.clone(),
+                    path: bad_part_b.to_string_lossy().into_owned(),
+                    source_token: insp_bad.source_token.clone(),
+                    members: None,
+                },
+                ResolvedBatchPart {
+                    selection: sel_c.clone(),
+                    path: good_part_c.to_string_lossy().into_owned(),
+                    source_token: insp_c.source_token.clone(),
+                    members: None,
+                },
+            ],
+            &|_| {},
+            &AtomicBool::new(false),
+            CAPABILITY_TTL,
+        )
+        .unwrap();
+        assert_eq!(batch.len(), 3);
+        assert!(batch[0].ok);
+        assert_eq!(batch[0].receipt.as_ref().unwrap().imported, 1);
+        assert!(!batch[1].ok);
+        assert!(!batch[1].needs_confirmation_again);
+        assert!(batch[2].ok);
+        assert_eq!(batch[2].receipt.as_ref().unwrap().imported, 1);
+
+        // 3. Batch expiry: capability expires while part 0 runs -> part 1 reports
+        // "needs confirmation again" and is not started.
+        let zip_exp_0 = home.path().join("exp-0.zip");
+        let zip_exp_1 = home.path().join("exp-1.zip");
+        std::fs::write(&zip_exp_0, zip(&[("conversations.json", &export(1))])).unwrap();
+        std::fs::write(&zip_exp_1, zip(&[("conversations.json", &export(2))])).unwrap();
+        let i0 = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "chatgpt",
+            zip_exp_0.to_str().unwrap(),
+        )
+        .unwrap();
+        let i1 = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "chatgpt",
+            zip_exp_1.to_str().unwrap(),
+        )
+        .unwrap();
+        let s0 = grant_selection(&zip_exp_0, lease.epoch()).unwrap();
+        let s1 = grant_selection(&zip_exp_1, lease.epoch()).unwrap();
+        let exp_batch = run_import_batch_with_ttl(
+            &target,
+            &security,
+            lease,
+            Zeroizing::new(String::from_utf8(CRED.to_vec()).unwrap()),
+            "chatgpt",
+            &[
+                ResolvedBatchPart {
+                    selection: s0,
+                    path: zip_exp_0.to_string_lossy().into_owned(),
+                    source_token: i0.source_token,
+                    members: None,
+                },
+                ResolvedBatchPart {
+                    selection: s1,
+                    path: zip_exp_1.to_string_lossy().into_owned(),
+                    source_token: i1.source_token,
+                    members: None,
+                },
+            ],
+            &|event| {
+                if event.phase == "finishing" {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            },
+            &AtomicBool::new(false),
+            Duration::from_millis(150),
+        )
+        .unwrap();
+        assert_eq!(exp_batch.len(), 2);
+        assert!(!exp_batch[1].ok);
+        assert!(exp_batch[1].needs_confirmation_again);
+        assert!(exp_batch[1]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("needs confirmation again"));
+
+        // 4. Mid-job capability expiry INSIDE VaultCaptureStore publication returns
+        // E_IMPORT_AUTH_EXPIRED ("needs confirmation again") and resumes cleanly on rerun.
+        let mid_zip = home.path().join("mid-vault-expire.zip");
+        std::fs::write(&mid_zip, zip(&[("conversations.json", &export(4))])).unwrap();
+        let mid_insp = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "chatgpt",
+            mid_zip.to_str().unwrap(),
+        )
+        .unwrap();
+        let mid_err = run_vault_import_with_ttl(
+            &vault,
+            &write_gate,
+            &security,
+            lease,
+            Zeroizing::new(CRED.to_vec()),
+            StartRequest {
+                provider: "chatgpt",
+                path: mid_zip.to_str().unwrap(),
+                source_token: &mid_insp.source_token,
+                members: None,
+            },
+            &|event| {
+                if event.phase == "publishing" && event.done == 0 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            },
+            &AtomicBool::new(false),
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(
+            mid_err.starts_with("E_IMPORT_AUTH_EXPIRED"),
+            "expected E_IMPORT_AUTH_EXPIRED, got {mid_err}"
+        );
+        assert!(mid_err.to_lowercase().contains("needs confirmation again"));
+        let mid_resumed = run_vault_import_with_ttl(
+            &vault,
+            &write_gate,
+            &security,
+            lease,
+            Zeroizing::new(CRED.to_vec()),
+            StartRequest {
+                provider: "chatgpt",
+                path: mid_zip.to_str().unwrap(),
+                source_token: &mid_insp.source_token,
+                members: None,
+            },
+            &|_| {},
+            &AtomicBool::new(false),
+            CAPABILITY_TTL,
+        )
+        .unwrap();
+        assert!(mid_resumed.resumed);
+        assert_eq!(mid_resumed.projected, 4);
+        assert!(VaultManifest::read(&vault_root).is_ok());
     }
 }

@@ -66,6 +66,10 @@ pub mod inspection;
 #[cfg(feature = "sqlcipher-preview")]
 pub mod vault_archive;
 #[cfg(feature = "sqlcipher-preview")]
+pub mod vault_import;
+#[cfg(all(test, feature = "sqlcipher-preview"))]
+mod vault_import_tests;
+#[cfg(feature = "sqlcipher-preview")]
 pub mod vault_legacy_migration;
 #[cfg(feature = "sqlcipher-preview")]
 mod vault_legacy_objects;
@@ -684,12 +688,8 @@ impl IndexStore {
                 namespace_for_provider(&summary.provider).ok_or(IndexError::InvalidEvidence)?;
             if selected.capture.provider != summary.provider
                 || selected.capture.conversation_id != summary.conversation_id
-                || format!(
-                    "{:x}",
-                    Sha256::digest(
-                        format!("{}:{}", summary.provider, summary.conversation_id).as_bytes()
-                    )
-                ) != summary.id
+                || mind_place_archive::archive_id(&summary.provider, &summary.conversation_id)
+                    != summary.id
             {
                 return Err(IndexError::InvalidEvidence);
             }

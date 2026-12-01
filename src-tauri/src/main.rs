@@ -66,6 +66,8 @@ struct AppState {
     hosted: Arc<Mutex<Option<hosted_tunnel::HostedTunnel>>>,
     // Cancel flag of the owner import running in this process (MP-IMPORT-APP-01).
     running_import: import_commands::RunningImport,
+    // One-dialog-at-a-time gate for native import picker G6.
+    picking_dialog: import_commands::PickingDialog,
     // MP-9C one-time owner forget tokens; native memory only, cleared on Lock.
     forget_intents: forget_commands::ForgetIntents,
     extension_path: PathBuf,
@@ -105,7 +107,7 @@ fn refuse_legacy_with_redactions(state_path: &Path) -> Result<(), String> {
     }
     let redacted = StateStore::open(state_path)
         .and_then(|authority| authority.has_source_redactions())
-        .map_err(|error| format!("{}:{}", error.code(), error))?;
+        .map_err(|error| format!("{}:legacy privacy policy unavailable", error.code()))?;
     if redacted {
         return Err(
             "MP_PRIVACY_REQUIRES_VAULT:legacy archive unavailable while a source is redacted"
@@ -1622,8 +1624,14 @@ mod browser_registration_tests {
     }
 }
 
+fn configure_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    // G6: registered for Rust-side FileDialogBuilder only; webview capabilities
+    // remain strictly ["core:default"] so plugin:dialog|* IPC is refused.
+    builder.plugin(tauri_plugin_dialog::init())
+}
+
 fn main() {
-    tauri::Builder::default()
+    configure_plugins(tauri::Builder::default())
         .setup(|app| {
             let root = mind_place_archive::data_root()?;
             let security_path = root.parent().unwrap_or(&root).join("security-v1.json");
@@ -1683,6 +1691,7 @@ fn main() {
                 mcp: Arc::new(Mutex::new(None)),
                 hosted: Arc::new(Mutex::new(None)),
                 running_import: Arc::new(Mutex::new(None)),
+                picking_dialog: import_commands::PickingDialog::default(),
                 forget_intents: forget_commands::ForgetIntents::default(),
                 extension_path,
                 host_path,
@@ -1756,8 +1765,10 @@ fn main() {
             forget_commands::preview_source_forget,
             forget_commands::confirm_source_forget,
             forget_commands::get_source_forget_progress,
+            import_commands::pick_import_source,
             import_commands::inspect_import_source,
             import_commands::start_import,
+            import_commands::start_import_batch,
             import_commands::cancel_import,
             refresh_archive_index,
             rebuild_archive_index,
@@ -1942,6 +1953,7 @@ mod shutdown_race_regression_tests {
                 mcp: Arc::new(Mutex::new(None)),
                 hosted: Arc::new(Mutex::new(None)),
                 running_import: Arc::new(Mutex::new(None)),
+                picking_dialog: import_commands::PickingDialog::default(),
                 forget_intents: forget_commands::ForgetIntents::default(),
                 extension_path: PathBuf::new(),
                 host_path: PathBuf::new(),
@@ -2342,5 +2354,50 @@ mod shutdown_race_regression_tests {
             SessionDescriptor::read(&fixture.state.archive_root).unwrap(),
             foreign,
         );
+    }
+
+    #[test]
+    fn runtime_webview_acl_refuses_plugin_dialog_and_fs_commands() {
+        let app = configure_plugins(tauri::test::mock_builder())
+            .build(tauri::generate_context!())
+            .expect("mock runtime app builds cleanly");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .expect("main test webview builds");
+        let url: tauri::Url = if cfg!(any(windows, target_os = "android")) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        }
+        .parse()
+        .unwrap();
+        for cmd in [
+            "plugin:dialog|open",
+            "plugin:dialog|save",
+            "plugin:dialog|message",
+            "plugin:fs|read_text_file",
+        ] {
+            let err = tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: url.clone(),
+                    body: tauri::ipc::InvokeBody::default(),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                },
+            )
+            .unwrap_err();
+            let rendered = err.to_string().to_lowercase();
+            assert!(
+                rendered.contains("not allowed")
+                    || rendered.contains("permission")
+                    || rendered.contains("acl")
+                    || rendered.contains("denied"),
+                "expected ACL denial for {cmd}, got: {rendered}"
+            );
+        }
     }
 }

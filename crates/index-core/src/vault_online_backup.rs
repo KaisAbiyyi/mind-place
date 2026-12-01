@@ -10,7 +10,8 @@ use mind_place_security::{
     vault::{CryptoVault, VaultManifest},
     vault_backup::{BackupMetadata, PortableBackup},
     vault_fence::VaultWriterFence,
-    vault_storage::ImmutableVaultStorage,
+    vault_spool::IMPORT_SPOOL_DIR,
+    vault_storage::{ImmutableVaultStorage, IMPORT_EVIDENCE_DIR, IMPORT_RAW_DIR},
     SecurityGate, UnlockLease,
 };
 use mind_place_state::{CipherKey, StateStore};
@@ -170,6 +171,22 @@ impl VaultOnlineBackup {
         {
             return Err(IndexError::InvalidEvidence);
         }
+        // MP-R1-WP01 phase 2 (§8, reviewer decision 6): refuse while a vault
+        // import job runs, and hold its lock so none starts during the backup.
+        let _no_import = match mind_place_security::vault_backup::import_job_idle(source) {
+            Ok(lock) => lock,
+            Err(mind_place_security::SecurityError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err(IndexError::Archive(
+                    mind_place_archive::historical::historical_error(
+                        "E_IMPORT_IN_PROGRESS",
+                        mind_place_security::vault_backup::IMPORT_IN_PROGRESS,
+                    ),
+                ))
+            }
+            Err(_) => return Err(IndexError::InvalidEvidence),
+        };
         // All supported encrypted state/index/immutable object writers take
         // shared lock; no source write can advance during this snapshot cut.
         let _fence = VaultWriterFence::snapshot(source).map_err(|_| IndexError::InvalidEvidence)?;
@@ -204,13 +221,23 @@ impl VaultOnlineBackup {
                     if name == "state.sqlite3" {
                         have_state = true;
                     }
-                } else if ["archive", "document-objects", "backups"].contains(&name)
+                } else if [
+                    "archive",
+                    "document-objects",
+                    "backups",
+                    IMPORT_RAW_DIR,
+                    IMPORT_EVIDENCE_DIR,
+                ]
+                .contains(&name)
                     && meta.is_dir()
                 {
                     object_budget.record_entry()?;
                     object_budget.record_directory(0)?;
                     copy_ciphertext_tree(&path, &scratch.join(name), 0, &mut object_budget)?;
                     checkpoint(OnlineCheckpoint::CiphertextCopied)?;
+                } else if name == IMPORT_SPOOL_DIR && meta.is_dir() {
+                    // Spool folders hold mutable staging ciphertext and are
+                    // excluded from backups (§8); restored jobs become restage_required.
                 } else if ["vault-v1.json", ".state-schema.lock", ".vault-writer.lock"]
                     .contains(&name)
                     && meta.is_file()
@@ -350,6 +377,7 @@ impl VaultOnlineBackup {
             return Err(IndexError::InvalidEvidence);
         }
         verify_coherent_snapshot(gate, lease, &vault, &staged)?;
+        VaultCaptureStore::mark_restored_import_jobs(&staged, &vault, gate, lease)?;
         checkpoint(OnlineCheckpoint::RestoreVerified)?;
         gate.validate_lease(lease)
             .map_err(|_| IndexError::Revoked)?;
@@ -536,16 +564,16 @@ fn verify_coherent_snapshot(
     {
         return Err(IndexError::InvalidEvidence);
     }
-    let mut expected_archive = VaultCaptureStore::verify_backup_catalog(root, vault, gate, lease)?;
+    let mut expected = VaultCaptureStore::verify_backup_catalog(root, vault, gate, lease)?;
     if let Some(raw) = raw {
         raw.verify_all(&storage, gate, lease)
             .map_err(|_| IndexError::InvalidEvidence)?;
         let (archive, documents) = raw
             .referenced_storage_names(vault, gate, lease)
             .map_err(|_| IndexError::InvalidEvidence)?;
-        expected_archive.extend(archive);
+        expected.archive.extend(archive);
         expected_documents.extend(documents);
-        expected_archive.insert(
+        expected.archive.insert(
             vault
                 .storage_name(
                     gate,
@@ -557,12 +585,32 @@ fn verify_coherent_snapshot(
         );
     }
     // A catalog-to-object check alone misses unreferenced, potentially
-    // attacker-added ciphertext. Require exact inverse correspondence too.
+    // attacker-added ciphertext. Require exact inverse correspondence too
+    // (with intent-only import objects permitted as optional).
     let mut budget = ObjectTreeBudget::production();
-    verify_exact_object_tree(&root.join("archive"), &expected_archive, &mut budget)?;
+    let empty = HashSet::new();
+    verify_exact_object_tree(
+        &root.join("archive"),
+        &expected.archive,
+        &empty,
+        &mut budget,
+    )?;
     verify_exact_object_tree(
         &root.join("document-objects"),
         &expected_documents,
+        &empty,
+        &mut budget,
+    )?;
+    verify_exact_object_tree(
+        &root.join(IMPORT_RAW_DIR),
+        &expected.raw_required,
+        &expected.raw_optional,
+        &mut budget,
+    )?;
+    verify_exact_object_tree(
+        &root.join(IMPORT_EVIDENCE_DIR),
+        &expected.evidence_required,
+        &expected.evidence_optional,
         &mut budget,
     )?;
     gate.validate_lease(lease)
@@ -574,13 +622,14 @@ fn verify_coherent_snapshot(
 /// Both roots consume the same checked total-entry/file/directory budget.
 fn verify_exact_object_tree(
     root: &Path,
-    expected: &HashSet<String>,
+    required: &HashSet<String>,
+    optional: &HashSet<String>,
     budget: &mut ObjectTreeBudget,
 ) -> Result<()> {
     let metadata = match fs::symlink_metadata(root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return if expected.is_empty() {
+            return if required.is_empty() {
                 Ok(())
             } else {
                 Err(IndexError::InvalidEvidence)
@@ -594,7 +643,8 @@ fn verify_exact_object_tree(
     }
     budget.record_entry()?;
     budget.record_directory(0)?;
-    let mut found = HashSet::new();
+    let mut found_required = HashSet::new();
+    let mut found_optional = HashSet::new();
     for shard in fs::read_dir(root)? {
         let shard = shard?;
         budget.record_entry()?;
@@ -630,16 +680,23 @@ fn verify_exact_object_tree(
                 .to_str()
                 .ok_or(IndexError::InvalidEvidence)?
                 .to_owned();
-            if name.len() != 64
-                || !name.starts_with(&shard_name)
-                || !expected.contains(&name)
-                || !found.insert(name)
-            {
+            if name.len() != 64 || !name.starts_with(&shard_name) {
+                return Err(IndexError::InvalidEvidence);
+            }
+            if required.contains(&name) {
+                if !found_required.insert(name) {
+                    return Err(IndexError::InvalidEvidence);
+                }
+            } else if optional.contains(&name) {
+                if !found_optional.insert(name) {
+                    return Err(IndexError::InvalidEvidence);
+                }
+            } else {
                 return Err(IndexError::InvalidEvidence);
             }
         }
     }
-    if found.len() != expected.len() {
+    if found_required.len() != required.len() {
         return Err(IndexError::InvalidEvidence);
     }
     Ok(())

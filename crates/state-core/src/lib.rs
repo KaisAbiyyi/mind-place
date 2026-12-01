@@ -63,7 +63,9 @@ pub use model_writes::{
     quarantine_scope_id, CredentialTier, ModelClaimProposal, QUARANTINE_SCOPE_PREFIX,
 };
 pub use private_scopes::PrivateScope;
-pub use source_forget::{SourceForgetPreview, SourceForgetProgress};
+pub use source_forget::{
+    ImportForgetImpact, ImportImpactHook, SourceForgetPreview, SourceForgetProgress,
+};
 pub use source_redaction::SourceRedactionReceipt;
 pub use topics::{
     valid_cnf_slug, AssertionSource, MembershipStatus, NewTopic, NewTopicMembership, Topic,

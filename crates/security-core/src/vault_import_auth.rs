@@ -183,53 +183,85 @@ impl SecurityGate {
         current_source_manifest_hash: [u8; 32],
         ttl: Duration,
     ) -> Result<ImportAuthorizationCapability> {
+        let caps = self.authorize_import_batch(
+            lease,
+            owner_auth_credential,
+            &[(provider, source_root, current_source_manifest_hash)],
+            ttl,
+        )?;
+        caps.into_iter().next().ok_or(SecurityError::Crypto)
+    }
+
+    /// Mints one capability per selected source under a single owner
+    /// re-authentication, each bound to its own measured manifest and sharing
+    /// the same TTL from minting (design §10).
+    pub fn authorize_import_batch(
+        &self,
+        lease: UnlockLease,
+        owner_auth_credential: &[u8],
+        sources: &[(&str, &Path, [u8; 32])],
+        ttl: Duration,
+    ) -> Result<Vec<ImportAuthorizationCapability>> {
+        if sources.is_empty() {
+            return Err(SecurityError::InvalidConfig);
+        }
         self.validate_lease(lease)?;
         self.verify_owner_credential(owner_auth_credential)?;
-        validate_import_source(source_root)?;
-
-        let canonical_root =
-            fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
-
-        let mut token = [0u8; 32];
-        getrandom::fill(&mut token).map_err(|_| SecurityError::Crypto)?;
-        let suffix: String = token[..6].iter().map(|b| format!("{b:02x}")).collect();
-        let job_id = format!("import-{provider}-{suffix}");
         let cap_ttl = std::cmp::min(ttl, Duration::from_secs(3600));
         let now = Instant::now();
+        let mut prepared = Vec::with_capacity(sources.len());
+        for &(provider, source_root, current_source_manifest_hash) in sources {
+            validate_import_source(source_root)?;
+            let canonical_root =
+                fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
+            let mut token = [0u8; 32];
+            getrandom::fill(&mut token).map_err(|_| SecurityError::Crypto)?;
+            let suffix: String = token[..6].iter().map(|b| format!("{b:02x}")).collect();
+            let job_id = format!("import-{provider}-{suffix}");
+            prepared.push((
+                token,
+                job_id,
+                provider.to_owned(),
+                canonical_root,
+                current_source_manifest_hash,
+            ));
+        }
 
-        let record = ActiveImportRecord {
-            token,
-            job_id: job_id.clone(),
-            provider: provider.to_owned(),
-            canonical_source_root: canonical_root.clone(),
-            manifest_hash: current_source_manifest_hash,
-            lease_epoch: lease.epoch(),
-            created_at: now,
-            ttl: cap_ttl,
-            revoked: false,
-            usage_count: 0,
-            last_verified_at: None,
-        };
-
+        let mut capabilities = Vec::with_capacity(prepared.len());
         {
             let mut state = self.lock_state();
             if state.locked || state.epoch != lease.epoch() {
                 return Err(SecurityError::Locked);
             }
-            state.active_imports.insert(token, record);
+            for (token, job_id, provider, canonical_root, manifest_hash) in prepared {
+                let record = ActiveImportRecord {
+                    token,
+                    job_id: job_id.clone(),
+                    provider: provider.clone(),
+                    canonical_source_root: canonical_root.clone(),
+                    manifest_hash,
+                    lease_epoch: lease.epoch(),
+                    created_at: now,
+                    ttl: cap_ttl,
+                    revoked: false,
+                    usage_count: 0,
+                    last_verified_at: None,
+                };
+                state.active_imports.insert(token, record);
+                capabilities.push(ImportAuthorizationCapability {
+                    issuing_gate_instance_id: self.inner.instance_id,
+                    token: Zeroizing::new(token),
+                    job_id,
+                    provider,
+                    source_root: canonical_root,
+                    source_manifest_hash: manifest_hash,
+                    lease_epoch: lease.epoch(),
+                    created_at: now,
+                    ttl: cap_ttl,
+                });
+            }
         }
-
-        Ok(ImportAuthorizationCapability {
-            issuing_gate_instance_id: self.inner.instance_id,
-            token: Zeroizing::new(token),
-            job_id,
-            provider: provider.to_owned(),
-            source_root: canonical_root,
-            source_manifest_hash: current_source_manifest_hash,
-            lease_epoch: lease.epoch(),
-            created_at: now,
-            ttl: cap_ttl,
-        })
+        Ok(capabilities)
     }
 
     pub fn verify_import_capability(

@@ -505,4 +505,104 @@ mod mp9c_privacy {
             assert!(reader.join().unwrap().is_err());
         });
     }
+
+    /// MP-R1-WP01 §14 Concurrency: MCP (`IntegrationCore`) and UI (`list`) reads
+    /// complete cleanly without deadlock while a vault import runs concurrently.
+    #[test]
+    fn mcp_and_ui_reads_complete_without_deadlock_during_vault_import() {
+        use mind_place_archive::historical::{
+            ImportMember, ImportPoint, ImportProgress, ManifestLimits, MemberKind,
+            SourceImportRequest, SourceManifest,
+        };
+        use mind_place_index::vault_import::VaultImportRequest;
+
+        let r = rig();
+        let export_dir = r._temp.path().join("concurrent-export");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let records: Vec<serde_json::Value> = (0..12)
+            .map(|i| {
+                let id = format!("aaaaaaaa-aaaa-4aaa-8aaa-{i:012}");
+                json!({
+                    "id": id,
+                    "title": format!("Concurrent {i}"),
+                    "create_time": 1700000000.0 + i as f64,
+                    "update_time": 1700000100.0 + i as f64,
+                    "current_node": "n2",
+                    "mapping": {
+                        "n1": {"id":"n1","parent":null,"children":["n2"],"message":{
+                            "id":"m1","author":{"role":"user"},"create_time":1700000001.0,
+                            "content":{"content_type":"text","parts":["violet query"]}}},
+                        "n2": {"id":"n2","parent":"n1","children":[],"message":{
+                            "id":"m2","author":{"role":"assistant"},"create_time":1700000002.0,
+                            "content":{"content_type":"text","parts":["violet reply"]}}}
+                    }
+                })
+            })
+            .collect();
+        std::fs::write(
+            export_dir.join("conversations.json"),
+            serde_json::to_vec(&records).unwrap(),
+        )
+        .unwrap();
+
+        let lease = r.security.require_unlocked().unwrap();
+        let manifest = SourceManifest::measure(&export_dir, ManifestLimits::default()).unwrap();
+        let members: Vec<ImportMember> = manifest
+            .candidate_members("chatgpt")
+            .into_iter()
+            .map(|entry| ImportMember {
+                path: entry.path.clone(),
+                kind: MemberKind::for_member("chatgpt", &entry.path).unwrap(),
+            })
+            .collect();
+        let cap = r
+            .security
+            .authorize_import_session(
+                lease,
+                b"synthetic-vault-mcp-secret",
+                "chatgpt",
+                &export_dir,
+                *manifest.sha256(),
+                Duration::from_secs(300),
+            )
+            .unwrap();
+
+        struct AnnounceFirstItem(mpsc::Sender<()>);
+        impl ImportProgress for AnnounceFirstItem {
+            fn checkpoint(&self, point: ImportPoint) -> mind_place_archive::Result<()> {
+                if point == (ImportPoint::AfterItem { seq: 0 }) {
+                    let _ = self.0.send(());
+                }
+                Ok(())
+            }
+        }
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let core = IntegrationCore::new_vault(&r.archive, &r.index, &r.security);
+        let state = r.archive.open_state_store().unwrap();
+        thread::scope(|scope| {
+            let importer = scope.spawn(|| {
+                let mut src = SourceImportRequest::new(&r.security, lease, &cap, &members);
+                let hook = AnnounceFirstItem(started_tx);
+                src.progress = &hook;
+                let mut req = VaultImportRequest::new(src);
+                req.disk_space_factor = 1;
+                r.archive.import_authorized_source(&req).unwrap()
+            });
+            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            for _ in 0..5 {
+                assert!(r.archive.list("").is_ok());
+                assert!(r
+                    .archive
+                    .read(&mind_place_archive::archive_id("chatgpt", KEPT_ID), None)
+                    .is_ok());
+                let mcp_res = core
+                    .execute_client_batch(&state, &r.reader, &search("violet spacecraft"))
+                    .unwrap();
+                assert_eq!(mcp_res.results[0].result["candidate_count"], 2);
+            }
+            let receipt = importer.join().unwrap();
+            assert_eq!(receipt.projected, 12);
+        });
+    }
 }
