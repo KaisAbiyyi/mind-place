@@ -165,6 +165,9 @@ impl PortableBackup {
         // Hold an exclusive cross-process writer fence throughout inventory,
         // copy, source recheck and backup publication. Product writer coverage
         // is inventoried in docs/implementation-plan/2026-10-28-mp9b-owner-runtime-and-writers.md.
+        // MP-R1-WP01 phase 2 (§8, reviewer decision 6): never back up while a
+        // vault import job runs; hold the job lock so none starts meanwhile.
+        let _no_import = import_job_idle(vault_root)?;
         let _snapshot_fence = VaultWriterFence::snapshot(vault_root)?;
         if destination.starts_with(vault_root) || vault_root.starts_with(destination) {
             return Err(SecurityError::UnsafePath);
@@ -697,6 +700,20 @@ fn valid_relative(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Plain, content-free refusal while a vault import job holds the import job
+/// lock. On success the lock is held by the caller for the whole backup.
+pub fn import_job_idle(vault_root: &Path) -> Result<crate::vault_fence::ImportJobsLock> {
+    crate::vault_fence::ImportJobsLock::try_acquire(vault_root)?.ok_or_else(|| {
+        SecurityError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            IMPORT_IN_PROGRESS,
+        ))
+    })
+}
+
+/// Message of the refusal above (shown to the owner as is).
+pub const IMPORT_IN_PROGRESS: &str = "An import is in progress; back up after it finishes";
+
 fn safe(path: &Path) -> Result<()> {
     for component in path.ancestors() {
         if !component.as_os_str().is_empty() {

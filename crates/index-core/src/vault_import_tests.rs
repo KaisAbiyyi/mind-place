@@ -1351,6 +1351,69 @@ fn backup_and_restore_cover_import_objects_exclude_spool_and_require_restage() {
     assert!(restored.read(&archive_id("chatgpt", C), None).is_ok());
 }
 
+/// Reviewer decision 6 (milestone 1 review): online and portable backups refuse
+/// with a plain message while an import job holds the import job lock.
+#[test]
+fn backups_refuse_while_an_import_job_holds_the_job_lock() {
+    let fx = Fx::new();
+    let vault =
+        CryptoVault::restore_with_recovery(&fx.gate, fx.lease(), &fx.manifest, &fx.recovery)
+            .unwrap();
+    let held = mind_place_security::vault_fence::ImportJobsLock::try_acquire(&fx.root())
+        .unwrap()
+        .unwrap();
+    let online = VaultOnlineBackup::create(
+        &fx.gate,
+        fx.lease(),
+        &vault,
+        &fx.root(),
+        &fx.home.path().join("online-during-import"),
+        1,
+    )
+    .err()
+    .unwrap();
+    assert!(code(&online).contains("E_IMPORT_IN_PROGRESS"), "{online}");
+    let portable = mind_place_security::vault_backup::PortableBackup::create(
+        &fx.gate,
+        fx.lease(),
+        &vault,
+        &fx.root(),
+        &fx.home.path().join("portable-during-import"),
+        1,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&portable, mind_place_security::SecurityError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "{portable}"
+    );
+    assert!(!fx.home.path().join("online-during-import").exists());
+    assert!(!fx.home.path().join("portable-during-import").exists());
+    drop(held);
+    // On Linux a child process spawned by a concurrent test can hold a copy
+    // of the released lock descriptor until its exec; retry briefly.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match VaultOnlineBackup::create(
+            &fx.gate,
+            fx.lease(),
+            &vault,
+            &fx.root(),
+            &fx.home.path().join("online-after-import"),
+            1,
+        ) {
+            Ok(_) => break,
+            Err(error)
+                if code(&error).contains("E_IMPORT_IN_PROGRESS")
+                    && std::time::Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 #[test]
 fn backup_allows_intent_only_crash_states_and_refuses_unknown_or_temp_objects() {
     let fx = Fx::new();

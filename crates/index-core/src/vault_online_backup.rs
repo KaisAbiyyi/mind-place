@@ -171,6 +171,22 @@ impl VaultOnlineBackup {
         {
             return Err(IndexError::InvalidEvidence);
         }
+        // MP-R1-WP01 phase 2 (§8, reviewer decision 6): refuse while a vault
+        // import job runs, and hold its lock so none starts during the backup.
+        let _no_import = match mind_place_security::vault_backup::import_job_idle(source) {
+            Ok(lock) => lock,
+            Err(mind_place_security::SecurityError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Err(IndexError::Archive(
+                    mind_place_archive::historical::historical_error(
+                        "E_IMPORT_IN_PROGRESS",
+                        mind_place_security::vault_backup::IMPORT_IN_PROGRESS,
+                    ),
+                ))
+            }
+            Err(_) => return Err(IndexError::InvalidEvidence),
+        };
         // All supported encrypted state/index/immutable object writers take
         // shared lock; no source write can advance during this snapshot cut.
         let _fence = VaultWriterFence::snapshot(source).map_err(|_| IndexError::InvalidEvidence)?;
