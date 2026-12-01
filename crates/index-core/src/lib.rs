@@ -77,6 +77,8 @@ mod vault_legacy_objects;
 pub mod vault_online_backup;
 #[cfg(feature = "sqlcipher-preview")]
 pub mod vault_owner_migration;
+#[cfg(feature = "sqlcipher-preview")]
+pub mod vault_state_migration;
 pub use context::{
     ContextBudget, ContextExcerpt, ContextGroup, ContextPack, ContextPreset, ContextRequest,
 };

@@ -8,6 +8,7 @@ mod hosted_tunnel;
 mod import_commands;
 mod mcp_commands;
 mod native_capture_ipc;
+mod state_migration_commands;
 mod vault_commands;
 
 use document_refresh::DocumentRefreshRegistry;
@@ -1739,6 +1740,8 @@ fn main() {
             vault_commands::resume_vault_setup,
             vault_commands::unlock_vault_with_recovery,
             vault_commands::create_vault_online_backup,
+            state_migration_commands::get_vault_state_migration_status,
+            state_migration_commands::migrate_vault_state_with_backup,
             vault_commands::confirm_vault_setup,
             vault_commands::cancel_vault_setup,
             unlock_security,

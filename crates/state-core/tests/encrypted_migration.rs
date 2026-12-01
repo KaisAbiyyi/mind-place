@@ -12,6 +12,96 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 
+/// An encrypted v9 state database, written directly with the given key.
+fn seed_encrypted_v9(db_path: &std::path::Path, key: &[u8; 32]) {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+        .unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    for (version, sql) in [
+        (1, include_str!("../src/schema_v1.sql")),
+        (2, include_str!("../src/schema_v2.sql")),
+        (3, include_str!("../src/schema_v3.sql")),
+        (4, include_str!("../src/schema_v4.sql")),
+        (5, include_str!("../src/schema_v5.sql")),
+        (6, include_str!("../src/schema_v6.sql")),
+        (7, include_str!("../src/schema_v7.sql")),
+        (8, include_str!("../src/schema_v8.sql")),
+        (9, include_str!("../src/schema_v9.sql")),
+    ] {
+        conn.execute_batch(sql).unwrap();
+        let checksum = format!("{:x}", Sha256::digest(sql.as_bytes()));
+        conn.execute(
+            "INSERT INTO schema_migrations(version,checksum) VALUES(?1,?2)",
+            rusqlite::params![version, checksum],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO projects(id,name) VALUES('proj:vault','Vault Project')",
+        [],
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", 9).unwrap();
+}
+
+/// MP-R1-WP03-F1: callers can ask whether a migration is needed (read-only)
+/// instead of discovering it from a failed open, and the answer never changes
+/// the database.
+#[test]
+fn encrypted_schema_status_reports_position_without_migrating() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_root = dir.path().join("vault");
+    fs::create_dir_all(&vault_root).unwrap();
+    let db_path = vault_root.join("state.sqlite3");
+    let key = [0x43u8; 32];
+    let gate = SecurityGate::open(dir.path().join("security.json")).unwrap();
+    gate.initialize(b"synthetic schema status secret").unwrap();
+    let lease = gate.require_unlocked().unwrap();
+
+    // No database: nothing to migrate, and nothing is created by asking.
+    assert_eq!(
+        StateStore::encrypted_schema_status(&db_path, key, &gate, lease).unwrap(),
+        None
+    );
+    assert!(!db_path.exists());
+
+    seed_encrypted_v9(&db_path, &key);
+    let status = StateStore::encrypted_schema_status(&db_path, key, &gate, lease)
+        .unwrap()
+        .unwrap();
+    assert_eq!((status.current_version, status.target_version), (9, 10));
+    assert!(status.migration_required());
+    // Idempotent and non-mutating: still v9, ordinary open still refuses.
+    assert_eq!(
+        StateStore::encrypted_schema_status(&db_path, key, &gate, lease).unwrap(),
+        Some(status)
+    );
+    assert!(matches!(
+        StateStore::open_encrypted(&db_path, key, &gate, lease),
+        Err(StateError::MigrationRequired { .. })
+    ));
+
+    // A wrong key is an error, never "no migration needed".
+    assert!(StateStore::encrypted_schema_status(&db_path, [0x44u8; 32], &gate, lease).is_err());
+
+    let backup = dir.path().join("status-backup.sqlite3");
+    StateStore::migrate_encrypted_with_backup(&db_path, key, &gate, lease, &backup).unwrap();
+    let after = StateStore::encrypted_schema_status(&db_path, key, &gate, lease)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.current_version, SCHEMA_VERSION);
+    assert!(!after.migration_required());
+}
+
 #[test]
 fn encrypted_fixture_vault_migrates_v9_to_v10_with_encrypted_backup_only() {
     let dir = tempfile::tempdir().unwrap();
@@ -26,46 +116,7 @@ fn encrypted_fixture_vault_migrates_v9_to_v10_with_encrypted_backup_only() {
         .unwrap();
     let lease = gate.require_unlocked().unwrap();
 
-    // Seed an encrypted v9 database directly.
-    {
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .unwrap();
-        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
-            .unwrap();
-        conn.pragma_update(None, "application_id", APPLICATION_ID)
-            .unwrap();
-        for (version, sql) in [
-            (1, include_str!("../src/schema_v1.sql")),
-            (2, include_str!("../src/schema_v2.sql")),
-            (3, include_str!("../src/schema_v3.sql")),
-            (4, include_str!("../src/schema_v4.sql")),
-            (5, include_str!("../src/schema_v5.sql")),
-            (6, include_str!("../src/schema_v6.sql")),
-            (7, include_str!("../src/schema_v7.sql")),
-            (8, include_str!("../src/schema_v8.sql")),
-            (9, include_str!("../src/schema_v9.sql")),
-        ] {
-            conn.execute_batch(sql).unwrap();
-            let checksum = format!("{:x}", Sha256::digest(sql.as_bytes()));
-            conn.execute(
-                "INSERT INTO schema_migrations(version,checksum) VALUES(?1,?2)",
-                rusqlite::params![version, checksum],
-            )
-            .unwrap();
-        }
-        conn.execute(
-            "INSERT INTO projects(id,name) VALUES('proj:vault','Vault Project')",
-            [],
-        )
-        .unwrap();
-        conn.pragma_update(None, "user_version", 9).unwrap();
-    }
+    seed_encrypted_v9(&db_path, &key);
 
     // Ordinary `open_encrypted` refuses silent upgrade and surfaces explicit migration-required code.
     let err = StateStore::open_encrypted(&db_path, key, &gate, lease).unwrap_err();

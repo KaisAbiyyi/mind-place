@@ -26,7 +26,7 @@
 use crate::{begin_unlocked, finish_unlocked, owner_vault, security_error, AppState};
 use mind_place_index::{vault_archive::VaultCaptureStore, IndexError};
 use mind_place_security::{SecurityGate, UnlockLease};
-use mind_place_state::{ImportForgetImpact, SourceForgetProgress, StateError};
+use mind_place_state::{CuratedForgetImpact, ImportForgetImpact, SourceForgetProgress, StateError};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -56,6 +56,8 @@ pub(crate) struct OwnerForgetPreview {
     pub physical_inventory_complete: bool,
     pub retained_backup_review_required: bool,
     pub import_impact: Option<ImportForgetImpact>,
+    /// Curated nodes, edges and topic memberships the forget would conceal.
+    pub curated_impact: CuratedForgetImpact,
 }
 
 /// The Lock authority a forget step must serialize its commit with.
@@ -104,7 +106,7 @@ fn state_error(error: StateError) -> String {
     format!("{}:{}", error.code(), sanitized_state_detail(&error))
 }
 
-fn index_error(error: IndexError) -> String {
+pub(crate) fn index_error(error: IndexError) -> String {
     let detail = match &error {
         IndexError::Io(_) => "encrypted archive storage I/O failed",
         IndexError::Sql(_) => "encrypted archive catalog failed",
@@ -133,8 +135,10 @@ pub(crate) fn clear_intents(intents: &ForgetIntents) {
     intents_lock(intents).clear();
 }
 
-/// Run a persistent forget step serialized with Lock (see module docs).
-fn commit_serialized_with_lock<T>(
+/// Run a persistent forget step serialized with Lock (see module docs). Also
+/// used by the owner-consented state migration, which needs the same single
+/// linearization against Lock.
+pub(crate) fn commit_serialized_with_lock<T>(
     authority: &LockAuthority<'_>,
     hooks: &Hooks,
     commit: impl FnOnce() -> Result<T, String>,
@@ -191,6 +195,7 @@ pub(crate) fn owner_preview(
             physical_inventory_complete: preview.physical_inventory_complete,
             retained_backup_review_required: preview.retained_backup_review_required,
             import_impact: preview.import_impact,
+            curated_impact: preview.curated_impact,
         })
     })
 }
