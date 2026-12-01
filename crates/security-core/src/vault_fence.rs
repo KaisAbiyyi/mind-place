@@ -437,28 +437,30 @@ fn open_lock(vault_root: &Path, name: &str) -> Result<File> {
 mod tests {
     use super::*;
 
-    /// Releasing the import job lock must free it. On Linux `flock` belongs to
-    /// the open file description, and a child process spawned by a concurrent
-    /// test in this binary (`app_child_privacy_reader_excludes_a_separate_process`)
-    /// holds a duplicate of every descriptor between fork and exec, where
-    /// close-on-exec drops it. A released lock can therefore look held for that
-    /// short window. Retry for a bounded time; a lock that is really kept fails.
-    fn reacquire_after_release(root: &Path) -> ImportJobsLock {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            if let Some(lock) = ImportJobsLock::try_acquire(root).unwrap() {
-                return lock;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "a released import job lock was never freed"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+    /// Serializes child-process spawning against the tests that assert a lock
+    /// is free the moment its last guard drops.
+    ///
+    /// Root cause (Linux CI): `flock` locks belong to the open file
+    /// description. Every lock file here is opened with `O_CLOEXEC` (Rust's
+    /// `File` always sets it), so a spawned process never keeps a descriptor
+    /// past `exec`. But between `fork` and `exec` the child holds a duplicate
+    /// of every descriptor of this test process, so a lock released by a
+    /// concurrently running test stays held for that window and an immediate
+    /// `try_lock_exclusive` fails. In production that window can only delay a
+    /// later acquisition; it never weakens exclusion. Tests that assert
+    /// release take the shared side; the only spawning test takes the
+    /// exclusive side, so no fork happens while a release is asserted.
+    static CHILD_SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn no_concurrent_spawn() -> std::sync::RwLockReadGuard<'static, ()> {
+        CHILD_SPAWN
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]
     fn app_child_disclosure_does_not_change_the_strict_legacy_inventory() {
+        let _serial = no_concurrent_spawn();
         use crate::vault_migration::LegacyMigrationPreflight;
         let home = tempfile::tempdir().unwrap();
         let legacy = home.path().join("app");
@@ -488,7 +490,8 @@ mod tests {
         // A second instance does not block; it is told the lock is taken.
         assert!(ImportJobsLock::try_acquire(&root).unwrap().is_none());
         drop(jobs);
-        drop(reacquire_after_release(&root));
+        // Released: free immediately.
+        drop(ImportJobsLock::try_acquire(&root).unwrap().unwrap());
         let recovery = LegacyMigrationPreflight::recovery_authorization_root(&legacy, &root);
         let mut after: Vec<_> = fs::read_dir(&legacy)
             .unwrap()
@@ -516,6 +519,7 @@ mod tests {
 
     #[test]
     fn app_child_nested_aliases_keep_one_fence_until_the_last_guard_drops() {
+        let _serial = no_concurrent_spawn();
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("app/encrypted-vault-v1");
         fs::create_dir_all(&root).unwrap();
@@ -597,6 +601,9 @@ mod tests {
 
     #[test]
     fn app_child_privacy_reader_excludes_a_separate_process() {
+        let _spawning = CHILD_SPAWN
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("app/encrypted-vault-v1");
         fs::create_dir_all(&root).unwrap();
@@ -615,6 +622,7 @@ mod tests {
 
     #[test]
     fn disposable_vault_lock_sentinels_are_removed_only_when_idle_and_empty() {
+        let _serial = no_concurrent_spawn();
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("run-1/encrypted-vault-v1");
         fs::create_dir_all(&root).unwrap();
@@ -623,20 +631,14 @@ mod tests {
         let privacy = privacy_lock_path(&root).unwrap();
         let jobs_path = import_jobs_lock_path(&root).unwrap();
         assert!(privacy.is_file() && jobs_path.is_file());
-        // Held: never removed.
-        remove_idle_disposable_vault_locks(&root).unwrap();
+        // Held: never removed; the idle privacy sentinel is.
+        assert_eq!(remove_idle_disposable_vault_locks(&root).unwrap(), 1);
         assert!(jobs_path.is_file(), "a held lock was removed");
+        assert!(!privacy.exists());
         drop(jobs);
-        // Released (allow the Linux fork-inheritance window, see above).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while privacy.exists() || jobs_path.exists() {
-            remove_idle_disposable_vault_locks(&root).unwrap();
-            assert!(
-                std::time::Instant::now() < deadline,
-                "idle sentinels were kept"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // Released: removed at once.
+        assert_eq!(remove_idle_disposable_vault_locks(&root).unwrap(), 1);
+        assert!(!jobs_path.exists());
         // A non-empty file at a sentinel path is never touched.
         fs::write(&jobs_path, b"not a sentinel").unwrap();
         assert_eq!(remove_idle_disposable_vault_locks(&root).unwrap(), 0);
@@ -647,6 +649,7 @@ mod tests {
 
     #[test]
     fn import_jobs_lock_of_an_explicit_root_is_a_sibling_sentinel() {
+        let _serial = no_concurrent_spawn();
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("vault");
         fs::create_dir(&root).unwrap();
@@ -665,13 +668,14 @@ mod tests {
         let _privacy = VaultWriterFence::privacy(&root).unwrap();
         let _writer = VaultWriterFence::writer(&root).unwrap();
         drop(held);
-        drop(reacquire_after_release(&root));
+        drop(ImportJobsLock::try_acquire(&root).unwrap().unwrap());
         fs::write(&path, b"tampered").unwrap();
         assert!(ImportJobsLock::try_acquire(&root).is_err());
     }
 
     #[test]
     fn multiple_writers_block_snapshot_until_both_release() {
+        let _serial = no_concurrent_spawn();
         let home = tempfile::tempdir().unwrap();
         let one = VaultWriterFence::writer(home.path()).unwrap();
         let two = VaultWriterFence::writer(home.path()).unwrap();
@@ -691,6 +695,7 @@ mod tests {
 
     #[test]
     fn privacy_exclusive_is_separate_from_shared_writer_and_snapshot_lock() {
+        let _serial = no_concurrent_spawn();
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("vault");
         fs::create_dir(&root).unwrap();
@@ -708,6 +713,7 @@ mod tests {
 
     #[test]
     fn shared_disclosure_fence_blocks_exclusive_redaction_transition() {
+        let _serial = no_concurrent_spawn();
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("vault");
         fs::create_dir(&root).unwrap();
@@ -729,6 +735,7 @@ mod tests {
 
     #[test]
     fn nested_disclosure_guard_is_reentrant_and_blocks_redaction_until_outermost_drop() {
+        let _serial = no_concurrent_spawn();
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("vault");
         fs::create_dir(&root).unwrap();
@@ -751,6 +758,7 @@ mod tests {
 
     #[test]
     fn redaction_on_another_thread_waits_for_the_outermost_disclosure_guard() {
+        let _serial = no_concurrent_spawn();
         use std::{sync::mpsc, thread, time::Duration};
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("vault");
@@ -782,6 +790,7 @@ mod tests {
 
     #[test]
     fn nested_writer_does_not_deadlock_behind_concurrent_snapshot() {
+        let _serial = no_concurrent_spawn();
         use std::{sync::mpsc, thread, time::Duration};
         let home = tempfile::tempdir().unwrap();
         let outer = VaultWriterFence::writer(home.path()).unwrap();
