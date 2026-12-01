@@ -237,7 +237,7 @@ pub struct VaultImportReceipt {
 }
 
 /// Content-free integrity audit returned by [`VaultCaptureStore::verify_import_integrity_for_harness`]
-/// for the local qualification harness (`import_trio_local --vault`, design §15).
+/// for the local qualification harness (`import_trio_local_vault --vault`, design §15).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VaultImportAudit {
     pub raw_objects: u64,

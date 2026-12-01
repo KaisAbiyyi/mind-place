@@ -8,9 +8,13 @@
 //! See `docs/qualification/MP-R1-WP01-import-trio-local-runbook.md`.
 //!
 //! ```text
-//! cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local -- \
+//! cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- \
 //!     --vault <chatgpt|gemini|claude> <export folder or .zip> <new empty disposable directory>
 //! ```
+//!
+//! The example name differs from the plaintext harness in `mind-place-archive`
+//! (`import_trio_local`): examples of different workspace crates share
+//! `target/<profile>/examples/`, so equal names overwrite each other.
 
 use mind_place_archive::historical::{
     ImportJobLimits, ImportMember, ManifestLimits, MemberKind, NoProgress, SourceImportRequest,
@@ -43,7 +47,7 @@ fn main() -> Result<(), BoxError> {
     }
     let [provider, source, scratch] = positional.as_slice() else {
         return Err(
-            "usage: import_trio_local [--vault] <chatgpt|gemini|claude> <export folder or .zip> <new empty directory>"
+            "usage: import_trio_local_vault [--vault] <chatgpt|gemini|claude> <export folder or .zip> <new empty directory>"
                 .into(),
         );
     };
@@ -94,9 +98,20 @@ fn main() -> Result<(), BoxError> {
     }
 
     if vault_mode {
-        run_vault_qualification(
+        let result = run_vault_qualification(
             &gate, lease, &secret, provider, &source, &manifest, &members, &scratch,
-        )
+        );
+        // The vault's privacy and import-job lock sentinels live outside the
+        // run directory by design (outside the profile). This vault is
+        // disposable: remove them when idle and empty, so deleting the run
+        // directory leaves nothing behind.
+        match mind_place_security::vault_fence::remove_idle_disposable_vault_locks(
+            &scratch.join("encrypted-vault-v1"),
+        ) {
+            Ok(removed) => println!("lock_sentinels_removed={removed}"),
+            Err(_) => println!("lock_sentinels_removed=failed (remove .mp9c-*.lock beside the run directory by hand)"),
+        }
+        result
     } else {
         run_legacy_qualification(
             &gate, lease, &secret, provider, &source, &manifest, &members, &scratch,

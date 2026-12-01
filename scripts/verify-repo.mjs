@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { verifyUiRules } from './verify-ui-rules.mjs';
 import { guideDrift } from './mcp-local-read-setup.mjs';
+import { duplicateExampleNames } from './cargo-example-names.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const readJson = (relativePath) => JSON.parse(fs.readFileSync(path.join(root, relativePath), 'utf8'));
@@ -82,6 +83,15 @@ if (JSON.stringify(capFiles) !== JSON.stringify(['default.json'])) {
 const cap = JSON.parse(fs.readFileSync(path.join(capabilitiesDir, 'default.json'), 'utf8'));
 if (!Array.isArray(cap.permissions) || JSON.stringify(cap.permissions) !== JSON.stringify(['core:default'])) {
   throw new Error('Capability allowlist violation in src-tauri/capabilities/default.json: expected ["core:default"]');
+}
+
+// Examples of all workspace crates share target/<profile>/examples/: a name
+// used by two crates makes `cargo run --example` run the wrong binary.
+const duplicateExamples = duplicateExampleNames(root);
+if (duplicateExamples.length) {
+  throw new Error(`Duplicate cargo example names across workspace crates: ${duplicateExamples
+    .map(({ name, crates }) => `${name} (${crates.join(', ')})`)
+    .join('; ')}`);
 }
 
 const tracked = spawnSync('git', ['ls-files'], { cwd: root, encoding: 'utf8', windowsHide: true });

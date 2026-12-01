@@ -11,7 +11,9 @@ path = "src/bin/mp-vault-migrate.rs"
 required-features = ["sqlcipher-preview"]
 
 [[example]]
-name = "import_trio_local"
+# Not `import_trio_local`: that is the plaintext harness of mind-place-archive,
+# and examples of all workspace crates share target/<profile>/examples/.
+name = "import_trio_local_vault"
 required-features = ["sqlcipher-preview"]
 
 [dependencies]

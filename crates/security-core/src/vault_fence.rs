@@ -256,6 +256,49 @@ impl ImportJobsLock {
     }
 }
 
+/// For a DISPOSABLE vault only (the owner-run qualification harness): removes
+/// this vault's privacy and import-job lock sentinels, which by design live
+/// outside the vault (outside the whole profile for the app child), so that
+/// deleting the disposable directory leaves nothing behind. A sentinel is
+/// removed only when it is a regular, empty file that no handle holds
+/// (a non-blocking exclusive lock succeeds); anything else is left untouched.
+/// Returns how many were removed. Never call this for the owner's vault.
+pub fn remove_idle_disposable_vault_locks(vault_root: &Path) -> Result<usize> {
+    let mut removed = 0;
+    for path in [
+        privacy_path(vault_root)?,
+        import_jobs_lock_path(vault_root)?,
+    ] {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(SecurityError::Io(error)),
+        };
+        crate::validate_path(&path)?;
+        if !metadata.is_file() || metadata.len() != 0 {
+            continue;
+        }
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() || opened.len() != 0 {
+            continue;
+        }
+        if FileExt::try_lock_exclusive(&file).is_err() {
+            continue;
+        }
+        // Released and closed before deletion (Windows cannot delete an open
+        // file); a holder that appears in between keeps its open handle.
+        let _ = FileExt::unlock(&file);
+        drop(file);
+        match fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(_) => {}
+        }
+    }
+    Ok(removed)
+}
+
 fn coordination_path(vault_root: &Path, app_child_suffix: &str, sibling: &str) -> Result<PathBuf> {
     for ancestor in vault_root.ancestors() {
         if !ancestor.as_os_str().is_empty() {
@@ -568,6 +611,38 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+    }
+
+    #[test]
+    fn disposable_vault_lock_sentinels_are_removed_only_when_idle_and_empty() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("run-1/encrypted-vault-v1");
+        fs::create_dir_all(&root).unwrap();
+        drop(VaultWriterFence::privacy_reader(&root).unwrap());
+        let jobs = ImportJobsLock::try_acquire(&root).unwrap().unwrap();
+        let privacy = privacy_lock_path(&root).unwrap();
+        let jobs_path = import_jobs_lock_path(&root).unwrap();
+        assert!(privacy.is_file() && jobs_path.is_file());
+        // Held: never removed.
+        remove_idle_disposable_vault_locks(&root).unwrap();
+        assert!(jobs_path.is_file(), "a held lock was removed");
+        drop(jobs);
+        // Released (allow the Linux fork-inheritance window, see above).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while privacy.exists() || jobs_path.exists() {
+            remove_idle_disposable_vault_locks(&root).unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "idle sentinels were kept"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // A non-empty file at a sentinel path is never touched.
+        fs::write(&jobs_path, b"not a sentinel").unwrap();
+        assert_eq!(remove_idle_disposable_vault_locks(&root).unwrap(), 0);
+        assert_eq!(fs::read(&jobs_path).unwrap(), b"not a sentinel");
+        // Nothing outside the two sentinels is ever removed.
+        assert!(root.is_dir());
     }
 
     #[test]

@@ -24,20 +24,22 @@ Owner-run, on Windows x64, on **real** exports, into a **disposable** archive. A
 Encrypted vault mode (Phase 2, recommended):
 
 ```powershell
-cargo build --release -p mind-place-index --features sqlcipher-preview --example import_trio_local
+cargo build --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault
 ```
 
 ```powershell
-cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local -- --vault claude D:\mp-import-l1\exports\claude-export.zip D:\mp-import-l1\run-claude-vault-1
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault claude D:\mp-import-l1\exports\claude-export.zip D:\mp-import-l1\run-claude-vault-1
 ```
 
 ```powershell
-cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local -- --vault chatgpt D:\mp-import-l1\exports\chatgpt-export.zip D:\mp-import-l1\run-chatgpt-vault-1
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault chatgpt D:\mp-import-l1\exports\chatgpt-export.zip D:\mp-import-l1\run-chatgpt-vault-1
 ```
 
 ```powershell
-cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local -- --vault gemini D:\mp-import-l1\exports\takeout.zip D:\mp-import-l1\run-gemini-vault-1
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault gemini D:\mp-import-l1\exports\takeout.zip D:\mp-import-l1\run-gemini-vault-1
 ```
+
+The vault harness is the example `import_trio_local_vault` of `mind-place-index`; the plaintext harness below is `import_trio_local` of `mind-place-archive`. They have different names because examples of all workspace crates are built into the same `target\release\examples\` folder.
 
 Legacy plaintext mode (Phase 1 reference, without `--vault`):
 
@@ -100,7 +102,7 @@ node scripts/import-sanitizer/cli.mjs --input D:\mp-import-l1\exports\claude-exp
 
 ## Clean up
 
-Delete each `D:\mp-import-l1\run-*` directory when done. They hold full copies of your conversations (raw evidence and projections) in plaintext.
+Delete each `D:\mp-import-l1\run-*` directory when done. Plaintext runs hold full copies of your conversations (raw evidence and projections) in plaintext; vault runs hold them encrypted, but the vault key is wrapped for your Windows account inside the run directory, so treat them like plaintext and delete them too. The vault harness removes its two empty lock files (`.mp9c-<hash>.privacy.lock`, `.mp9c-<hash>.import-jobs.lock`), which live beside the run directory by design, when it exits (it prints `lock_sentinels_removed=2`); if a run was interrupted, delete any leftover `D:\mp-import-l1\.mp9c-*.lock` files as well.
 
 ## If something fails
 

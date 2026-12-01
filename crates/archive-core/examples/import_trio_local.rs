@@ -29,7 +29,7 @@ fn main() -> Result<(), BoxError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--vault") {
         return Err(
-            "For --vault encrypted-vault qualification, run:\n  cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local -- --vault <chatgpt|gemini|claude> <export folder or .zip> <new empty directory>"
+            "For --vault encrypted-vault qualification, run the vault harness (a different example name):\n  cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault <chatgpt|gemini|claude> <export folder or .zip> <new empty directory>"
                 .into(),
         );
     }
