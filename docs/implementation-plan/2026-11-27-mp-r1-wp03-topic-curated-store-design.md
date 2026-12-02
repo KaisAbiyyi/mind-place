@@ -45,7 +45,7 @@ Implemented in `crates/state-core/src/curated.rs` + `schema_v10.sql`:
    - `profile` closed set: `exact`, `detailed`, `brief`.
    - Bounds (CNF v1 §5 & §8): record <= 8 KiB serialized JSON, `title` <= 120 chars, `summary` <= 400 chars, `body` <= 4 KiB (`detailed`/`exact`), `attrs` flat string/number/bool JSON map with <= 16 keys, 1..=16 `evidence` refs (`src` -> `source_identities(id)`, `msg >= 0`, `span_start >= 0`, `span_end > span_start`, `sha` domain-prefixed `b3:<64 hex>` or `sha256:<64 hex>`, optional `quote` required in `exact` profile), informational `confidence` in `0.0..=1.0`, `base_rev >= 0`.
 2. **Staged generations & immutable op log:**
-   - `curation_generations`: tracks `id`, `topic_id -> topics(id)`, `run_id`, `profile`, `asserted_by`, `model_id`, `status` (`staged` | `published` | `rejected` | `superseded`), `base_generation_id`, `projection_sha256`, timestamps.
+   - `curation_generations`: tracks `id`, `topic_id -> topics(id)`, `run_id`, `profile`, `asserted_by`, `model_id`, `status` (`staged` | `published` | `rejected`; there is no `superseded` generation status, only nodes carry `superseded`), `base_generation_id`, `projection_sha256`, timestamps.
    - `curated_op_log`: immutable append-only log (`BEFORE UPDATE`/`DELETE` abort triggers) keyed by `(generation_id, shard_id, seq)` with `op`, `target_key`, `payload_json`, `record_sha256`, `base_rev`, `supersedes_key`, `asserted_by`, `model_id`, `recorded_at_ms`.
    - `curated_op_evidence_spans`: immutable append-only spans `(generation_id, shard_id, seq, ordinal, source_ref -> source_identities(id), msg_index, span_start, span_end, span_sha, quote)` protected by triggers and FKs.
 3. **Accepted curated nodes, revisions, edges & evidence:**
@@ -67,3 +67,42 @@ Implemented in `crates/state-core/src/curated.rs` + `schema_v10.sql`:
   - Raw evidence (`source_identities`, `documents`, `document_objects`, `memory_claims`, `archive-v1`) is never modified.
 - **Read-only Markdown export:**
   - `StateStore::export_topic_markdown(topic_id_or_slug)` renders deterministic Markdown strictly from accepted (`published`) nodes and edges (`active`, `superseded`, `retired`), omitting all staged/rejected generations, with sorted nodes, edges, and evidence citations `(src, msg, span, sha)`.
+
+## 4. MP-R1-WP03-F2 hardening decisions (issue #231, before MP-R1-WP04 / WP05)
+
+Resource locks: `topic-model`, `memory-state-schema`. No schema change and no CNF v1 record change; stored op logs and published digests are untouched (schema stays v10).
+
+### 4.1 Topic scope rule
+
+A staged generation belongs to one topic and may only change nodes of that topic. Enforced by `CnfRecord::check_topic_scope` at `append_staged_ops` and again at `publish_generation` (so ops staged by an older build are re-checked); `apply_op` is deliberately unchanged so `rebuild_curated_store` stays a faithful replay.
+
+- the written node (`key`, or `from` for `link`/`unlink`) must be in the topic (unchanged);
+- `supersede.supersedes` and the `to` of `link supersedes` must be in the topic, because they change the *old* node (status and a new revision);
+- a `link` with any other relation may point at another topic: it adds only an edge owned by the generation's topic and never mutates the `to` node. The Markdown export already renders edges where either end is in the topic.
+
+### 4.2 Publish and read cost
+
+Measured with `crates/state-core/tests/curated_perf.rs` (release, Windows dev box, 3 revisions per node, 100-op generation published on top; synthetic, not a device SLA). Baseline is `37fc5c6`-era code; the 50,000-node baseline was not run to completion (extrapolated linearly from 1k and 5k, about 0.7 ms per node).
+
+| nodes | publish before | publish after | single-node read before | after | topic page (50) before | after |
+|------:|---------------:|--------------:|------------------------:|------:|-----------------------:|------:|
+| 1,000 | 723 ms | 79 ms | 99 ms | 4 ms | 151 ms | 5 ms |
+| 5,000 | 3,371 ms | ~530 ms | 453 ms | 4 ms | 760 ms | 12 ms |
+| 10,000 | n/a | 1,080 ms | n/a | 7 ms | n/a | 40 ms |
+| 50,000 | ~34 s (extrapolated) | 3,701 ms | ~4.5 s (extrapolated) | 5 ms | ~3.8 s (extrapolated) | 103 ms |
+
+Changes: publish loads the projection with a fixed number of table scans (no per-node/per-revision queries, rowid order instead of index order), applies ops, and writes only dirty nodes, appended revisions and dirty edges (`write_incremental`); the full rewrite remains `rebuild_curated_store`. The O(store) `foreign_key_check` runs in debug/test builds at publish (immediate FKs make it redundant) and always in rebuild and `verify_curated_integrity`. `replace_aliases` is O(node aliases) instead of a scan of every alias. Reads (`get_curated_node`, `list_topic_curated_nodes`, `curated_node_revisions`, `list_topic_curated_edges`) filter by key, topic or node in SQL and test redaction through one in-memory set of redacted sources.
+
+Budget (asserted by the ignored sweep): publish `250 ms + 0.1 ms per stored node` (5.25 s at 50k), single-node/revision/edge-page reads 50 ms, one topic node page 150 ms at 50k. The remaining linear publish cost is loading and hashing the whole projection: every generation records `projection_sha256` of the full store and `rebuild` replays against it. Making that sublinear needs a different digest construction (a new format, not allowed here); revisit if 50k nodes proves too slow on real devices.
+
+### 4.3 Integrity check
+
+`verify_curated_integrity` now compares the digest of the materialized tables with the `projection_sha256` of the latest published generation (same order as rebuild) and reports `projection_matches_published`, `published_generation_id`, `published_projection_sha256` and `topic_slug_mismatches`; `CuratedIntegrityReport::is_consistent()` combines them. It never repairs: `rebuild_curated_store` is the explicit repair. The open-time `validate_version` path is unchanged (still O(1) existence checks) to keep startup cheap.
+
+### 4.4 Small items
+
+- **Export escaping:** `export_topic_markdown` now escapes `\`, backticks, `[`, `]`, `<`, `>` and a leading `#` in model-written text (titles, aliases, attributes, summary and body lines), so no link, image, code span, raw HTML or heading can come from node text. Bare URLs may still auto-link in some renderers but never load by themselves.
+- **v10 backfill shortcut removed:** no application code wrote `project_topics` before v10 (the table exists only in `schema_v1.sql`; `git grep` at `37fc5c6^` finds no writer), so the backfill no longer adopts an existing topic through such a row. Every legacy project gets its own topic row, as section 1 says.
+- **`retire` keeps replacing `summary` with `reason`:** left as is and documented. Changing the materialization would make `rebuild_curated_store` disagree with stored `projection_sha256` for already published retire ops. A change needs a CNF/schema revision with a migration.
+- **Topic slug immutability:** a trigger would need schema v11. Instead `publish_generation` refuses (`Corrupt`) while any node of the topic has a canonical-key prefix that is not the topic's slug, and `verify_curated_integrity` reports `topic_slug_mismatches`. No Rust API renames a slug.
+- **Generation status list** in section 2 corrected: `staged`, `published`, `rejected` only.

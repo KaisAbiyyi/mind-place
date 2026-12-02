@@ -824,10 +824,16 @@ fn v9_forward_migration_creates_backup_unifies_projects_and_rolls_back_on_error(
     );
     let sibambo_topic = upgraded.get_topic("proj:sibambo").unwrap().unwrap();
     assert!(sibambo_topic.is_project);
+    // No application code wrote `project_topics` before v10, so the backfill
+    // does not adopt an unrelated topic through such a row: the legacy project
+    // gets its own topic and the mapped topic stays a plain topic.
     let mapped_topic = upgraded.get_topic("topic:mapped").unwrap().unwrap();
-    assert!(mapped_topic.is_project);
+    assert!(!mapped_topic.is_project);
+    assert_eq!(mapped_topic.work_status, None);
+    let old_project_topic = upgraded.get_topic("proj:old").unwrap().unwrap();
+    assert!(old_project_topic.is_project);
     assert_eq!(
-        mapped_topic.work_status,
+        old_project_topic.work_status,
         Some(mind_place_state::TopicWorkStatus::Archived)
     );
     let legacy_topic = upgraded.get_topic("topic:legacy").unwrap().unwrap();
@@ -1020,4 +1026,406 @@ fn link_supersedes_batch_shard_limits_and_read_only_markdown_export() {
         .contains("Supersedes:** `sibambo/decision/old-choice`"));
     assert!(export_a.markdown.contains(&s1));
     assert!(export_a.markdown.contains(&s2));
+}
+
+// ---------------------------------------------------------------------------
+// MP-R1-WP03-F2: scope, integrity drift, incremental publish, export escaping.
+// ---------------------------------------------------------------------------
+
+fn stage_and_publish(
+    db: &StateStore,
+    topic_id: &str,
+    gen_id: &str,
+    records: &[CnfRecord],
+) -> Result<(), StateError> {
+    db.create_staged_generation(&NewCurationGeneration {
+        id: gen_id,
+        topic_id,
+        run_id: gen_id,
+        profile: CurationProfile::Detailed,
+        asserted_by: AssertionSource::User,
+        model_id: None,
+        base_generation_id: None,
+    })?;
+    db.append_staged_ops(gen_id, "shard-00", records)?;
+    db.publish_generation(gen_id)?;
+    Ok(())
+}
+
+fn fact(key: &str, title: &str, src: &str, aliases: Vec<String>) -> CnfRecord {
+    CnfRecord::Upsert {
+        key: key.into(),
+        kind: CuratedNodeKind::Fact,
+        title: title.into(),
+        summary: format!("Summary of {title}"),
+        body: None,
+        attrs: BTreeMap::new(),
+        aliases,
+        evidence: vec![span(src, 1, 0, 10, None)],
+        confidence: None,
+        base_rev: 0,
+    }
+}
+
+#[test]
+fn staged_generation_cannot_mutate_nodes_outside_its_topic() {
+    let (_dir, db, topic_id, s1, _) = fixture();
+    let other = db
+        .create_topic(&NewTopic {
+            id: "topic:other",
+            slug: "other",
+            name: "Other",
+            parent_topic_id: None,
+            is_project: false,
+            work_status: None,
+            description: None,
+        })
+        .unwrap();
+    stage_and_publish(
+        &db,
+        &other.id,
+        "gen:other",
+        &[fact("other/fact/old", "Old", &s1, vec![])],
+    )
+    .unwrap();
+    stage_and_publish(
+        &db,
+        &topic_id,
+        "gen:sib",
+        &[
+            fact("sibambo/fact/new", "New", &s1, vec![]),
+            fact("sibambo/fact/plain", "Plain", &s1, vec![]),
+        ],
+    )
+    .unwrap();
+    let before = db.curated_node_revisions("other/fact/old").unwrap();
+    assert_eq!(before.len(), 1);
+
+    let gen = db
+        .create_staged_generation(&NewCurationGeneration {
+            id: "gen:cross",
+            topic_id: &topic_id,
+            run_id: "run:cross",
+            profile: CurationProfile::Detailed,
+            asserted_by: AssertionSource::User,
+            model_id: None,
+            base_generation_id: None,
+        })
+        .unwrap();
+
+    // `supersede` of a node in another topic is rejected.
+    let cross_supersede = CnfRecord::Supersede {
+        key: "sibambo/fact/newer".into(),
+        kind: CuratedNodeKind::Fact,
+        supersedes: "other/fact/old".into(),
+        title: "Newer".into(),
+        summary: "Tries to retire a foreign node".into(),
+        body: None,
+        attrs: BTreeMap::new(),
+        aliases: vec![],
+        evidence: vec![span(&s1, 2, 0, 10, None)],
+        confidence: None,
+        base_rev: 0,
+    };
+    assert!(matches!(
+        db.append_staged_ops(&gen.id, "shard-00", &[cross_supersede]),
+        Err(StateError::InvalidValue)
+    ));
+
+    // `link supersedes` into another topic is rejected too.
+    let cross_link_supersedes = CnfRecord::Link {
+        from: "sibambo/fact/new".into(),
+        rel: CuratedEdgeRel::Supersedes,
+        to: "other/fact/old".into(),
+        evidence: vec![span(&s1, 3, 0, 10, None)],
+        confidence: None,
+    };
+    assert!(matches!(
+        db.append_staged_ops(&gen.id, "shard-00", &[cross_link_supersedes]),
+        Err(StateError::InvalidValue)
+    ));
+
+    // A record whose own key is in another topic is still rejected.
+    assert!(db
+        .append_staged_ops(
+            &gen.id,
+            "shard-00",
+            &[fact("other/fact/other-owned", "X", &s1, vec![])]
+        )
+        .is_err());
+
+    // A plain cross-topic `link` only adds an edge owned by this topic.
+    db.append_staged_ops(
+        &gen.id,
+        "shard-00",
+        &[CnfRecord::Link {
+            from: "sibambo/fact/plain".into(),
+            rel: CuratedEdgeRel::RelatedTo,
+            to: "other/fact/old".into(),
+            evidence: vec![span(&s1, 4, 0, 10, None)],
+            confidence: None,
+        }],
+    )
+    .unwrap();
+    db.publish_generation(&gen.id).unwrap();
+
+    let after = db.curated_node_revisions("other/fact/old").unwrap();
+    assert_eq!(after, before, "foreign node must not gain a revision");
+    let foreign = db.get_curated_node("other/fact/old").unwrap().unwrap();
+    assert_eq!(foreign.status, CuratedNodeStatus::Active);
+    assert_eq!(foreign.current_rev, 1);
+    let edges = db.list_topic_curated_edges(&topic_id, false, 50).unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].to_key, "other/fact/old");
+    assert!(db
+        .list_topic_curated_edges(&other.id, false, 50)
+        .unwrap()
+        .is_empty());
+    assert!(db.verify_curated_integrity().unwrap().is_consistent());
+}
+
+#[test]
+fn integrity_check_reports_drift_from_published_digest_without_rebuilding() {
+    let (_dir, db, topic_id, s1, _) = fixture();
+    let empty = db.verify_curated_integrity().unwrap();
+    assert!(empty.projection_matches_published);
+    assert!(empty.published_generation_id.is_none());
+
+    stage_and_publish(
+        &db,
+        &topic_id,
+        "gen:1",
+        &[fact("sibambo/fact/a", "Original", &s1, vec![])],
+    )
+    .unwrap();
+    let clean = db.verify_curated_integrity().unwrap();
+    assert!(clean.is_consistent());
+    assert_eq!(clean.published_generation_id.as_deref(), Some("gen:1"));
+    assert_eq!(
+        clean.published_projection_sha256.as_deref(),
+        Some(clean.projection_sha256.as_str())
+    );
+
+    // Edit the materialized table behind the publish path.
+    let raw = Connection::open(db.path()).unwrap();
+    raw.execute("UPDATE curated_nodes SET title='Tampered'", [])
+        .unwrap();
+    drop(raw);
+
+    let drifted = db.verify_curated_integrity().unwrap();
+    assert!(!drifted.projection_matches_published);
+    assert!(!drifted.is_consistent());
+    assert_ne!(drifted.projection_sha256, clean.projection_sha256);
+    assert_eq!(
+        drifted.published_projection_sha256,
+        clean.published_projection_sha256
+    );
+    // Reporting does not repair: the tampered value is still what reads see.
+    assert_eq!(
+        db.get_curated_node("sibambo/fact/a")
+            .unwrap()
+            .unwrap()
+            .title,
+        "Tampered"
+    );
+
+    // Rebuild is the explicit repair and restores the recorded digest.
+    db.rebuild_curated_store().unwrap();
+    let repaired = db.verify_curated_integrity().unwrap();
+    assert!(repaired.is_consistent());
+    assert_eq!(repaired.projection_sha256, clean.projection_sha256);
+}
+
+#[test]
+fn topic_slug_rename_is_reported_and_blocks_publish() {
+    let (_dir, db, topic_id, s1, _) = fixture();
+    stage_and_publish(
+        &db,
+        &topic_id,
+        "gen:1",
+        &[fact("sibambo/fact/a", "A", &s1, vec![])],
+    )
+    .unwrap();
+    assert_eq!(
+        db.verify_curated_integrity().unwrap().topic_slug_mismatches,
+        0
+    );
+
+    let raw = Connection::open(db.path()).unwrap();
+    raw.execute("UPDATE topics SET slug='renamed' WHERE id=?1", [&topic_id])
+        .unwrap();
+    drop(raw);
+    let report = db.verify_curated_integrity().unwrap();
+    assert_eq!(report.topic_slug_mismatches, 1);
+    assert!(!report.is_consistent());
+
+    assert!(stage_and_publish(
+        &db,
+        &topic_id,
+        "gen:2",
+        &[fact("renamed/fact/b", "B", &s1, vec![])],
+    )
+    .is_err());
+    assert!(db.get_curated_node("renamed/fact/b").unwrap().is_none());
+}
+
+#[test]
+fn incremental_publish_matches_full_rebuild_for_alias_moves_supersede_and_relink() {
+    let (_dir, db, topic_id, s1, s2) = fixture();
+    stage_and_publish(
+        &db,
+        &topic_id,
+        "gen:1",
+        &[
+            fact(
+                "sibambo/fact/a",
+                "A",
+                &s1,
+                vec!["shared".into(), "only-a".into()],
+            ),
+            fact("sibambo/fact/b", "B", &s1, vec![]),
+            fact("sibambo/fact/c", "C", &s1, vec![]),
+            CnfRecord::Link {
+                from: "sibambo/fact/a".into(),
+                rel: CuratedEdgeRel::RelatedTo,
+                to: "sibambo/fact/b".into(),
+                evidence: vec![span(&s1, 5, 0, 10, None)],
+                confidence: Some(0.5),
+            },
+        ],
+    )
+    .unwrap();
+
+    // One generation: alias `shared` moves from A to B, C is superseded by D,
+    // the A-B edge is unlinked and then linked again with new evidence.
+    stage_and_publish(
+        &db,
+        &topic_id,
+        "gen:2",
+        &[
+            CnfRecord::Patch {
+                key: "sibambo/fact/a".into(),
+                title: None,
+                summary: None,
+                body: None,
+                clear_body: false,
+                attrs: None,
+                aliases: Some(vec!["only-a".into()]),
+                evidence: vec![span(&s2, 6, 0, 10, None)],
+                confidence: None,
+                base_rev: 1,
+            },
+            CnfRecord::Patch {
+                key: "sibambo/fact/b".into(),
+                title: None,
+                summary: Some("B moved".into()),
+                body: None,
+                clear_body: false,
+                attrs: None,
+                aliases: Some(vec!["shared".into()]),
+                evidence: vec![span(&s2, 7, 0, 10, None)],
+                confidence: None,
+                base_rev: 1,
+            },
+            CnfRecord::Supersede {
+                key: "sibambo/fact/d".into(),
+                kind: CuratedNodeKind::Fact,
+                supersedes: "sibambo/fact/c".into(),
+                title: "D".into(),
+                summary: "D replaces C".into(),
+                body: None,
+                attrs: BTreeMap::new(),
+                aliases: vec!["dee".into()],
+                evidence: vec![span(&s2, 8, 0, 10, None)],
+                confidence: None,
+                base_rev: 0,
+            },
+            CnfRecord::Unlink {
+                from: "sibambo/fact/a".into(),
+                rel: CuratedEdgeRel::RelatedTo,
+                to: "sibambo/fact/b".into(),
+                evidence: vec![span(&s2, 9, 0, 10, None)],
+            },
+            CnfRecord::Link {
+                from: "sibambo/fact/a".into(),
+                rel: CuratedEdgeRel::RelatedTo,
+                to: "sibambo/fact/b".into(),
+                evidence: vec![span(&s2, 10, 0, 10, None), span(&s1, 11, 0, 10, None)],
+                confidence: Some(0.9),
+            },
+        ],
+    )
+    .unwrap();
+
+    let incremental = db.verify_curated_integrity().unwrap();
+    assert!(incremental.is_consistent());
+    let edges = db.list_topic_curated_edges(&topic_id, true, 50).unwrap();
+    let related: Vec<_> = edges
+        .iter()
+        .filter(|e| e.rel == CuratedEdgeRel::RelatedTo)
+        .collect();
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0].evidence.len(), 2);
+    assert_eq!(related[0].status, CuratedEdgeStatus::Active);
+    let c = db.get_curated_node("sibambo/fact/c").unwrap().unwrap();
+    assert_eq!(c.status, CuratedNodeStatus::Superseded);
+
+    // The incremental write and a from-scratch rebuild agree on the digest.
+    let rebuilt = db.rebuild_curated_store().unwrap();
+    assert_eq!(rebuilt.projection_sha256, incremental.projection_sha256);
+    assert_eq!(
+        db.verify_curated_integrity().unwrap().projection_sha256,
+        incremental.projection_sha256
+    );
+}
+
+#[test]
+fn markdown_export_neutralizes_links_images_code_and_headings_in_model_text() {
+    let (_dir, db, topic_id, s1, _) = fixture();
+    stage_and_publish(
+        &db,
+        &topic_id,
+        "gen:1",
+        &[CnfRecord::Upsert {
+            key: "sibambo/fact/inject".into(),
+            kind: CuratedNodeKind::Fact,
+            title: "# Title [link](https://evil.example/t) ![](https://evil.example/t.png)".into(),
+            summary:
+                "![x](https://evil.example/s.png)\n# Not a heading\n`code` [a](https://e.example)"
+                    .into(),
+            body: Some("line one\n## Fake section\n![](https://evil.example/b.png)".into()),
+            attrs: BTreeMap::from([(
+                "note".into(),
+                AttrValue::String("[click](https://evil.example/a)".into()),
+            )]),
+            aliases: vec!["a`b [c](https://evil.example/al)".into()],
+            evidence: vec![span(&s1, 1, 0, 10, None)],
+            confidence: None,
+            base_rev: 0,
+        }],
+    )
+    .unwrap();
+    let md = db.export_topic_markdown("sibambo").unwrap().markdown;
+    // No unescaped link/image opener or closer survives from model text. The
+    // exporter's own evidence bullets (`- [rev ..]`) are fixed, trusted output.
+    for line in md.lines().filter(|l| !l.starts_with("- [rev `")) {
+        let chars: Vec<char> = line.chars().collect();
+        for (i, ch) in chars.iter().enumerate() {
+            if *ch == '[' || *ch == ']' {
+                assert!(
+                    i > 0 && chars[i - 1] == '\\',
+                    "unescaped {ch} in line: {line}"
+                );
+            }
+        }
+    }
+    // Exactly the exporter's own two headings: topic title and the one node.
+    assert_eq!(
+        md.lines().filter(|l| l.starts_with('#')).count(),
+        2,
+        "heading injected:\n{md}"
+    );
+    assert!(!md.contains("> # "), "quoted heading injected:\n{md}");
+    assert!(!md.contains("> ## "), "quoted heading injected:\n{md}");
+    assert!(md.contains("\\[link\\]"));
 }
