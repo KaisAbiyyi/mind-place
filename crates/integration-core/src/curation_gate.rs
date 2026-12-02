@@ -15,6 +15,7 @@ use mind_place_state::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use zeroize::Zeroizing;
 
 pub const DEFAULT_MAX_MSGS_PER_SHARD: usize = 40;
 pub const MAX_ALLOWED_MSGS_PER_SHARD: usize = 2_000;
@@ -83,6 +84,9 @@ pub struct CurationShard {
 pub struct CurationPlan {
     pub run_id: String,
     pub plan_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_digest: Option<String>,
+    pub plan_mac: String,
     pub topic_id: String,
     pub topic_slug: String,
     pub profile: CurationProfile,
@@ -109,7 +113,13 @@ pub struct CurationIngestRequest {
     pub asserted_by: AssertionSource,
     pub model_id: Option<String>,
     pub base_generation_id: Option<String>,
+    /// Owner-only explicit publish trigger. Must remain `false` for scoped/MCP
+    /// callers (`ingest_curation_submissions` refuses `publish: true` when
+    /// `caller_scope.is_some()`).
     pub publish: bool,
+    /// Client read grants when invoked on behalf of a scoped caller, or `None`
+    /// for trusted local owner ingestion.
+    pub caller_scope: Option<Vec<String>>,
     pub submissions: Vec<CurationSubmission>,
 }
 
@@ -123,6 +133,7 @@ pub enum RejectionReason {
     CrossTopicKey,
     RedactedSource,
     SourceNotInTopic,
+    OutsideCallerScope,
     OutsideShardWindow,
     InvalidMessageIndex,
     SpanOutOfBounds,
@@ -231,7 +242,8 @@ fn update_len_prefixed(hash: &mut Sha256, part: &[u8]) {
     hash.update(part);
 }
 
-fn compute_plan_sha256(
+/// Computes deterministic content SHA-256 over a planned shard layout.
+pub fn compute_plan_sha256(
     topic_id: &str,
     topic_slug: &str,
     profile: CurationProfile,
@@ -258,6 +270,91 @@ fn compute_plan_sha256(
         }
     }
     format!("{:x}", hash.finalize())
+}
+
+fn compute_scope_digest(scope: &[String]) -> String {
+    let unique: BTreeSet<&str> = scope.iter().map(String::as_str).collect();
+    let mut hash = Sha256::new();
+    hash.update(b"mind-place:curation-scope:v1\0");
+    hash.update((unique.len() as u64).to_be_bytes());
+    for source_id in unique {
+        update_len_prefixed(&mut hash, source_id.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    let mut ipad = Zeroizing::new([0x36u8; 64]);
+    let mut opad = Zeroizing::new([0x5cu8; 64]);
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&*ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&*opad);
+    outer.update(inner_digest);
+    let mut tag = [0u8; 32];
+    tag.copy_from_slice(&outer.finalize());
+    tag
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_plan_mac(
+    key: &[u8; 32],
+    run_id: &str,
+    plan_sha256: &str,
+    scope_digest: Option<&str>,
+    topic_id: &str,
+    topic_slug: &str,
+    profile: CurationProfile,
+    shards: &[CurationShard],
+) -> String {
+    let mut payload = Vec::with_capacity(256);
+    let push = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        buf.extend_from_slice(bytes);
+    };
+    payload.extend_from_slice(b"mind-place:curation-plan-mac:v1\0");
+    push(&mut payload, run_id.as_bytes());
+    push(&mut payload, plan_sha256.as_bytes());
+    push(&mut payload, scope_digest.unwrap_or("owner").as_bytes());
+    push(&mut payload, topic_id.as_bytes());
+    push(&mut payload, topic_slug.as_bytes());
+    push(&mut payload, profile.as_str().as_bytes());
+    payload.extend_from_slice(&(shards.len() as u64).to_be_bytes());
+    for shard in shards {
+        push(&mut payload, shard.shard_id.as_bytes());
+        payload.extend_from_slice(&(shard.slices.len() as u64).to_be_bytes());
+        for slice in &shard.slices {
+            push(&mut payload, slice.source_id.as_bytes());
+            push(&mut payload, slice.archive_id.as_bytes());
+            push(&mut payload, slice.snapshot_id.as_bytes());
+            push(&mut payload, slice.provider.as_bytes());
+            payload.extend_from_slice(&(slice.start_msg as u64).to_be_bytes());
+            payload.extend_from_slice(&(slice.end_msg as u64).to_be_bytes());
+            payload.extend_from_slice(&(slice.message_count as u64).to_be_bytes());
+            payload.extend_from_slice(&(slice.char_count as u64).to_be_bytes());
+        }
+    }
+    let tag = hmac_sha256(key, &payload);
+    let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+    format!("hmac-sha256:{hex}")
 }
 
 pub(crate) fn map_coverage_error(err: StateError) -> IntegrationError {
@@ -341,10 +438,24 @@ pub fn build_curation_plan(
     let plan_sha256 =
         compute_plan_sha256(&coverage.topic_id, &coverage.topic_slug, profile, &shards);
     let run_id = format!("run:v1:{}", &plan_sha256[..24]);
+    let scope_digest = scope.map(compute_scope_digest);
+    let mac_key = state.plan_mac_key()?;
+    let plan_mac = compute_plan_mac(
+        &mac_key,
+        &run_id,
+        &plan_sha256,
+        scope_digest.as_deref(),
+        &coverage.topic_id,
+        &coverage.topic_slug,
+        profile,
+        &shards,
+    );
 
     Ok(CurationPlan {
         run_id,
         plan_sha256,
+        scope_digest,
+        plan_mac,
         topic_id: coverage.topic_id,
         topic_slug: coverage.topic_slug,
         profile,
@@ -671,6 +782,30 @@ pub fn ingest_curation_submissions(
     let _privacy = core.disclosure_fence()?;
     let lease = core.security.require_unlocked()?;
 
+    // Scoped / worker paths may only stage; publish remains strictly owner-only.
+    if request.caller_scope.is_some() && request.publish {
+        return Err(IntegrationError::AccessDenied);
+    }
+
+    // Authenticate the plan against the install-local HMAC secret and verify
+    // content integrity before inspecting any shard submissions.
+    let mac_key = state
+        .read_plan_mac_key()?
+        .ok_or(IntegrationError::AccessDenied)?;
+    let expected_mac = compute_plan_mac(
+        &mac_key,
+        &request.plan.run_id,
+        &request.plan.plan_sha256,
+        request.plan.scope_digest.as_deref(),
+        &request.plan.topic_id,
+        &request.plan.topic_slug,
+        request.plan.profile,
+        &request.plan.shards,
+    );
+    if !constant_time_eq(expected_mac.as_bytes(), request.plan.plan_mac.as_bytes()) {
+        return Err(IntegrationError::AccessDenied);
+    }
+
     let expected_sha = compute_plan_sha256(
         &request.plan.topic_id,
         &request.plan.topic_slug,
@@ -680,8 +815,21 @@ pub fn ingest_curation_submissions(
     if expected_sha != request.plan.plan_sha256
         || request.plan.run_id != format!("run:v1:{}", &expected_sha[..24])
     {
-        return Err(IntegrationError::InvalidArguments);
+        return Err(IntegrationError::AccessDenied);
     }
+
+    // Bind scoped callers strictly to plans issued for their exact grant set.
+    let caller_allow: Option<BTreeSet<&str>> = if let Some(granted) = request.caller_scope.as_ref()
+    {
+        let caller_digest = compute_scope_digest(granted);
+        if request.plan.scope_digest.as_deref() != Some(caller_digest.as_str()) {
+            return Err(IntegrationError::AccessDenied);
+        }
+        Some(granted.iter().map(String::as_str).collect())
+    } else {
+        None
+    };
+
     if request.generation_id.trim().is_empty()
         || request.plan.shards.len() > MAX_SHARDS_PER_GENERATION
         || (request.asserted_by == AssertionSource::Model
@@ -755,6 +903,7 @@ pub fn ingest_curation_submissions(
                 line_index,
                 raw_line,
                 &allowed_slices,
+                caller_allow.as_ref(),
                 lease,
                 &mut capture_cache,
             )? {
@@ -817,7 +966,8 @@ pub fn ingest_curation_submissions(
         }
     }
 
-    let final_cov = state.topic_coverage(&snapshot.topic.id)?;
+    let final_cov =
+        state.topic_coverage_scoped(&snapshot.topic.id, request.caller_scope.as_deref())?;
     let coverage = TopicCoverageCounts {
         total_sources: final_cov.total_sources,
         covered_sources: final_cov.covered_sources,
@@ -866,6 +1016,7 @@ fn validate_and_verify_line(
     line_index: usize,
     raw_line: &str,
     allowed_slices: &[&ShardSourceSlice],
+    caller_allow: Option<&BTreeSet<&str>>,
     lease: mind_place_security::UnlockLease,
     cache: &mut HashMap<(String, String, String), VerifiedIndexedCapture>,
 ) -> Result<std::result::Result<CnfRecord, RejectedRecord>> {
@@ -965,6 +1116,14 @@ fn validate_and_verify_line(
                 op_name,
                 RejectionReason::SourceNotInTopic,
                 format!("source `{}` is not an active member of topic", span.src),
+            )));
+        }
+        if caller_allow.is_some_and(|allow| !allow.contains(span.src.as_str())) {
+            return Ok(Err(make_err(
+                primary_key,
+                op_name,
+                RejectionReason::OutsideCallerScope,
+                format!("source `{}` is outside caller read grants", span.src),
             )));
         }
 

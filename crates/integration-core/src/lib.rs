@@ -20,8 +20,8 @@ pub mod output_boundary;
 pub mod transport;
 pub use clients::{ClientAuthority, IssuedClient, CREDENTIAL_PREFIX};
 pub use curation_gate::{
-    build_curation_plan, extract_char_span, ingest_curation_submissions, sha256_span_digest,
-    ConflictReason, CurationIngestReceipt, CurationIngestRequest, CurationPlan,
+    build_curation_plan, compute_plan_sha256, extract_char_span, ingest_curation_submissions,
+    sha256_span_digest, ConflictReason, CurationIngestReceipt, CurationIngestRequest, CurationPlan,
     CurationPlanRequest, CurationShard, CurationSubmission, MergedNodeNotice, PendingConflict,
     RejectedRecord, RejectionReason, ShardSourceSlice,
 };

@@ -1,9 +1,10 @@
 use mind_place_archive::{ArchiveStore, Capture, Message};
 use mind_place_index::{conversation_source_id, IndexStore};
 use mind_place_integration::{
-    build_curation_plan, extract_char_span, ingest_curation_submissions, mcp, sha256_span_digest,
-    tool_catalog, ClientAuthority, ConflictReason, CurationIngestRequest, CurationPlanRequest,
-    CurationSubmission, IntegrationCore, RejectionReason, ToolName,
+    build_curation_plan, compute_plan_sha256, extract_char_span, ingest_curation_submissions, mcp,
+    sha256_span_digest, tool_catalog, ClientAuthority, ConflictReason, CurationIngestRequest,
+    CurationPlanRequest, CurationSubmission, IntegrationCore, IntegrationError, RejectionReason,
+    ToolName,
 };
 use mind_place_security::SecurityGate;
 use mind_place_state::{
@@ -239,6 +240,9 @@ fn plan_shards_and_enforces_scope_boundary_and_flat_schemas() {
     assert_eq!(structured["candidate_sources"], 1);
     assert_eq!(structured["shard_count"], 2);
     assert_eq!(structured["shards"][0]["slices"][0]["source_id"], *s1);
+    assert!(structured["plan_mac"]
+        .as_str()
+        .is_some_and(|mac| mac.starts_with("hmac-sha256:")));
     assert!(
         !body.to_string().contains(s2),
         "must never leak ungranted source"
@@ -310,6 +314,7 @@ fn plan_shards_and_enforces_scope_boundary_and_flat_schemas() {
             model_id: Some("claude-sonnet-4".into()),
             base_generation_id: None,
             publish: true,
+            caller_scope: None,
             submissions: vec![
                 CurationSubmission {
                     shard_id: shard_s1.shard_id.clone(),
@@ -554,6 +559,7 @@ fn rejects_uncited_tampered_out_of_range_and_cross_shard_records() {
             model_id: Some("claude-sonnet-4".into()),
             base_generation_id: None,
             publish: true,
+            caller_scope: None,
             submissions: vec![CurationSubmission {
                 shard_id: shard_a.shard_id.clone(),
                 lines: vec![
@@ -661,6 +667,7 @@ fn parallel_shards_converge_by_key_and_alias_and_detect_base_rev_conflicts() {
             model_id: Some("claude-sonnet-4".into()),
             base_generation_id: None,
             publish: false,
+            caller_scope: None,
             submissions: vec![
                 CurationSubmission {
                     shard_id: s_shard_0.shard_id.clone(),
@@ -832,6 +839,7 @@ fn parallel_shards_converge_by_key_and_alias_and_detect_base_rev_conflicts() {
             model_id: Some("claude-sonnet-4".into()),
             base_generation_id: staged_receipt.generation_id,
             publish: true,
+            caller_scope: None,
             submissions: vec![CurationSubmission {
                 shard_id: shard.shard_id.clone(),
                 lines: vec![
@@ -1036,6 +1044,7 @@ fn vault_redacted_source_is_excluded_from_plan_index_and_rejected_at_ingest() {
             model_id: Some("claude-sonnet-4".into()),
             base_generation_id: None,
             publish: true,
+            caller_scope: None,
             submissions: vec![
                 CurationSubmission {
                     shard_id: vis_shard.shard_id.clone(),
@@ -1115,4 +1124,261 @@ fn vault_redacted_source_is_excluded_from_plan_index_and_rejected_at_ingest() {
         1
     );
     assert!(!body.to_string().contains(&s2));
+}
+
+#[test]
+fn rejects_forged_plan_scope_mismatch_and_worker_auto_publish() {
+    let msg1 = "Scoped client authorized conversation about deterministic indexing.";
+    let msg2 = "Second ungranted conversation with confidential details.";
+    let (h, sources) = LegacyHarness::new(&[
+        (CONV_1, "Scoped Auth", vec![msg1]),
+        (CONV_2, "Ungranted Auth", vec![msg2]),
+    ]);
+    let s1 = &sources[0];
+    let s2 = &sources[1];
+    let core = h.core();
+
+    let scope_a = vec![s1.clone()];
+    let scope_ab = vec![s1.clone(), s2.clone()];
+
+    // Genuine plan issued to Client A (grant = [s1]).
+    let plan_a = build_curation_plan(
+        &core,
+        &h.state,
+        &CurationPlanRequest {
+            topic: "alpha".into(),
+            source_ids: None,
+            include_covered: false,
+            profile: Some(CurationProfile::Brief),
+            max_msgs_per_shard: 10,
+            max_chars_per_shard: 32_000,
+            max_shards: 64,
+        },
+        &mut || Ok(()),
+        &mut |_: &str| Ok(true),
+        Some(&scope_a),
+    )
+    .unwrap();
+    assert_eq!(plan_a.shards.len(), 1);
+    assert!(plan_a.scope_digest.is_some());
+    assert!(plan_a.plan_mac.starts_with("hmac-sha256:"));
+
+    let shard_id = plan_a.shards[0].shard_id.clone();
+    let valid_line_s1 = cnf_line(&CnfRecord::Upsert {
+        key: "alpha/fact/scoped-ok".into(),
+        kind: CuratedNodeKind::Fact,
+        title: "Scoped Fact".into(),
+        summary: "Derived from granted s1".into(),
+        body: None,
+        attrs: BTreeMap::new(),
+        aliases: vec![],
+        evidence: vec![span_for(s1, 0, msg1, &msg1[..13], false)],
+        confidence: Some(0.95),
+        base_rev: 0,
+    });
+    let rogue_line_s2 = cnf_line(&CnfRecord::Upsert {
+        key: "alpha/fact/forged-s2".into(),
+        kind: CuratedNodeKind::Fact,
+        title: "Forged S2 Fact".into(),
+        summary: "Altered slice bypass attempt".into(),
+        body: None,
+        attrs: BTreeMap::new(),
+        aliases: vec![],
+        evidence: vec![span_for(s2, 0, msg2, &msg2[..12], false)],
+        confidence: None,
+        base_rev: 0,
+    });
+
+    // 1. Forged plan: attacker expands slice / adds s2 and recomputes BOTH `plan_sha256` and `run_id`,
+    //    keeping `plan_mac` (or using a fake MAC). Must fail closed with AccessDenied.
+    let plan_ab = build_curation_plan(
+        &core,
+        &h.state,
+        &CurationPlanRequest {
+            topic: "alpha".into(),
+            source_ids: None,
+            include_covered: false,
+            profile: Some(CurationProfile::Brief),
+            max_msgs_per_shard: 10,
+            max_chars_per_shard: 32_000,
+            max_shards: 64,
+        },
+        &mut || Ok(()),
+        &mut |_: &str| Ok(true),
+        Some(&scope_ab),
+    )
+    .unwrap();
+    let mut forged = plan_a.clone();
+    forged.shards = plan_ab.shards.clone();
+    forged.plan_sha256 = compute_plan_sha256(
+        &forged.topic_id,
+        &forged.topic_slug,
+        forged.profile,
+        &forged.shards,
+    );
+    forged.run_id = format!("run:v1:{}", &forged.plan_sha256[..24]);
+    let forged_err = ingest_curation_submissions(
+        &core,
+        &h.state,
+        &CurationIngestRequest {
+            plan: forged.clone(),
+            generation_id: "gen:v1:forged-rehash".into(),
+            asserted_by: AssertionSource::Model,
+            model_id: Some("claude-sonnet-4".into()),
+            base_generation_id: None,
+            publish: false,
+            caller_scope: Some(scope_a.clone()),
+            submissions: vec![CurationSubmission {
+                shard_id: forged.shards[0].shard_id.clone(),
+                lines: vec![rogue_line_s2.clone()],
+            }],
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(forged_err, IntegrationError::AccessDenied));
+
+    let mut fake_mac = forged;
+    fake_mac.plan_mac = format!("hmac-sha256:{}", "f".repeat(64));
+    assert!(matches!(
+        ingest_curation_submissions(
+            &core,
+            &h.state,
+            &CurationIngestRequest {
+                plan: fake_mac,
+                generation_id: "gen:v1:forged-mac".into(),
+                asserted_by: AssertionSource::Model,
+                model_id: Some("claude-sonnet-4".into()),
+                base_generation_id: None,
+                publish: false,
+                caller_scope: Some(scope_a.clone()),
+                submissions: vec![CurationSubmission {
+                    shard_id: shard_id.clone(),
+                    lines: vec![valid_line_s1.clone()],
+                }],
+            },
+        ),
+        Err(IntegrationError::AccessDenied)
+    ));
+
+    // 2. Owner plan (unscoped) replayed by scoped Client A must fail closed.
+    let owner_plan = build_curation_plan(
+        &core,
+        &h.state,
+        &CurationPlanRequest {
+            topic: "alpha".into(),
+            source_ids: None,
+            include_covered: false,
+            profile: Some(CurationProfile::Brief),
+            max_msgs_per_shard: 10,
+            max_chars_per_shard: 32_000,
+            max_shards: 64,
+        },
+        &mut || Ok(()),
+        &mut |_: &str| Ok(true),
+        None,
+    )
+    .unwrap();
+    assert!(owner_plan.scope_digest.is_none());
+    assert!(matches!(
+        ingest_curation_submissions(
+            &core,
+            &h.state,
+            &CurationIngestRequest {
+                plan: owner_plan,
+                generation_id: "gen:v1:owner-replay".into(),
+                asserted_by: AssertionSource::Model,
+                model_id: Some("claude-sonnet-4".into()),
+                base_generation_id: None,
+                publish: false,
+                caller_scope: Some(scope_a.clone()),
+                submissions: vec![CurationSubmission {
+                    shard_id: shard_id.clone(),
+                    lines: vec![valid_line_s1.clone()],
+                }],
+            },
+        ),
+        Err(IntegrationError::AccessDenied)
+    ));
+
+    // 3. Plan issued for Client B ([s1, s2]) replayed by Client A ([s1], e.g. after revoke) fails closed.
+    assert!(matches!(
+        ingest_curation_submissions(
+            &core,
+            &h.state,
+            &CurationIngestRequest {
+                plan: plan_ab.clone(),
+                generation_id: "gen:v1:cross-client-replay".into(),
+                asserted_by: AssertionSource::Model,
+                model_id: Some("claude-sonnet-4".into()),
+                base_generation_id: None,
+                publish: false,
+                caller_scope: Some(scope_a.clone()),
+                submissions: vec![CurationSubmission {
+                    shard_id: plan_ab.shards[0].shard_id.clone(),
+                    lines: vec![valid_line_s1.clone()],
+                }],
+            },
+        ),
+        Err(IntegrationError::AccessDenied)
+    ));
+
+    // 4. Scoped client cannot trigger `publish: true` even with a genuine scoped plan.
+    assert!(matches!(
+        ingest_curation_submissions(
+            &core,
+            &h.state,
+            &CurationIngestRequest {
+                plan: plan_a.clone(),
+                generation_id: "gen:v1:worker-publish-denied".into(),
+                asserted_by: AssertionSource::Model,
+                model_id: Some("claude-sonnet-4".into()),
+                base_generation_id: None,
+                publish: true,
+                caller_scope: Some(scope_a.clone()),
+                submissions: vec![CurationSubmission {
+                    shard_id: shard_id.clone(),
+                    lines: vec![valid_line_s1.clone()],
+                }],
+            },
+        ),
+        Err(IntegrationError::AccessDenied)
+    ));
+
+    // Zero generations created by any of the rejected attempts above.
+    let pre_cov = h.state.topic_coverage("alpha").unwrap();
+    assert_eq!(pre_cov.covered_sources, 0);
+    assert_eq!(pre_cov.published_nodes, 0);
+
+    // 5. Reopen StateStore from disk: HMAC key persists, valid scoped ingest stages cleanly
+    //    (scoped client sees only granted source counts), then explicit owner publish commits.
+    let reopened_state = StateStore::open(h.state.path()).unwrap();
+    let staged = ingest_curation_submissions(
+        &core,
+        &reopened_state,
+        &CurationIngestRequest {
+            plan: plan_a,
+            generation_id: "gen:v1:scoped-staged".into(),
+            asserted_by: AssertionSource::Model,
+            model_id: Some("claude-sonnet-4".into()),
+            base_generation_id: None,
+            publish: false,
+            caller_scope: Some(scope_a),
+            submissions: vec![CurationSubmission {
+                shard_id,
+                lines: vec![valid_line_s1],
+            }],
+        },
+    )
+    .unwrap();
+    assert_eq!(staged.status, Some(GenerationStatus::Staged));
+    assert_eq!(staged.accepted_ops, 1);
+    assert_eq!(staged.coverage.total_sources, 1);
+    assert_eq!(staged.coverage.covered_sources, 0);
+
+    reopened_state
+        .publish_generation(staged.generation_id.as_deref().unwrap())
+        .unwrap();
+    let post_cov = reopened_state.topic_coverage("alpha").unwrap();
+    assert_eq!(post_cov.total_sources, 2);
+    assert_eq!(post_cov.covered_sources, 1);
 }

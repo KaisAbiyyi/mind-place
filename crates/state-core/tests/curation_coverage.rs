@@ -541,3 +541,34 @@ fn topic_index_and_coverage_hide_redacted_sources_in_vault() {
     assert_eq!(index_after.nodes.len(), 1);
     assert_eq!(index_after.nodes[0].canonical_key, "vault/fact/visible");
 }
+
+#[test]
+fn plan_mac_key_generates_once_persists_across_reopen_and_fails_closed_on_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.sqlite3");
+    let first_key = {
+        let store = StateStore::open(&db_path).unwrap();
+        assert!(store.read_plan_mac_key().unwrap().is_none());
+        let generated = store.plan_mac_key().unwrap();
+        assert_eq!(
+            store.plan_mac_key().unwrap().as_slice(),
+            generated.as_slice()
+        );
+        *generated
+    };
+
+    let reopened = StateStore::open(&db_path).unwrap();
+    assert_eq!(
+        reopened.read_plan_mac_key().unwrap().unwrap().as_slice(),
+        first_key.as_slice()
+    );
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "UPDATE settings SET value_json='\"not-valid-hex\"' WHERE key='curation:plan-mac-key:v1'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    assert!(reopened.read_plan_mac_key().is_err());
+}

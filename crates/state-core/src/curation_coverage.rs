@@ -8,9 +8,12 @@ use crate::curated::{
 use crate::source_redaction::source_is_redacted;
 use crate::topics::{resolve_topic_by_id_or_slug, AssertionSource, Topic, TopicMemberRole};
 use crate::{Result, StateError, StateStore};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use zeroize::Zeroizing;
+
+const PLAN_MAC_KEY_SETTING: &str = "curation:plan-mac-key:v1";
 
 pub const DEFAULT_TOPIC_INDEX_LIMIT: usize = 100;
 pub const MAX_TOPIC_INDEX_LIMIT: usize = 500;
@@ -326,6 +329,68 @@ impl StateStore {
             active_edges,
         })
     }
+
+    /// Reads the install-local 256-bit HMAC key used to authenticate issued
+    /// curation plans, returning `Ok(None)` if no plan has been issued yet.
+    pub fn read_plan_mac_key(&self) -> Result<Option<Zeroizing<[u8; 32]>>> {
+        let db = self.read_connection()?;
+        read_plan_mac_key_conn(&db)
+    }
+
+    /// Returns the install-local 256-bit curation plan HMAC key, generating and
+    /// persisting it once inside `settings` if absent.
+    pub fn plan_mac_key(&self) -> Result<Zeroizing<[u8; 32]>> {
+        if let Some(existing) = self.read_plan_mac_key()? {
+            return Ok(existing);
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(existing) = read_plan_mac_key_conn(&tx)? {
+            return Ok(existing);
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *key).map_err(|_| StateError::Corrupt)?;
+        let hex_key = Zeroizing::new(key.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let encoded = Zeroizing::new(
+            serde_json::to_string(hex_key.as_str()).map_err(|_| StateError::Corrupt)?,
+        );
+        tx.execute(
+            "INSERT INTO settings(key, value_json) VALUES(?1, ?2)",
+            params![PLAN_MAC_KEY_SETTING, encoded.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(key)
+    }
+}
+
+fn read_plan_mac_key_conn(db: &Connection) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value_json FROM settings WHERE key=?1",
+            [PLAN_MAC_KEY_SETTING],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(json_val) = raw else {
+        return Ok(None);
+    };
+    let hex_key: Zeroizing<String> =
+        Zeroizing::new(serde_json::from_str(&json_val).map_err(|_| StateError::Corrupt)?);
+    if hex_key.len() != 64 {
+        return Err(StateError::Corrupt);
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    for (idx, chunk) in hex_key.as_bytes().chunks_exact(2).enumerate() {
+        let pair = std::str::from_utf8(chunk).map_err(|_| StateError::Corrupt)?;
+        if !pair
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(StateError::Corrupt);
+        }
+        out[idx] = u8::from_str_radix(pair, 16).map_err(|_| StateError::Corrupt)?;
+    }
+    Ok(Some(out))
 }
 
 fn load_active_visible_topic_sources(
