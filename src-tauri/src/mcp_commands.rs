@@ -53,6 +53,7 @@ pub(super) async fn start_local_mcp(state: State<'_, AppState>) -> Result<McpSta
             endpoint: ENDPOINT,
         });
     }
+    super::hosted_tunnel::revoke_orphaned_credentials_for_state(&state, lease).await?;
     let server = if let Some(vault) = owner_vault(&state) {
         LocalMcpServer::start_vault(vault, state.security.clone()).await
     } else {

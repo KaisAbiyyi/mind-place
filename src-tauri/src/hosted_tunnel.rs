@@ -1,39 +1,136 @@
 //! Owner-operated outbound-only hosted MCP bridge via the official tunnel-client.
 //! Never expose the local MCP port publicly or run a tunnel while locked.
+//!
+//! MP-SEC-10 lifetime containment:
+//! 1. On Windows, the supervisor and bundled `tunnel-client.exe` run inside a
+//!    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object with no breakaway allowed.
+//! 2. The desktop app writes a periodic heartbeat over the supervisor's stdin
+//!    pipe; pipe EOF, missed heartbeats (> 1 s), or parent exit immediately
+//!    terminates and reaps the helper process even without Drop.
+//! 3. On startup, Mind Place sweeps orphaned Mind Place helpers (never touching
+//!    unrelated processes such as Chat On Steroids) and revokes any orphaned
+//!    ephemeral hosted tunnel credentials on unlock / local MCP startup.
 use super::{begin_unlocked, finish_unlocked, AppState};
+use mind_place_index::vault_archive::VaultCaptureStore;
+use mind_place_index::IndexError;
 use mind_place_integration::ClientAuthority;
-use mind_place_state::{ClientCapability, StateStore};
-use serde::Serialize;
-use std::fs::{File, OpenOptions};
+use mind_place_security::{SecurityGate, UnlockLease};
+use mind_place_state::{ClientCapability, StateError, StateStore};
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 use tauri::State;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const MCP_ORIGIN: &str = "http://127.0.0.1:43731/mcp";
 const HEADER_REF: &str = "Authorization: env:MIND_PLACE_HOSTED_BEARER";
 const CLIENT_NAME: &str = "Mind Place hosted tunnel (ephemeral read-only)";
+const SUPERVISOR_FLAG: &str = "--hosted-tunnel-supervisor";
+const RUNTIME_MARKER_FILE: &str = "hosted-tunnel-runtime.json";
+const PENDING_REVOKES_FILE: &str = "hosted-tunnel-pending-revokes.json";
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(200);
+const HEARTBEAT_TICK: Duration = Duration::from_millis(50);
+const HEARTBEAT_TIMEOUT_MS: u64 = 1_000;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_STATE_FILE_BYTES: u64 = 64 * 1024;
+const MAX_PENDING_REVOKES: usize = 256;
+
+const STRIPPED_ENV_VARS: &[&str] = &[
+    "TUNNEL_CLIENT_CONFIG",
+    "TUNNEL_CLIENT_PROFILE",
+    "TUNNEL_CLIENT_PROFILE_FILE",
+    "TUNNEL_CLIENT_PROFILE_DIR",
+    "CONTROL_PLANE_BASE_URL",
+    "CONTROL_PLANE_URL_PATH",
+    "CONTROL_PLANE_EXTRA_HEADERS",
+    "OPENAI_API_KEY",
+    "OPENAI_ADMIN_KEY",
+    "MCP_COMMAND",
+    "HARPOON_TARGETS",
+    "HARPOON_ALLOW_PLAINTEXT_HTTP",
+    "CLOUDFLARED_MANAGED",
+    "CLOUDFLARED_TUNNEL_TOKEN",
+    "CLOUDFLARED_TOKEN",
+    "CLOUDFLARED_PATH",
+    "HARPOON_ADDITIONAL_TRANSPORTS",
+    "HARPOON_CAPTURE_PAYLOADS",
+    "HARPOON_HTTP_PROXY",
+    "MCP_OAUTH_TRUSTED_ORIGINS",
+    "MCP_FORWARD_TRACE_CONTEXT",
+    "LOG_FILE",
+    "TRACING_FILE",
+    "HEALTH_URL_FILE",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RuntimeMarker {
+    version: u32,
+    parent_pid: u32,
+    parent_create_time: u64,
+    supervisor_pid: u32,
+    supervisor_create_time: u64,
+    supervisor_exe: String,
+    helper_pid: Option<u32>,
+    helper_create_time: Option<u64>,
+    helper_exe: String,
+    client_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SupervisorHandshake {
+    parent_pid: u32,
+    parent_create_time: u64,
+    tunnel_id: String,
+    api_key: String,
+    credential: String,
+    heartbeat_timeout_ms: u64,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct StartupSweepReport {
+    pub(crate) terminated_processes: usize,
+    pub(crate) queued_revocations: usize,
+}
 
 /// Process and identity are owned by the unlocked desktop, not by remote MCP.
 pub(crate) struct HostedTunnel {
-    child: Child,
-    // Keep the verified Windows image non-writable/non-replaceable while running.
-    _binary_guard: File,
-    _config: tempfile::NamedTempFile,
+    supervisor: Child,
+    job: Option<os::WinJobObject>,
+    heartbeat_stop: Arc<AtomicBool>,
+    heartbeat_thread: Option<std::thread::JoinHandle<()>>,
     client_id: String,
     tunnel_id: String,
+    runtime_marker_dir: Option<PathBuf>,
 }
+
 impl HostedTunnel {
     fn running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(self.supervisor.try_wait(), Ok(None))
+    }
+
+    fn stop_heartbeat(&mut self) {
+        self.heartbeat_stop.store(true, Ordering::Release);
+        if let Some(thread) = self.heartbeat_thread.take() {
+            let _ = thread.join();
+        }
     }
 }
+
 impl Drop for HostedTunnel {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop_heartbeat();
+        if let Some(job) = self.job.take() {
+            job.terminate(1);
+            drop(job);
+        }
+        let _ = self.supervisor.kill();
+        let _ = self.supervisor.wait();
     }
 }
 
@@ -75,6 +172,18 @@ fn valid_runtime_key(key: &str) -> bool {
     (16..=2048).contains(&key.len())
         && key.starts_with("sk-")
         && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn data_dir_from_state(state: &AppState) -> &Path {
+    state.archive_root.parent().unwrap_or(&state.archive_root)
+}
+
+fn strip_inherited_control_vars(command: &mut Command) {
+    // Only the application's minimal config may define MCP channels. Inherited
+    // user profiles or admin/Harpoon settings must never extend the exposed catalog.
+    for name in STRIPPED_ENV_VARS {
+        command.env_remove(name);
+    }
 }
 
 /// Fixed adjacent binary, never a shell command, URL, user-controlled executable path
@@ -168,36 +277,7 @@ fn build_client_command(
     // Phase 3B still authenticates every actual bearer and denies unknown grants.
     let bearer = Zeroizing::new(format!("Bearer {credential}"));
     let mut command = Command::new(binary);
-    // Only the application's minimal config may define MCP channels. Inherited
-    // user profiles or admin/Harpoon settings must never extend the exposed catalog.
-    for name in [
-        "TUNNEL_CLIENT_CONFIG",
-        "TUNNEL_CLIENT_PROFILE",
-        "TUNNEL_CLIENT_PROFILE_FILE",
-        "TUNNEL_CLIENT_PROFILE_DIR",
-        "CONTROL_PLANE_BASE_URL",
-        "CONTROL_PLANE_URL_PATH",
-        "CONTROL_PLANE_EXTRA_HEADERS",
-        "OPENAI_API_KEY",
-        "OPENAI_ADMIN_KEY",
-        "MCP_COMMAND",
-        "HARPOON_TARGETS",
-        "HARPOON_ALLOW_PLAINTEXT_HTTP",
-        "CLOUDFLARED_MANAGED",
-        "CLOUDFLARED_TUNNEL_TOKEN",
-        "CLOUDFLARED_TOKEN",
-        "CLOUDFLARED_PATH",
-        "HARPOON_ADDITIONAL_TRANSPORTS",
-        "HARPOON_CAPTURE_PAYLOADS",
-        "HARPOON_HTTP_PROXY",
-        "MCP_OAUTH_TRUSTED_ORIGINS",
-        "MCP_FORWARD_TRACE_CONTEXT",
-        "LOG_FILE",
-        "TRACING_FILE",
-        "HEALTH_URL_FILE",
-    ] {
-        command.env_remove(name);
-    }
+    strip_inherited_control_vars(&mut command);
     command
         .arg("run")
         .arg("--config")
@@ -228,37 +308,754 @@ fn build_client_command(
     command
 }
 
+fn build_supervisor_command(supervisor_bin: &Path, supervisor_args: &[&str]) -> Command {
+    let mut command = Command::new(supervisor_bin);
+    strip_inherited_control_vars(&mut command);
+    command
+        .args(supervisor_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+struct LaunchedSupervisedHelper {
+    supervisor: Child,
+    job: Option<os::WinJobObject>,
+    heartbeat_stop: Arc<AtomicBool>,
+    heartbeat_thread: std::thread::JoinHandle<()>,
+    supervisor_pid: u32,
+    supervisor_create_time: u64,
+    helper_pid: Option<u32>,
+    helper_create_time: Option<u64>,
+}
+
+fn read_line_with_timeout<R: Read + Send + 'static>(
+    mut reader: R,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<(String, R), String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut raw = Zeroizing::new(Vec::new());
+        let mut byte = [0u8; 1];
+        loop {
+            match reader.read(&mut byte) {
+                Ok(0) => {
+                    let _ = tx.send(Err("MP_TUNNEL_SPAWN:Helper closed handshake".to_owned()));
+                    return;
+                }
+                Ok(_) => {
+                    if raw.len() >= max_bytes {
+                        let _ = tx.send(Err("MP_TUNNEL_SPAWN:Handshake exceeded limit".to_owned()));
+                        return;
+                    }
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    raw.push(byte[0]);
+                }
+                Err(_) => {
+                    let _ = tx.send(Err("MP_TUNNEL_SPAWN:Failed reading handshake".to_owned()));
+                    return;
+                }
+            }
+        }
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        let taken = std::mem::take(&mut *raw);
+        let line = match String::from_utf8(taken) {
+            Ok(text) => text,
+            Err(err) => {
+                drop(Zeroizing::new(err.into_bytes()));
+                let _ = tx.send(Err("MP_TUNNEL_SPAWN:Invalid UTF-8 handshake".to_owned()));
+                return;
+            }
+        };
+        let _ = tx.send(Ok((line, reader)));
+    });
+    rx.recv_timeout(timeout)
+        .map_err(|_| "MP_TUNNEL_SPAWN:Helper startup timed out".to_owned())?
+}
+
+fn spawn_heartbeat_writer(
+    mut stdin: ChildStdin,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            if stdin.write_all(b"hb\n").is_err() || stdin.flush().is_err() {
+                break;
+            }
+            let started = Instant::now();
+            while started.elapsed() < HEARTBEAT_INTERVAL {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(HEARTBEAT_TICK);
+            }
+        }
+    })
+}
+
+fn parse_ready_line(line: &str) -> Result<(u32, Option<u64>), String> {
+    if let Some(rest) = line.strip_prefix("READY:") {
+        let (pid_str, ct_str) = rest
+            .split_once(':')
+            .ok_or_else(|| "MP_TUNNEL_SPAWN:Malformed helper handshake".to_owned())?;
+        let pid: u32 = pid_str
+            .parse()
+            .map_err(|_| "MP_TUNNEL_SPAWN:Invalid helper PID".to_owned())?;
+        let ct: u64 = ct_str
+            .parse()
+            .map_err(|_| "MP_TUNNEL_SPAWN:Invalid helper timestamp".to_owned())?;
+        if pid == 0 {
+            return Err("MP_TUNNEL_SPAWN:Missing helper PID".to_owned());
+        }
+        return Ok((pid, (ct != 0).then_some(ct)));
+    }
+    if let Some(err) = line.strip_prefix("ERR:") {
+        return Err(err.to_owned());
+    }
+    Err("MP_TUNNEL_SPAWN:Unexpected helper handshake".to_owned())
+}
+
+fn read_supervisor_ready_line<R: Read + Send + 'static>(
+    mut reader: R,
+    allow_test_banner: bool,
+) -> Result<String, String> {
+    if !allow_test_banner {
+        return read_line_with_timeout(reader, HANDSHAKE_TIMEOUT, 512).map(|(line, _)| line);
+    }
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    for _ in 0..8 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("MP_TUNNEL_SPAWN:Helper startup timed out".to_owned());
+        }
+        let (line, next) = read_line_with_timeout(reader, remaining, 512)?;
+        reader = next;
+        if line.starts_with("READY:") || line.starts_with("ERR:") {
+            return Ok(line);
+        }
+    }
+    Err("MP_TUNNEL_SPAWN:Unexpected helper handshake".to_owned())
+}
+
+fn launch_supervised_with_target(
+    supervisor_bin: &Path,
+    supervisor_args: &[&str],
+    id: &str,
+    api_key: &str,
+    credential: &str,
+    assign_job: bool,
+    heartbeat_timeout_ms: u64,
+) -> Result<LaunchedSupervisedHelper, String> {
+    let job = if assign_job {
+        Some(
+            os::WinJobObject::create_kill_on_close()
+                .map_err(|_| "MP_TUNNEL_SPAWN:Cannot create Windows Job Object".to_owned())?,
+        )
+    } else {
+        None
+    };
+
+    let mut supervisor = build_supervisor_command(supervisor_bin, supervisor_args)
+        .spawn()
+        .map_err(|_| "MP_TUNNEL_SPAWN:Could not start helper supervisor".to_owned())?;
+
+    if let Some(job_ref) = job.as_ref() {
+        if job_ref.assign_process(&supervisor).is_err() {
+            let _ = supervisor.kill();
+            let _ = supervisor.wait();
+            return Err("MP_TUNNEL_SPAWN:Cannot contain helper in Job Object".to_owned());
+        }
+    }
+
+    let supervisor_pid = supervisor.id();
+    let supervisor_create_time = os::process_create_time(supervisor_pid).unwrap_or(0);
+    let mut stdin = supervisor
+        .stdin
+        .take()
+        .ok_or_else(|| "MP_TUNNEL_SPAWN:Missing supervisor stdin".to_owned())?;
+    let stdout = supervisor
+        .stdout
+        .take()
+        .ok_or_else(|| "MP_TUNNEL_SPAWN:Missing supervisor stdout".to_owned())?;
+
+    let parent_pid = std::process::id();
+    let parent_create_time = os::process_create_time(parent_pid).unwrap_or(0);
+    let handshake = SupervisorHandshake {
+        parent_pid,
+        parent_create_time,
+        tunnel_id: id.to_owned(),
+        api_key: api_key.to_owned(),
+        credential: credential.to_owned(),
+        heartbeat_timeout_ms,
+    };
+    let mut payload = Zeroizing::new(
+        serde_json::to_string(&handshake)
+            .map_err(|_| "MP_TUNNEL_SPAWN:Cannot encode helper handshake".to_owned())?,
+    );
+    payload.push('\n');
+    let write_res = stdin
+        .write_all(payload.as_bytes())
+        .and_then(|()| stdin.flush());
+    drop(payload);
+    if write_res.is_err() {
+        drop(stdin);
+        let _ = supervisor.kill();
+        let _ = supervisor.wait();
+        return Err("MP_TUNNEL_SPAWN:Could not send helper handshake".to_owned());
+    }
+
+    let ready_line = match read_supervisor_ready_line(
+        stdout,
+        cfg!(test) && supervisor_args.contains(&"--exact"),
+    ) {
+        Ok(line) => line,
+        Err(error) => {
+            drop(stdin);
+            let _ = supervisor.kill();
+            let _ = supervisor.wait();
+            return Err(error);
+        }
+    };
+
+    let (helper_pid, helper_create_time) = match parse_ready_line(&ready_line) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            drop(stdin);
+            let _ = supervisor.kill();
+            let _ = supervisor.wait();
+            return Err(error);
+        }
+    };
+
+    let heartbeat_stop = Arc::new(AtomicBool::new(false));
+    let heartbeat_thread = spawn_heartbeat_writer(stdin, heartbeat_stop.clone());
+    Ok(LaunchedSupervisedHelper {
+        supervisor,
+        job,
+        heartbeat_stop,
+        heartbeat_thread,
+        supervisor_pid,
+        supervisor_create_time,
+        helper_pid: Some(helper_pid),
+        helper_create_time,
+    })
+}
+
 fn launch_client(
     id: &str,
     api_key: &str,
     credential: &str,
-) -> Result<(Child, tempfile::NamedTempFile, File), String> {
-    let (binary, binary_guard) = trusted_client_binary()?;
+) -> Result<(LaunchedSupervisedHelper, PathBuf, PathBuf), String> {
+    // Verify the bundled binary before spawning the supervisor so missing/tampered
+    // errors preserve the exact MP_TUNNEL_BINARY / MP_TUNNEL_INTEGRITY codes.
+    let (helper_exe, _preflight_guard) = trusted_client_binary()?;
+    drop(_preflight_guard);
+    let supervisor_exe =
+        std::env::current_exe().map_err(|_| "MP_TUNNEL_BINARY:Cannot locate app".to_owned())?;
+    let launched = launch_supervised_with_target(
+        &supervisor_exe,
+        &[SUPERVISOR_FLAG],
+        id,
+        api_key,
+        credential,
+        true,
+        HEARTBEAT_TIMEOUT_MS,
+    )?;
+    Ok((launched, supervisor_exe, helper_exe))
+}
+
+fn write_supervisor_error(stdout: &mut impl Write, message: &str) {
+    let _ = writeln!(stdout, "ERR:{message}");
+    let _ = stdout.flush();
+}
+
+/// Runs inside `mind-place.exe --hosted-tunnel-supervisor` (before Tauri initializes)
+/// or inside the test fixture harness. Never reads secrets from CLI arguments or disk.
+fn run_supervisor_loop<S, G>(spawn_child: S) -> i32
+where
+    S: FnOnce(&Path, &str, &str, &str) -> Result<(Child, G), String>,
+{
+    let mut stdout = std::io::stdout();
+    let (raw_line, mut stdin_reader) =
+        match read_line_with_timeout(std::io::stdin(), HANDSHAKE_TIMEOUT, 16 * 1024) {
+            Ok(pair) => pair,
+            Err(err) => {
+                write_supervisor_error(&mut stdout, &err);
+                return 1;
+            }
+        };
+    let raw_line = Zeroizing::new(raw_line);
+    let mut hs: SupervisorHandshake = match serde_json::from_str(&raw_line) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            write_supervisor_error(&mut stdout, "MP_TUNNEL_SPAWN:Invalid supervisor handshake");
+            return 1;
+        }
+    };
+    drop(raw_line);
+
+    if hs.parent_pid == 0
+        || !valid_tunnel_id(&hs.tunnel_id)
+        || !valid_runtime_key(&hs.api_key)
+        || hs.credential.is_empty()
+        || !(200..=10_000).contains(&hs.heartbeat_timeout_ms)
+    {
+        hs.api_key.zeroize();
+        hs.credential.zeroize();
+        write_supervisor_error(&mut stdout, "MP_TUNNEL_CONFIG:Invalid tunnel configuration");
+        return 1;
+    }
+
+    if !os::is_parent_alive(hs.parent_pid, hs.parent_create_time) {
+        hs.api_key.zeroize();
+        hs.credential.zeroize();
+        write_supervisor_error(&mut stdout, "MP_TUNNEL_SPAWN:Parent exited before launch");
+        return 1;
+    }
+
     // Private temporary file contains NO secrets: settings arrive via child environment.
-    // Keeping this handle alive also prevents accidental profile substitution on disk.
-    let mut config = tempfile::NamedTempFile::new()
-        .map_err(|_| "MP_TUNNEL_CONFIG:Cannot create isolated profile")?;
-    config
-        .write_all(b"config_version: 1\n")
-        .map_err(|_| "MP_TUNNEL_CONFIG:Cannot write isolated profile")?;
-    config
-        .as_file()
-        .sync_all()
-        .map_err(|_| "MP_TUNNEL_CONFIG:Cannot sync isolated profile")?;
-    let child = build_client_command(binary, config.path(), id, api_key, credential)
-        .spawn()
-        .map_err(|_| "MP_TUNNEL_SPAWN:Could not start installed tunnel-client".to_string())?;
-    Ok((child, config, binary_guard))
+    // Keeping this handle alive prevents accidental profile substitution on disk.
+    let mut config = match tempfile::NamedTempFile::new() {
+        Ok(file) => file,
+        Err(_) => {
+            hs.api_key.zeroize();
+            hs.credential.zeroize();
+            write_supervisor_error(
+                &mut stdout,
+                "MP_TUNNEL_CONFIG:Cannot create isolated profile",
+            );
+            return 1;
+        }
+    };
+    if config.write_all(b"config_version: 1\n").is_err() || config.as_file().sync_all().is_err() {
+        hs.api_key.zeroize();
+        hs.credential.zeroize();
+        write_supervisor_error(
+            &mut stdout,
+            "MP_TUNNEL_CONFIG:Cannot write isolated profile",
+        );
+        return 1;
+    }
+
+    let child_res = spawn_child(config.path(), &hs.tunnel_id, &hs.api_key, &hs.credential);
+    hs.api_key.zeroize();
+    hs.credential.zeroize();
+
+    let (mut child, _binary_guard) = match child_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            write_supervisor_error(&mut stdout, &err);
+            return 1;
+        }
+    };
+
+    let child_pid = child.id();
+    let child_create_time = os::process_create_time(child_pid).unwrap_or(0);
+    if writeln!(stdout, "READY:{child_pid}:{child_create_time}").is_err() || stdout.flush().is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return 1;
+    }
+    drop(stdout);
+
+    let started = Instant::now();
+    let last_hb_ms = Arc::new(AtomicU64::new(0));
+    let pipe_closed = Arc::new(AtomicBool::new(false));
+    let reader_last_hb = last_hb_ms.clone();
+    let reader_closed = pipe_closed.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin_reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    reader_closed.store(true, Ordering::Release);
+                    break;
+                }
+                Ok(_) => {
+                    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    reader_last_hb.store(elapsed, Ordering::Release);
+                }
+            }
+        }
+    });
+
+    let mut exit_code = 1;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code().unwrap_or(1);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let stale_heartbeat =
+            elapsed_ms.saturating_sub(last_hb_ms.load(Ordering::Acquire)) > hs.heartbeat_timeout_ms;
+        if pipe_closed.load(Ordering::Acquire)
+            || stale_heartbeat
+            || !os::is_parent_alive(hs.parent_pid, hs.parent_create_time)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(HEARTBEAT_TICK);
+    }
+
+    drop(_binary_guard);
+    drop(config);
+    exit_code
+}
+
+/// Entry point checked at the very top of `main()`. Returns `Some(exit_code)`
+/// when invoked as the internal `--hosted-tunnel-supervisor`.
+pub(crate) fn maybe_run_supervisor_from_args() -> Option<i32> {
+    let mut args = std::env::args_os();
+    let _exe = args.next();
+    if args.next().as_deref() != Some(OsStr::new(SUPERVISOR_FLAG)) || args.next().is_some() {
+        return None;
+    }
+    let code = run_supervisor_loop(|config_path, tunnel_id, api_key, credential| {
+        let (binary, guard) = trusted_client_binary()?;
+        let child = build_client_command(binary, config_path, tunnel_id, api_key, credential)
+            .spawn()
+            .map_err(|_| "MP_TUNNEL_SPAWN:Could not start installed tunnel-client".to_owned())?;
+        Ok((child, guard))
+    });
+    Some(code)
+}
+
+fn read_bounded_regular_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_STATE_FILE_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_atomic_json<T: Serialize>(dir: &Path, filename: &str, value: &T) -> Result<(), String> {
+    if fs::create_dir_all(dir).is_err() {
+        return Err("MP_TUNNEL_STATE:Cannot prepare runtime state directory".into());
+    }
+    let target = dir.join(filename);
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err("MP_TUNNEL_STATE:Refusing symlinked runtime state file".into());
+        }
+    }
+    let encoded = serde_json::to_vec(value)
+        .map_err(|_| "MP_TUNNEL_STATE:Cannot serialize runtime state".to_owned())?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|_| "MP_TUNNEL_STATE:Cannot stage runtime state".to_owned())?;
+    temp.write_all(&encoded)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|_| "MP_TUNNEL_STATE:Cannot write runtime state".to_owned())?;
+    temp.persist(&target)
+        .map_err(|_| "MP_TUNNEL_STATE:Cannot commit runtime state".to_owned())?;
+    Ok(())
+}
+
+fn remove_regular_file_if_present(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn record_runtime_marker(data_dir: &Path, marker: &RuntimeMarker) -> Result<(), String> {
+    write_atomic_json(data_dir, RUNTIME_MARKER_FILE, marker)
+}
+
+fn clear_runtime_marker_if_matches(data_dir: &Path, client_id: &str) {
+    let path = data_dir.join(RUNTIME_MARKER_FILE);
+    let matches = read_bounded_regular_json::<RuntimeMarker>(&path)
+        .is_none_or(|marker| marker.client_id == client_id);
+    if matches {
+        remove_regular_file_if_present(&path);
+    }
+}
+
+fn read_pending_revokes(data_dir: &Path) -> Vec<String> {
+    let path = data_dir.join(PENDING_REVOKES_FILE);
+    read_bounded_regular_json::<Vec<String>>(&path).unwrap_or_default()
+}
+
+fn queue_pending_revoke(data_dir: &Path, client_id: &str) {
+    let mut ids = read_pending_revokes(data_dir);
+    if !ids.iter().any(|existing| existing == client_id) {
+        if ids.len() >= MAX_PENDING_REVOKES {
+            ids.remove(0);
+        }
+        ids.push(client_id.to_owned());
+        let _ = write_atomic_json(data_dir, PENDING_REVOKES_FILE, &ids);
+    }
+}
+
+fn remove_from_pending_revokes(data_dir: &Path, removed: &[&str]) {
+    let path = data_dir.join(PENDING_REVOKES_FILE);
+    if fs::symlink_metadata(&path).is_err() {
+        return;
+    }
+    let mut ids = read_pending_revokes(data_dir);
+    ids.retain(|id| !removed.iter().any(|target| target == id));
+    if ids.is_empty() {
+        remove_regular_file_if_present(&path);
+    } else {
+        let _ = write_atomic_json(data_dir, PENDING_REVOKES_FILE, &ids);
+    }
+}
+
+/// Sweeps orphaned Mind Place runtime markers and their processes without opening
+/// the encrypted database. Safe to run while locked at startup.
+fn sweep_runtime_marker_at_startup(data_dir: &Path) -> StartupSweepReport {
+    let mut report = StartupSweepReport::default();
+    let marker_path = data_dir.join(RUNTIME_MARKER_FILE);
+    let Ok(meta) = fs::symlink_metadata(&marker_path) else {
+        return report;
+    };
+    if !meta.file_type().is_file() {
+        return report;
+    }
+    let Some(marker) = read_bounded_regular_json::<RuntimeMarker>(&marker_path) else {
+        remove_regular_file_if_present(&marker_path);
+        return report;
+    };
+    if marker.parent_pid != std::process::id()
+        && os::is_process_alive(marker.parent_pid, marker.parent_create_time)
+    {
+        // Another live Mind Place desktop owns this helper; do not touch it.
+        return report;
+    }
+
+    if marker.supervisor_pid > 0 {
+        let sup_exe =
+            (!marker.supervisor_exe.is_empty()).then(|| PathBuf::from(&marker.supervisor_exe));
+        if os::terminate_verified_process(
+            marker.supervisor_pid,
+            (marker.supervisor_create_time != 0).then_some(marker.supervisor_create_time),
+            sup_exe.as_deref(),
+        ) {
+            report.terminated_processes += 1;
+        }
+    }
+    if let Some(helper_pid) = marker.helper_pid {
+        let helper_exe = (!marker.helper_exe.is_empty()).then(|| PathBuf::from(&marker.helper_exe));
+        if os::terminate_verified_process(
+            helper_pid,
+            marker.helper_create_time,
+            helper_exe.as_deref(),
+        ) {
+            report.terminated_processes += 1;
+        }
+    }
+    if !marker.client_id.is_empty() {
+        queue_pending_revoke(data_dir, &marker.client_id);
+        report.queued_revocations += 1;
+    }
+    remove_regular_file_if_present(&marker_path);
+    report
+}
+
+/// Runs at desktop startup before unlock:
+/// 1. Terminates any orphaned supervisor/helper recorded in `hosted-tunnel-runtime.json`.
+/// 2. On Windows, terminates any unmarked orphaned `tunnel-client.exe` living in a
+///    Mind Place directory (adjacent to `mind-place.exe`) whose parent is gone,
+///    never touching Chat On Steroids or any unrelated client.
+pub(crate) fn sweep_orphaned_helpers_at_startup(data_dir: &Path) -> StartupSweepReport {
+    let mut report = sweep_runtime_marker_at_startup(data_dir);
+    report.terminated_processes += os::sweep_unmarked_mind_place_tunnel_helpers();
+    report
+}
+
+/// Pure predicate deciding whether a Windows `tunnel-client.exe` process belongs
+/// to an orphaned Mind Place instance rather than Chat On Steroids or a live parent.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn should_sweep_tunnel_candidate(
+    exe_name: &str,
+    pid: u32,
+    current_pid: u32,
+    parent_pid: u32,
+    same_user_sid: bool,
+    dir_has_mind_place_exe: bool,
+    dir_has_cos_exe: bool,
+    parent_alive_and_older: bool,
+) -> bool {
+    pid != 0
+        && pid != current_pid
+        && parent_pid != current_pid
+        && exe_name.eq_ignore_ascii_case("tunnel-client.exe")
+        && same_user_sid
+        && dir_has_mind_place_exe
+        && !dir_has_cos_exe
+        && !parent_alive_and_older
+}
+
+/// Revokes all orphaned ephemeral hosted tunnel credentials in `store`, excluding
+/// `active_client_id` and any live sibling Mind Place instance's marker.
+/// Never touches unrelated user/ChatGPT/CoS clients.
+pub(crate) fn revoke_orphaned_credentials_in_store(
+    store: &StateStore,
+    data_dir: &Path,
+    active_client_id: Option<&str>,
+) -> Result<usize, String> {
+    let mut exclude: Vec<String> = active_client_id.into_iter().map(str::to_owned).collect();
+    let marker_path = data_dir.join(RUNTIME_MARKER_FILE);
+    if let Some(marker) = read_bounded_regular_json::<RuntimeMarker>(&marker_path) {
+        if marker.parent_pid != std::process::id()
+            && os::is_process_alive(marker.parent_pid, marker.parent_create_time)
+        {
+            if !exclude.iter().any(|id| id == &marker.client_id) {
+                exclude.push(marker.client_id);
+            }
+        } else {
+            if !marker.client_id.is_empty() && !exclude.iter().any(|id| id == &marker.client_id) {
+                let _ = store
+                    .revoke_client_if_active(&marker.client_id)
+                    .map_err(|_| "MP_TUNNEL_REVOKE:Cannot revoke stale hosted client".to_owned())?;
+            }
+            remove_regular_file_if_present(&marker_path);
+        }
+    }
+
+    let pending = read_pending_revokes(data_dir);
+    let mut revoked_pending = Vec::new();
+    let mut total_revoked = 0usize;
+    for id in &pending {
+        if exclude.iter().any(|live| live == id) {
+            continue;
+        }
+        if store
+            .revoke_client_if_active(id)
+            .map_err(|_| "MP_TUNNEL_REVOKE:Cannot revoke stale hosted client".to_owned())?
+        {
+            total_revoked += 1;
+        }
+        revoked_pending.push(id.as_str());
+    }
+
+    let exclude_refs: Vec<&str> = exclude.iter().map(String::as_str).collect();
+    let named_revoked = store
+        .revoke_clients_by_display_name(CLIENT_NAME, &exclude_refs)
+        .map_err(|_| "MP_TUNNEL_REVOKE:Cannot revoke stale hosted clients".to_owned())?;
+    total_revoked += named_revoked.len();
+
+    if !revoked_pending.is_empty() {
+        remove_from_pending_revokes(data_dir, &revoked_pending);
+    }
+    Ok(total_revoked)
+}
+
+pub(crate) fn revoke_orphaned_credentials_for_vault(
+    vault: &VaultCaptureStore,
+    vault_root: &Path,
+    data_dir: &Path,
+) -> Result<(), String> {
+    if !vault_root.join("state.sqlite3").exists() {
+        return Ok(());
+    }
+    match vault.open_state_store() {
+        Ok(store) => {
+            revoke_orphaned_credentials_in_store(&store, data_dir, None)?;
+            Ok(())
+        }
+        Err(IndexError::State(StateError::MigrationRequired { .. })) => Ok(()),
+        Err(error) => Err(format!("{}:{}", error.code(), error)),
+    }
+}
+
+pub(crate) async fn revoke_orphaned_credentials_for_state(
+    state: &AppState,
+    lease: UnlockLease,
+) -> Result<(), String> {
+    let active_id = state
+        .hosted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|tunnel| tunnel.client_id.clone());
+    let data_dir = data_dir_from_state(state).to_path_buf();
+    let security = state.security.clone();
+    let vault = super::owner_vault(state);
+    let state_path = state.state_path.clone();
+    let db_path = if vault.is_some() {
+        state.vault_root.join("state.sqlite3")
+    } else {
+        state_path.clone()
+    };
+    if !db_path.exists() {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        security
+            .validate_lease(lease)
+            .map_err(super::security_error)?;
+        let store = open_state_with_busy_retry(&security, lease, || {
+            super::open_owner_state(&vault, &state_path)
+        })?;
+        revoke_orphaned_credentials_in_store(&store, &data_dir, active_id.as_deref())?;
+        security
+            .validate_lease(lease)
+            .map_err(super::security_error)?;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|_| "MP_TUNNEL_REVOKE:Authority unavailable".to_owned())??;
+    Ok(())
+}
+
+fn open_state_with_busy_retry(
+    security: &SecurityGate,
+    lease: UnlockLease,
+    mut open: impl FnMut() -> mind_place_index::Result<StateStore>,
+) -> Result<StateStore, String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        security
+            .validate_lease(lease)
+            .map_err(super::security_error)?;
+        match open() {
+            Ok(store) => return Ok(store),
+            Err(IndexError::State(StateError::Busy)) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("MP_TUNNEL_REVOKE:Authority unavailable".to_owned());
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            Err(error) => return Err(format!("{}:{}", error.code(), error)),
+        }
+    }
 }
 
 fn revoke_ephemeral(state: &AppState, client_id: &str) -> Result<(), String> {
-    if super::open_owner_state(&super::owner_vault(state), &state.state_path)
+    let data_dir = data_dir_from_state(state);
+    let revoked = super::open_owner_state(&super::owner_vault(state), &state.state_path)
         .ok()
-        .and_then(|store| store.revoke_client(client_id).ok())
-        .is_none()
-    {
+        .and_then(|store| store.revoke_client_if_active(client_id).ok());
+    if revoked.is_none() {
         // The persisted grant is not known to be revoked. Lock the entire
         // reader authority instead of leaving a still-valid hosted token.
+        // Keep the pending revocation recorded so the next unlock revokes it.
+        queue_pending_revoke(data_dir, client_id);
         // MP-9C: revoke under the Lock gate so it serializes with in-flight
         // owner forget commits (no caller holds this gate here).
         let _lock_authority = state
@@ -271,6 +1068,8 @@ fn revoke_ephemeral(state: &AppState, client_id: &str) -> Result<(), String> {
         state.mcp.lock().unwrap_or_else(|e| e.into_inner()).take();
         return Err("MP_TUNNEL_REVOKE:Authority unavailable; Mind Place locked".into());
     }
+    clear_runtime_marker_if_matches(data_dir, client_id);
+    remove_from_pending_revokes(data_dir, &[client_id]);
     Ok(())
 }
 
@@ -288,8 +1087,15 @@ fn stop_client(state: &AppState, expected_id: Option<&str>) -> Result<(), String
     };
     if let Some(tunnel) = previous {
         let client_id = tunnel.client_id.clone();
+        let marker_dir = tunnel.runtime_marker_dir.clone();
         drop(tunnel);
-        revoke_ephemeral(state, &client_id)?;
+        let result = revoke_ephemeral(state, &client_id);
+        if result.is_ok() {
+            if let Some(dir) = marker_dir {
+                clear_runtime_marker_if_matches(&dir, &client_id);
+            }
+        }
+        return result;
     }
     Ok(())
 }
@@ -378,13 +1184,15 @@ pub(super) fn start_hosted_tunnel(
     {
         return Err("MP_TUNNEL_LOCAL:Start local MCP before starting the tunnel".into());
     }
+    let data_dir = data_dir_from_state(&state).to_path_buf();
     let authority = super::open_owner_state(&super::owner_vault(&state), &state.state_path)
         .map_err(|_| "MP_TUNNEL_AUTHORITY:Cannot open authority".to_string())?;
+    let _ = revoke_orphaned_credentials_in_store(&authority, &data_dir, None)?;
     let issued = ClientAuthority::new(&authority, &state.security)
         .issue(CLIENT_NAME, &[ClientCapability::Read])
         .map_err(|_| "MP_TUNNEL_AUTHORITY:Cannot create read-only client".to_string())?;
     let client_id = issued.client.id.clone();
-    let (child, config, binary_guard) =
+    let (launched, supervisor_exe, helper_exe) =
         match launch_client(&tunnel_id, &api_key, issued.credential()) {
             Ok(process) => process,
             Err(error) => {
@@ -392,13 +1200,33 @@ pub(super) fn start_hosted_tunnel(
                 return Err(error);
             }
         };
+    let parent_pid = std::process::id();
+    let marker = RuntimeMarker {
+        version: 1,
+        parent_pid,
+        parent_create_time: os::process_create_time(parent_pid).unwrap_or(0),
+        supervisor_pid: launched.supervisor_pid,
+        supervisor_create_time: launched.supervisor_create_time,
+        supervisor_exe: supervisor_exe.display().to_string(),
+        helper_pid: launched.helper_pid,
+        helper_create_time: launched.helper_create_time,
+        helper_exe: helper_exe.display().to_string(),
+        client_id: client_id.clone(),
+    };
     let tunnel = HostedTunnel {
-        child,
-        _binary_guard: binary_guard,
-        _config: config,
+        supervisor: launched.supervisor,
+        job: launched.job,
+        heartbeat_stop: launched.heartbeat_stop,
+        heartbeat_thread: Some(launched.heartbeat_thread),
         client_id: client_id.clone(),
         tunnel_id: tunnel_id.clone(),
+        runtime_marker_dir: Some(data_dir.clone()),
     };
+    if let Err(error) = record_runtime_marker(&data_dir, &marker) {
+        drop(tunnel);
+        let _ = revoke_ephemeral(&state, &client_id);
+        return Err(error);
+    }
     if let Err(error) = finish_unlocked(&state, lease) {
         drop(tunnel);
         let _ = revoke_ephemeral(&state, &client_id);
@@ -422,9 +1250,526 @@ pub(super) fn stop_hosted_tunnel(state: State<'_, AppState>) -> Result<HostedTun
     Ok(stopped())
 }
 
+#[cfg(windows)]
+mod os {
+    use std::ffi::{c_void, OsString};
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::path::{Path, PathBuf};
+    use std::process::Child;
+    use windows_sys::Win32::Foundation::{
+        LocalFree, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    struct LocalAllocation(*mut c_void);
+    impl Drop for LocalAllocation {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    pub(super) struct WinJobObject(OwnedHandle);
+
+    impl WinJobObject {
+        pub(super) fn create_kill_on_close() -> io::Result<Self> {
+            unsafe {
+                let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if raw.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let handle = OwnedHandle::from_raw_handle(raw as RawHandle);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    handle.as_raw_handle() as HANDLE,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Self(handle))
+            }
+        }
+
+        pub(super) fn assign_process(&self, child: &Child) -> io::Result<()> {
+            unsafe {
+                if AssignProcessToJobObject(
+                    self.0.as_raw_handle() as HANDLE,
+                    child.as_raw_handle() as HANDLE,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            }
+        }
+
+        pub(super) fn terminate(&self, exit_code: u32) {
+            unsafe {
+                let _ = TerminateJobObject(self.0.as_raw_handle() as HANDLE, exit_code);
+            }
+        }
+    }
+
+    impl Drop for WinJobObject {
+        fn drop(&mut self) {
+            self.terminate(1);
+        }
+    }
+
+    fn filetime_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    fn open_process_checked(access: u32, pid: u32) -> Option<OwnedHandle> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let raw = OpenProcess(access, 0, pid);
+            if raw.is_null() {
+                None
+            } else {
+                Some(OwnedHandle::from_raw_handle(raw as RawHandle))
+            }
+        }
+    }
+
+    fn process_create_time_from_handle(handle: &OwnedHandle) -> Option<u64> {
+        unsafe {
+            let mut created = std::mem::zeroed::<FILETIME>();
+            let mut exit = std::mem::zeroed::<FILETIME>();
+            let mut kernel = std::mem::zeroed::<FILETIME>();
+            let mut user = std::mem::zeroed::<FILETIME>();
+            if GetProcessTimes(
+                handle.as_raw_handle() as HANDLE,
+                &mut created,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            ) == 0
+            {
+                return None;
+            }
+            Some(filetime_to_u64(created))
+        }
+    }
+
+    pub(super) fn process_create_time(pid: u32) -> Option<u64> {
+        let handle = open_process_checked(PROCESS_QUERY_LIMITED_INFORMATION, pid)?;
+        process_create_time_from_handle(&handle)
+    }
+
+    fn process_image_path_from_handle(handle: &OwnedHandle) -> Option<PathBuf> {
+        let mut buf = vec![0u16; 4096];
+        let mut len = buf.len() as u32;
+        unsafe {
+            if QueryFullProcessImageNameW(
+                handle.as_raw_handle() as HANDLE,
+                PROCESS_NAME_WIN32,
+                buf.as_mut_ptr(),
+                &mut len,
+            ) == 0
+            {
+                return None;
+            }
+        }
+        Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+    }
+
+    fn handle_user_sid(process: HANDLE) -> Option<String> {
+        unsafe {
+            let mut raw_token = std::ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) == 0 {
+                return None;
+            }
+            let token = OwnedHandle::from_raw_handle(raw_token as RawHandle);
+            let mut required = 0u32;
+            GetTokenInformation(
+                token.as_raw_handle() as HANDLE,
+                TokenUser,
+                std::ptr::null_mut(),
+                0,
+                &mut required,
+            );
+            if required == 0 || required > 4096 {
+                return None;
+            }
+            let mut buffer = vec![0usize; (required as usize).div_ceil(size_of::<usize>())];
+            if GetTokenInformation(
+                token.as_raw_handle() as HANDLE,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                required,
+                &mut required,
+            ) == 0
+            {
+                return None;
+            }
+            let token_user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+            let mut sid = std::ptr::null_mut();
+            if ConvertSidToStringSidW(token_user.User.Sid, &mut sid) == 0 {
+                return None;
+            }
+            let _alloc = LocalAllocation(sid.cast());
+            let len = (0..256).take_while(|&i| *sid.add(i) != 0).count();
+            if len == 256 {
+                return None;
+            }
+            String::from_utf16(std::slice::from_raw_parts(sid, len)).ok()
+        }
+    }
+
+    fn current_user_sid() -> Option<String> {
+        unsafe { handle_user_sid(GetCurrentProcess()) }
+    }
+
+    pub(super) fn is_process_alive(pid: u32, expected_create_time: u64) -> bool {
+        let Some(handle) =
+            open_process_checked(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, pid)
+        else {
+            return false;
+        };
+        unsafe {
+            if WaitForSingleObject(handle.as_raw_handle() as HANDLE, 0) == WAIT_OBJECT_0 {
+                return false;
+            }
+        }
+        if expected_create_time != 0 {
+            return process_create_time_from_handle(&handle) == Some(expected_create_time);
+        }
+        true
+    }
+
+    pub(super) fn is_parent_alive(parent_pid: u32, parent_create_time: u64) -> bool {
+        is_process_alive(parent_pid, parent_create_time)
+    }
+
+    fn exe_paths_match(actual: &Path, expected: &Path) -> bool {
+        if let (Ok(a), Ok(e)) = (
+            std::fs::canonicalize(actual),
+            std::fs::canonicalize(expected),
+        ) {
+            return a == e;
+        }
+        actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+    }
+
+    pub(super) fn terminate_verified_process(
+        pid: u32,
+        expected_create_time: Option<u64>,
+        expected_exe: Option<&Path>,
+    ) -> bool {
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let Some(handle) = open_process_checked(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            pid,
+        ) else {
+            return false;
+        };
+        unsafe {
+            if WaitForSingleObject(handle.as_raw_handle() as HANDLE, 0) == WAIT_OBJECT_0 {
+                return false;
+            }
+        }
+        if let Some(expected_ct) = expected_create_time.filter(|ct| *ct != 0) {
+            if process_create_time_from_handle(&handle) != Some(expected_ct) {
+                return false;
+            }
+        }
+        if let Some(expected_path) = expected_exe {
+            let Some(actual_path) = process_image_path_from_handle(&handle) else {
+                return false;
+            };
+            if !exe_paths_match(&actual_path, expected_path) {
+                return false;
+            }
+        }
+        unsafe {
+            if TerminateProcess(handle.as_raw_handle() as HANDLE, 1) == 0 {
+                return false;
+            }
+            let _ = WaitForSingleObject(handle.as_raw_handle() as HANDLE, 2_000);
+        }
+        true
+    }
+
+    fn is_real_regular_file(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+    }
+
+    fn is_real_directory(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.file_type().is_dir() && !meta.file_type().is_symlink())
+    }
+
+    pub(super) fn is_mind_place_only_helper_dir(dir: &Path) -> bool {
+        is_real_directory(dir)
+            && is_real_regular_file(&dir.join("mind-place.exe"))
+            && std::fs::symlink_metadata(dir.join("cos.exe")).is_err()
+            && std::fs::symlink_metadata(dir.join("chat-on-steroids.exe")).is_err()
+    }
+
+    pub(super) fn sweep_unmarked_mind_place_tunnel_helpers() -> usize {
+        let Some(my_sid) = current_user_sid() else {
+            return 0;
+        };
+        let my_pid = std::process::id();
+        let snapshot = unsafe {
+            let raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+                return 0;
+            }
+            OwnedHandle::from_raw_handle(raw as RawHandle)
+        };
+
+        let mut entries = Vec::new();
+        let mut active_pids = std::collections::HashSet::new();
+        unsafe {
+            let mut pe = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..std::mem::zeroed()
+            };
+            if Process32FirstW(snapshot.as_raw_handle() as HANDLE, &mut pe) == 0 {
+                return 0;
+            }
+            loop {
+                let len = pe
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.szExeFile.len());
+                let exe = String::from_utf16_lossy(&pe.szExeFile[..len]);
+                active_pids.insert(pe.th32ProcessID);
+                if exe.eq_ignore_ascii_case("tunnel-client.exe") {
+                    entries.push((pe.th32ProcessID, pe.th32ParentProcessID, exe));
+                }
+                if Process32NextW(snapshot.as_raw_handle() as HANDLE, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+
+        let mut terminated = 0usize;
+        for (pid, parent_pid, exe_name) in entries {
+            let Some(handle) = open_process_checked(PROCESS_QUERY_LIMITED_INFORMATION, pid) else {
+                continue;
+            };
+            let same_sid =
+                handle_user_sid(handle.as_raw_handle() as HANDLE).is_some_and(|sid| sid == my_sid);
+            let Some(child_ct) = process_create_time_from_handle(&handle) else {
+                continue;
+            };
+            let Some(image_path) = process_image_path_from_handle(&handle) else {
+                continue;
+            };
+            let Some(dir) = image_path.parent() else {
+                continue;
+            };
+            let has_mp = is_mind_place_only_helper_dir(dir);
+            let has_cos = std::fs::symlink_metadata(dir.join("cos.exe")).is_ok()
+                || std::fs::symlink_metadata(dir.join("chat-on-steroids.exe")).is_ok();
+            let parent_alive_and_older = active_pids.contains(&parent_pid)
+                && process_create_time(parent_pid).is_some_and(|pt| pt <= child_ct);
+            if super::should_sweep_tunnel_candidate(
+                &exe_name,
+                pid,
+                my_pid,
+                parent_pid,
+                same_sid,
+                has_mp,
+                has_cos,
+                parent_alive_and_older,
+            ) && terminate_verified_process(pid, Some(child_ct), Some(&image_path))
+            {
+                terminated += 1;
+            }
+        }
+        terminated
+    }
+}
+
+#[cfg(not(windows))]
+mod os {
+    use std::io;
+    use std::path::Path;
+    use std::process::Child;
+
+    pub(super) struct WinJobObject;
+    impl WinJobObject {
+        pub(super) fn create_kill_on_close() -> io::Result<Self> {
+            Ok(Self)
+        }
+        pub(super) fn assign_process(&self, _child: &Child) -> io::Result<()> {
+            Ok(())
+        }
+        pub(super) fn terminate(&self, _exit_code: u32) {}
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_stat_state_and_start(pid: u32) -> Option<(char, u64)> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = text.rfind(')')?;
+        let rest = text.get(rparen + 2..)?;
+        let mut fields = rest.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let start = fields.nth(18)?.parse::<u64>().ok()?;
+        Some((state, start))
+    }
+
+    pub(super) fn process_create_time(pid: u32) -> Option<u64> {
+        if pid == 0 {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_stat_state_and_start(pid)
+                .and_then(|(state, start)| (state != 'Z' && state != 'X').then_some(start))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+                Some(1)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub(super) fn is_process_alive(pid: u32, expected_create_time: u64) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((state, start)) = linux_stat_state_and_start(pid) {
+            if state == 'Z' || state == 'X' {
+                return false;
+            }
+            if expected_create_time != 0 && start != expected_create_time {
+                return false;
+            }
+            return true;
+        }
+        let _ = expected_create_time;
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    pub(super) fn is_parent_alive(parent_pid: u32, parent_create_time: u64) -> bool {
+        unsafe { libc::getppid() == parent_pid as libc::pid_t }
+        &&is_process_alive(parent_pid, parent_create_time)
+    }
+
+    pub(super) fn terminate_verified_process(
+        pid: u32,
+        expected_create_time: Option<u64>,
+        expected_exe: Option<&Path>,
+    ) -> bool {
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        if let Some(expected_ct) = expected_create_time.filter(|ct| *ct != 0) {
+            if process_create_time(pid) != Some(expected_ct) {
+                return false;
+            }
+        }
+        if let Some(expected_path) = expected_exe {
+            if let Ok(actual) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+                if let (Ok(a), Ok(e)) = (
+                    std::fs::canonicalize(&actual),
+                    std::fs::canonicalize(expected_path),
+                ) {
+                    if a != e {
+                        return false;
+                    }
+                }
+            }
+        }
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } != 0 {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !is_process_alive(pid, expected_create_time.unwrap_or(0)) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        !is_process_alive(pid, expected_create_time.unwrap_or(0))
+    }
+
+    pub(super) fn sweep_unmarked_mind_place_tunnel_helpers() -> usize {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{valid_runtime_key, valid_tunnel_id, HEADER_REF, MCP_ORIGIN};
+    use super::{
+        should_sweep_tunnel_candidate, valid_runtime_key, valid_tunnel_id, HEADER_REF, MCP_ORIGIN,
+    };
+
+    fn test_app_state(
+        dir: &Path,
+        db_path: PathBuf,
+        security: mind_place_security::SecurityGate,
+        hosted: Option<super::HostedTunnel>,
+    ) -> super::AppState {
+        super::AppState {
+            store: Some(mind_place_archive::ArchiveStore::open(dir.join("archive-v1")).unwrap()),
+            archive_root: dir.join("archive-v1"),
+            vault_root: dir.join("encrypted-vault-v1"),
+            pending_vault: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            vault: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            native_capture: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            security,
+            owner_unlock_gate: std::sync::Arc::new(std::sync::Mutex::new(())),
+            shutdown_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            state_path: db_path,
+            index_path: dir.join("index.sqlite3"),
+            archive_index_write_gate: std::sync::Arc::new(std::sync::Mutex::new(())),
+            authority_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            document_authority_gate: std::sync::Arc::new(std::sync::Mutex::new(())),
+            document_refresh: std::sync::Arc::new(crate::DocumentRefreshRegistry::default()),
+            mcp: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            hosted: std::sync::Arc::new(std::sync::Mutex::new(hosted)),
+            running_import: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            picking_dialog: crate::import_commands::PickingDialog::default(),
+            forget_intents: crate::forget_commands::ForgetIntents::default(),
+            extension_path: dir.join("extension"),
+            host_path: dir.join("host"),
+            legacy_path: dir.join("legacy"),
+        }
+    }
+
+    use std::path::{Path, PathBuf};
+
     #[test]
     #[cfg(windows)]
     fn phase_3f_rejects_tampered_adjacent_helper() {
@@ -436,6 +1781,7 @@ mod tests {
         .unwrap();
         assert!(super::adjacent_client_binary(dir.path()).is_err());
     }
+
     #[test]
     #[cfg(windows)]
     fn phase_3f_pinned_helper_is_accepted_and_locked_against_replacement() {
@@ -461,6 +1807,7 @@ mod tests {
         drop(altered);
         assert!(super::adjacent_client_binary(dir.path()).is_err());
     }
+
     #[test]
     fn accepts_only_documented_tunnel_identifiers() {
         assert!(valid_tunnel_id(&format!("tunnel_{}", "a".repeat(32))));
@@ -478,6 +1825,7 @@ mod tests {
             assert!(!valid_tunnel_id(invalid), "{invalid}");
         }
     }
+
     #[test]
     fn runtime_key_cannot_contain_shell_or_header_controls() {
         assert!(valid_runtime_key("sk-proj_long_runtime_key"));
@@ -490,6 +1838,7 @@ mod tests {
             assert!(!valid_runtime_key(invalid));
         }
     }
+
     #[test]
     fn bridge_configuration_is_loopback_only_and_secret_indirect() {
         assert_eq!(MCP_ORIGIN, "http://127.0.0.1:43731/mcp");
@@ -567,10 +1916,81 @@ mod tests {
                 .any(|(key, value)| key == denied && value.is_none()));
         }
     }
+
     #[test]
     #[ignore = "Only launched as a short-lived subprocess fixture"]
     fn phase_3e_exited_mock_helper() {
         // Intentionally exits at once. Does not connect to OpenAI or bind a socket.
+    }
+
+    #[test]
+    #[ignore = "Only launched as a sleeping subprocess fixture"]
+    fn mp_sec_10_sleeping_mock_helper() {
+        // Stays alive until terminated by Job Object, supervisor heartbeat, or orphan sweep.
+        for _ in 0..300 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    #[ignore = "Only launched as a supervisor subprocess fixture"]
+    fn mp_sec_10_supervisor_fixture() {
+        use std::io::Write;
+        // Separate libtest's "--nocapture" header line from the strict READY: line.
+        println!();
+        let _ = std::io::stdout().flush();
+        let code = super::run_supervisor_loop(|_config_path, _tunnel_id, _api_key, _credential| {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hosted_tunnel::tests::mp_sec_10_sleeping_mock_helper",
+                    "--ignored",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|_| "MP_TUNNEL_SPAWN:Mock child failed".to_owned())?;
+            let guard = std::fs::File::open(std::env::current_exe().unwrap())
+                .map_err(|_| "MP_TUNNEL_BINARY:Mock guard failed".to_owned())?;
+            Ok((child, guard))
+        });
+        std::process::exit(code);
+    }
+
+    #[test]
+    #[ignore = "Only launched as a mock parent subprocess fixture"]
+    fn mp_sec_10_mock_parent_fixture() {
+        use std::io::Write;
+        let assign_job = std::env::var("MP_SEC10_TEST_ASSIGN_JOB").as_deref() != Ok("0");
+        let exe = std::env::current_exe().unwrap();
+        let launched = super::launch_supervised_with_target(
+            &exe,
+            &[
+                "--exact",
+                "hosted_tunnel::tests::mp_sec_10_supervisor_fixture",
+                "--ignored",
+                "--nocapture",
+            ],
+            &format!("tunnel_{}", "d".repeat(32)),
+            "sk-proj_mock_parent_key_123",
+            "mpc_v1_mock_parent_token",
+            assign_job,
+            super::HEARTBEAT_TIMEOUT_MS,
+        )
+        .unwrap();
+        let helper_pid = launched.helper_pid.unwrap();
+        let helper_ct = launched.helper_create_time.unwrap_or(0);
+        println!(
+            "\nMOCK_PARENT_READY:{}:{}:{}:{}",
+            launched.supervisor_pid, launched.supervisor_create_time, helper_pid, helper_ct
+        );
+        std::io::stdout().flush().unwrap();
+        // Wait until the test harness force-kills this parent process (Drop must NOT run).
+        let _keep_launched = launched;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
     }
 
     #[test]
@@ -587,13 +2007,15 @@ mod tests {
             .spawn()
             .unwrap();
         let mut hosted = super::HostedTunnel {
-            child,
-            _binary_guard: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
-            _config: tempfile::NamedTempFile::new().unwrap(),
+            supervisor: child,
+            job: None,
+            heartbeat_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            heartbeat_thread: None,
             client_id: "client:v1:simulated".into(),
             tunnel_id: format!("tunnel_{}", "a".repeat(32)),
+            runtime_marker_dir: None,
         };
-        assert!(hosted.child.wait().unwrap().success());
+        assert!(hosted.supervisor.wait().unwrap().success());
         assert!(
             !hosted.running(),
             "dead helper must be reaped by status polling"
@@ -633,39 +2055,16 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let state = super::AppState {
-            store: Some(
-                mind_place_archive::ArchiveStore::open(dir.path().join("archive-v1")).unwrap(),
-            ),
-            archive_root: dir.path().join("archive-v1"),
-            vault_root: dir.path().join("encrypted-vault-v1"),
-            pending_vault: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            vault: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            native_capture: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            security: security.clone(),
-            owner_unlock_gate: std::sync::Arc::new(std::sync::Mutex::new(())),
-            shutdown_requested: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            state_path,
-            index_path: dir.path().join("index.sqlite3"),
-            archive_index_write_gate: std::sync::Arc::new(std::sync::Mutex::new(())),
-            authority_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            document_authority_gate: std::sync::Arc::new(std::sync::Mutex::new(())),
-            document_refresh: std::sync::Arc::new(crate::DocumentRefreshRegistry::default()),
-            mcp: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            hosted: std::sync::Arc::new(std::sync::Mutex::new(Some(super::HostedTunnel {
-                child,
-                _binary_guard: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
-                _config: tempfile::NamedTempFile::new().unwrap(),
-                client_id: id,
-                tunnel_id: format!("tunnel_{}", "c".repeat(32)),
-            }))),
-            running_import: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            picking_dialog: crate::import_commands::PickingDialog::default(),
-            forget_intents: crate::forget_commands::ForgetIntents::default(),
-            extension_path: dir.path().join("extension"),
-            host_path: dir.path().join("host"),
-            legacy_path: dir.path().join("legacy"),
+        let hosted = super::HostedTunnel {
+            supervisor: child,
+            job: None,
+            heartbeat_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            heartbeat_thread: None,
+            client_id: id,
+            tunnel_id: format!("tunnel_{}", "c".repeat(32)),
+            runtime_marker_dir: None,
         };
+        let state = test_app_state(dir.path(), state_path, security.clone(), Some(hosted));
         super::watch_helper(state.clone(), issued.client.id.clone());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
@@ -744,5 +2143,603 @@ mod tests {
                 key == name && value == Some(std::ffi::OsStr::new("false"))
             }));
         }
+    }
+
+    fn run_force_kill_parent_containment_case(assign_job: bool) {
+        use std::io::{BufRead, BufReader};
+        let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hosted_tunnel::tests::mp_sec_10_mock_parent_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(
+                "MP_SEC10_TEST_ASSIGN_JOB",
+                if assign_job { "1" } else { "0" },
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = parent.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "mock parent exited before printing READY");
+            if let Some(rest) = line.trim().strip_prefix("MOCK_PARENT_READY:") {
+                let parts: Vec<&str> = rest.split(':').collect();
+                assert_eq!(parts.len(), 4);
+                let sup_pid: u32 = parts[0].parse().unwrap();
+                let sup_ct: u64 = parts[1].parse().unwrap();
+                let helper_pid: u32 = parts[2].parse().unwrap();
+                let helper_ct: u64 = parts[3].parse().unwrap();
+                assert!(super::os::is_process_alive(sup_pid, sup_ct));
+                assert!(super::os::is_process_alive(helper_pid, helper_ct));
+
+                // Force-kill the parent WITHOUT Drop (simulates TerminateProcess / crash).
+                parent.kill().unwrap();
+                let _ = parent.wait();
+                let kill_started = std::time::Instant::now();
+                let timeout = std::time::Duration::from_secs(2);
+                while kill_started.elapsed() < timeout {
+                    let sup_dead = !super::os::is_process_alive(sup_pid, sup_ct);
+                    let helper_dead = !super::os::is_process_alive(helper_pid, helper_ct);
+                    if sup_dead && helper_dead {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                let sup_alive = super::os::is_process_alive(sup_pid, sup_ct);
+                let helper_alive = super::os::is_process_alive(helper_pid, helper_ct);
+                // Clean up in case of failure before asserting.
+                let _ = super::os::terminate_verified_process(helper_pid, Some(helper_ct), None);
+                let _ = super::os::terminate_verified_process(sup_pid, Some(sup_ct), None);
+                panic!(
+                    "assign_job={assign_job}: orphan survived >2s after parent force-kill \
+                     (supervisor_alive={sup_alive}, helper_alive={helper_alive})"
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for mock parent"
+            );
+        }
+    }
+
+    #[test]
+    fn mp_sec_10_force_killing_parent_removes_helper_within_2_seconds_via_job_object_and_heartbeat()
+    {
+        run_force_kill_parent_containment_case(true);
+    }
+
+    #[test]
+    fn mp_sec_10_parent_heartbeat_alone_removes_helper_within_2_seconds_when_parent_dies() {
+        run_force_kill_parent_containment_case(false);
+    }
+
+    #[test]
+    fn mp_sec_10_stopping_heartbeat_without_killing_parent_exits_helper_within_2_seconds() {
+        let exe = std::env::current_exe().unwrap();
+        let mut launched = super::launch_supervised_with_target(
+            &exe,
+            &[
+                "--exact",
+                "hosted_tunnel::tests::mp_sec_10_supervisor_fixture",
+                "--ignored",
+                "--nocapture",
+            ],
+            &format!("tunnel_{}", "e".repeat(32)),
+            "sk-proj_heartbeat_stop_key_123",
+            "mpc_v1_heartbeat_stop_token",
+            false,
+            400,
+        )
+        .unwrap();
+        let helper_pid = launched.helper_pid.unwrap();
+        let helper_ct = launched.helper_create_time.unwrap_or(0);
+        assert!(super::os::is_process_alive(helper_pid, helper_ct));
+
+        // Stop sending heartbeats (closing the heartbeat pipe).
+        launched
+            .heartbeat_stop
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = launched.heartbeat_thread.join();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !super::os::is_process_alive(helper_pid, helper_ct)
+                && matches!(launched.supervisor.try_wait(), Ok(Some(_)))
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = super::os::terminate_verified_process(helper_pid, Some(helper_ct), None);
+        let _ = launched.supervisor.kill();
+        let _ = launched.supervisor.wait();
+        panic!("helper stayed alive >2s after heartbeat stopped");
+    }
+
+    #[test]
+    fn mp_sec_10_startup_sweep_terminates_orphans_revokes_ephemeral_only_and_leaves_cos_untouched()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.sqlite3");
+        let db = mind_place_state::StateStore::open(&state_path).unwrap();
+        let security =
+            mind_place_security::SecurityGate::open(dir.path().join("security.json")).unwrap();
+        security
+            .initialize(b"mp-sec-10-startup-sweep-secret")
+            .unwrap();
+
+        let orphan_hosted = mind_place_integration::ClientAuthority::new(&db, &security)
+            .issue(
+                super::CLIENT_NAME,
+                &[mind_place_state::ClientCapability::Read],
+            )
+            .unwrap();
+        let legacy_hosted = mind_place_integration::ClientAuthority::new(&db, &security)
+            .issue(
+                super::CLIENT_NAME,
+                &[mind_place_state::ClientCapability::Read],
+            )
+            .unwrap();
+        let unrelated_chatgpt = mind_place_integration::ClientAuthority::new(&db, &security)
+            .issue("ChatGPT", &[mind_place_state::ClientCapability::Read])
+            .unwrap();
+        let unrelated_cos = mind_place_integration::ClientAuthority::new(&db, &security)
+            .issue(
+                "Chat On Steroids",
+                &[mind_place_state::ClientCapability::Read],
+            )
+            .unwrap();
+
+        // Spawn an uncontained orphan mock helper and an unrelated CoS-like helper.
+        let exe = std::env::current_exe().unwrap();
+        let mut orphan_proc = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "hosted_tunnel::tests::mp_sec_10_sleeping_mock_helper",
+                "--ignored",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut cos_proc = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "hosted_tunnel::tests::mp_sec_10_sleeping_mock_helper",
+                "--ignored",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let orphan_pid = orphan_proc.id();
+        let orphan_ct = super::os::process_create_time(orphan_pid).unwrap_or(0);
+        let cos_pid = cos_proc.id();
+        let cos_ct = super::os::process_create_time(cos_pid).unwrap_or(0);
+
+        // Simulate a dead parent PID by using an exited short-lived process PID.
+        let mut dead_parent = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "hosted_tunnel::tests::phase_3e_exited_mock_helper",
+                "--ignored",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead_parent_pid = dead_parent.id();
+        let dead_parent_ct = super::os::process_create_time(dead_parent_pid).unwrap_or(0);
+        assert!(dead_parent.wait().unwrap().success());
+
+        super::record_runtime_marker(
+            dir.path(),
+            &super::RuntimeMarker {
+                version: 1,
+                parent_pid: dead_parent_pid,
+                parent_create_time: dead_parent_ct,
+                supervisor_pid: 0,
+                supervisor_create_time: 0,
+                supervisor_exe: String::new(),
+                helper_pid: Some(orphan_pid),
+                helper_create_time: (orphan_ct != 0).then_some(orphan_ct),
+                helper_exe: exe.display().to_string(),
+                client_id: orphan_hosted.client.id.clone(),
+            },
+        )
+        .unwrap();
+
+        let report = super::sweep_orphaned_helpers_at_startup(dir.path());
+        assert_eq!(report.terminated_processes, 1);
+        assert_eq!(report.queued_revocations, 1);
+        let _ = orphan_proc.wait();
+        assert!(!super::os::is_process_alive(orphan_pid, orphan_ct));
+        assert!(
+            super::os::is_process_alive(cos_pid, cos_ct),
+            "unrelated CoS process must never be terminated"
+        );
+        let _ = cos_proc.kill();
+        let _ = cos_proc.wait();
+
+        // Simulate unlock / fresh MCP startup credential sweep.
+        let revoked_count =
+            super::revoke_orphaned_credentials_in_store(&db, dir.path(), None).unwrap();
+        assert_eq!(revoked_count, 2);
+
+        // Both the crashed marker credential and an unmarked legacy hosted credential are denied.
+        assert!(mind_place_integration::ClientAuthority::new(&db, &security)
+            .authorize(
+                orphan_hosted.credential(),
+                mind_place_state::ClientCapability::Read
+            )
+            .is_err());
+        assert!(mind_place_integration::ClientAuthority::new(&db, &security)
+            .authorize(
+                legacy_hosted.credential(),
+                mind_place_state::ClientCapability::Read
+            )
+            .is_err());
+
+        // Unrelated owner/ChatGPT/CoS clients stay authorized!
+        assert_eq!(
+            mind_place_integration::ClientAuthority::new(&db, &security)
+                .authorize(
+                    unrelated_chatgpt.credential(),
+                    mind_place_state::ClientCapability::Read
+                )
+                .unwrap(),
+            unrelated_chatgpt.client.id
+        );
+        assert_eq!(
+            mind_place_integration::ClientAuthority::new(&db, &security)
+                .authorize(
+                    unrelated_cos.credential(),
+                    mind_place_state::ClientCapability::Read
+                )
+                .unwrap(),
+            unrelated_cos.client.id
+        );
+    }
+
+    #[test]
+    fn mp_sec_10_candidate_filter_isolates_cos_and_live_instances() {
+        // Legacy orphan in Mind Place directory (dead parent) -> sweep.
+        assert!(should_sweep_tunnel_candidate(
+            "tunnel-client.exe",
+            4564,
+            13628,
+            21896,
+            true,
+            true,
+            false,
+            false
+        ));
+        // Unrelated Chat On Steroids tunnel-client.exe (no mind-place.exe beside it) -> NEVER sweep.
+        assert!(!should_sweep_tunnel_candidate(
+            "tunnel-client.exe",
+            19436,
+            13628,
+            9999,
+            true,
+            false,
+            true,
+            false
+        ));
+        // Even if cos.exe wasn't detected, missing mind-place.exe refuses sweep.
+        assert!(!should_sweep_tunnel_candidate(
+            "tunnel-client.exe",
+            19436,
+            13628,
+            9999,
+            true,
+            false,
+            false,
+            false
+        ));
+        // Live sibling Mind Place instance (parent alive and older) -> NEVER sweep.
+        assert!(!should_sweep_tunnel_candidate(
+            "tunnel-client.exe",
+            22200,
+            30000,
+            13628,
+            true,
+            true,
+            false,
+            true
+        ));
+        // Different user SID -> NEVER sweep.
+        assert!(!should_sweep_tunnel_candidate(
+            "tunnel-client.exe",
+            4564,
+            13628,
+            21896,
+            false,
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mp_sec_10_directory_guard_distinguishes_mind_place_from_cos_dir() {
+        let mp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(mp_dir.path().join("mind-place.exe"), b"stub").unwrap();
+        std::fs::write(mp_dir.path().join("tunnel-client.exe"), b"stub").unwrap();
+        assert!(super::os::is_mind_place_only_helper_dir(mp_dir.path()));
+
+        let cos_dir = tempfile::tempdir().unwrap();
+        std::fs::write(cos_dir.path().join("cos.exe"), b"stub").unwrap();
+        std::fs::write(cos_dir.path().join("tunnel-client.exe"), b"stub").unwrap();
+        assert!(!super::os::is_mind_place_only_helper_dir(cos_dir.path()));
+    }
+
+    #[test]
+    fn mp_sec_10_normal_stop_and_revoke_clears_runtime_marker_and_denies_old_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.sqlite3");
+        let db = mind_place_state::StateStore::open(&state_path).unwrap();
+        let security =
+            mind_place_security::SecurityGate::open(dir.path().join("security.json")).unwrap();
+        security
+            .initialize(b"mp-sec-10-normal-stop-secret")
+            .unwrap();
+        let issued = mind_place_integration::ClientAuthority::new(&db, &security)
+            .issue(
+                super::CLIENT_NAME,
+                &[mind_place_state::ClientCapability::Read],
+            )
+            .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let launched = super::launch_supervised_with_target(
+            &exe,
+            &[
+                "--exact",
+                "hosted_tunnel::tests::mp_sec_10_supervisor_fixture",
+                "--ignored",
+                "--nocapture",
+            ],
+            &format!("tunnel_{}", "f".repeat(32)),
+            "sk-proj_normal_stop_key_123",
+            issued.credential(),
+            true,
+            super::HEARTBEAT_TIMEOUT_MS,
+        )
+        .unwrap();
+        let helper_pid = launched.helper_pid.unwrap();
+        let helper_ct = launched.helper_create_time.unwrap_or(0);
+        let parent_pid = std::process::id();
+        super::record_runtime_marker(
+            dir.path(),
+            &super::RuntimeMarker {
+                version: 1,
+                parent_pid,
+                parent_create_time: super::os::process_create_time(parent_pid).unwrap_or(0),
+                supervisor_pid: launched.supervisor_pid,
+                supervisor_create_time: launched.supervisor_create_time,
+                supervisor_exe: exe.display().to_string(),
+                helper_pid: Some(helper_pid),
+                helper_create_time: (helper_ct != 0).then_some(helper_ct),
+                helper_exe: exe.display().to_string(),
+                client_id: issued.client.id.clone(),
+            },
+        )
+        .unwrap();
+        let hosted = super::HostedTunnel {
+            supervisor: launched.supervisor,
+            job: launched.job,
+            heartbeat_stop: launched.heartbeat_stop,
+            heartbeat_thread: Some(launched.heartbeat_thread),
+            client_id: issued.client.id.clone(),
+            tunnel_id: format!("tunnel_{}", "f".repeat(32)),
+            runtime_marker_dir: Some(dir.path().to_path_buf()),
+        };
+        let state = test_app_state(dir.path(), state_path, security.clone(), Some(hosted));
+        super::stop_and_revoke(&state).unwrap();
+        assert!(!super::os::is_process_alive(helper_pid, helper_ct));
+        assert!(!dir.path().join(super::RUNTIME_MARKER_FILE).exists());
+        assert!(mind_place_integration::ClientAuthority::new(&db, &security)
+            .authorize(
+                issued.credential(),
+                mind_place_state::ClientCapability::Read
+            )
+            .is_err());
+    }
+
+    fn post_local_mcp_rpc(
+        endpoint_host: &str,
+        token: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> String {
+        let name_header = if method == "tools/call" {
+            format!(
+                "Mcp-Name: {}\r\n",
+                params
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
+        let body =
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {endpoint_host}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nAuthorization: Bearer {token}\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}\r\n{name_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        use std::io::{Read, Write};
+        use std::time::Duration;
+        let mut stream = std::net::TcpStream::connect(endpoint_host).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn mp_sec_10_revoked_credential_denied_by_live_mcp_server_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive =
+            mind_place_archive::ArchiveStore::open(dir.path().join("archive-v1")).unwrap();
+        let conv_id = "11111111-2222-4333-8444-555555555555";
+        archive
+            .save(mind_place_archive::Capture {
+                schema_version: 1,
+                provider: "chatgpt".into(),
+                conversation_id: conv_id.into(),
+                source_url: format!("https://chatgpt.com/c/{conv_id}"),
+                title: "Orphan Revocation".into(),
+                conversation_created_at: None,
+                conversation_updated_at: None,
+                captured_at: "2026-12-02T01:00:00Z".into(),
+                capture_method: "manual-dom".into(),
+                completeness: "partial".into(),
+                warnings: vec![],
+                messages: vec![mind_place_archive::Message {
+                    id: "m1".into(),
+                    role: "user".into(),
+                    text: "sapphire phoenix evidence".into(),
+                    format: "plain".into(),
+                    authored_at: None,
+                    model: None,
+                    attachments: vec![],
+                }],
+            })
+            .unwrap();
+        let state_path = dir.path().join("state.sqlite3");
+        let index_path = dir.path().join("index.sqlite3");
+        let db = mind_place_state::StateStore::open(&state_path).unwrap();
+        let index = mind_place_index::IndexStore::open(&index_path).unwrap();
+        index.sync(&archive, &db).unwrap();
+
+        let security =
+            mind_place_security::SecurityGate::open(dir.path().join("security.json")).unwrap();
+        security.initialize(b"mp-sec-10-live-mcp-pass").unwrap();
+
+        let probe = mind_place_integration::IntegrationCore::new(&archive, &index, &security)
+            .execute_batch(
+                &mind_place_integration::ToolBatch {
+                    calls: vec![mind_place_integration::ToolCall {
+                        name: mind_place_integration::ToolName::MemorySearch,
+                        arguments: serde_json::json!({"queries": ["sapphire phoenix"]}),
+                    }],
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        let source_id = probe.results[0].result["hits"][0]["source_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let authority = mind_place_integration::ClientAuthority::new(&db, &security);
+        let orphan_hosted = authority
+            .issue(
+                super::CLIENT_NAME,
+                &[mind_place_state::ClientCapability::Read],
+            )
+            .unwrap();
+        authority
+            .grant_read_sources(&orphan_hosted.client.id, std::slice::from_ref(&source_id))
+            .unwrap();
+        let unrelated_chatgpt = authority
+            .issue("ChatGPT Web", &[mind_place_state::ClientCapability::Read])
+            .unwrap();
+        authority
+            .grant_read_sources(
+                &unrelated_chatgpt.client.id,
+                std::slice::from_ref(&source_id),
+            )
+            .unwrap();
+
+        super::record_runtime_marker(
+            dir.path(),
+            &super::RuntimeMarker {
+                version: 1,
+                parent_pid: 999_999_999,
+                parent_create_time: 1,
+                supervisor_pid: 999_999_998,
+                supervisor_create_time: 1,
+                supervisor_exe: String::new(),
+                helper_pid: None,
+                helper_create_time: None,
+                helper_exe: String::new(),
+                client_id: orphan_hosted.client.id.clone(),
+            },
+        )
+        .unwrap();
+
+        let sweep = super::sweep_orphaned_helpers_at_startup(dir.path());
+        assert_eq!(sweep.queued_revocations, 1);
+        let revoked = super::revoke_orphaned_credentials_in_store(&db, dir.path(), None).unwrap();
+        assert_eq!(revoked, 1);
+
+        let orphan_token = orphan_hosted.credential().to_owned();
+        let unrelated_token = unrelated_chatgpt.credential().to_owned();
+        tauri::async_runtime::block_on(async move {
+            let server = mind_place_integration::transport::LocalMcpServer::start(
+                archive, security, state_path, index_path,
+            )
+            .await
+            .unwrap();
+            let host = server
+                .endpoint()
+                .strip_prefix("http://")
+                .unwrap()
+                .strip_suffix("/mcp")
+                .unwrap()
+                .to_owned();
+            let meta = serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion": mind_place_integration::mcp::MODERN,
+                "io.modelcontextprotocol/clientCapabilities": {}
+            });
+            let params = serde_json::json!({
+                "_meta": meta,
+                "name": "memory_search",
+                "arguments": {"queries": ["sapphire phoenix"]}
+            });
+
+            let denied_host = host.clone();
+            let denied_params = params.clone();
+            let denied = tauri::async_runtime::spawn_blocking(move || {
+                post_local_mcp_rpc(&denied_host, &orphan_token, "tools/call", denied_params)
+            })
+            .await
+            .unwrap();
+            assert!(denied.starts_with("HTTP/1.1 401"), "{denied}");
+            assert!(!denied.contains(&source_id));
+
+            let allowed = tauri::async_runtime::spawn_blocking(move || {
+                post_local_mcp_rpc(&host, &unrelated_token, "tools/call", params)
+            })
+            .await
+            .unwrap();
+            assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+            assert!(allowed.contains(&source_id), "{allowed}");
+
+            server.stop();
+        });
     }
 }

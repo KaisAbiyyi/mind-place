@@ -172,6 +172,13 @@ pub(super) async fn unlock_vault_with_recovery(
         })();
         match opened {
             Ok(adapter) => {
+                let data_dir = archive_root.parent().unwrap_or(&archive_root);
+                if let Err(error) = super::hosted_tunnel::revoke_orphaned_credentials_for_vault(
+                    &adapter, &root, data_dir,
+                ) {
+                    security.lock_if_lease(lease);
+                    return Err(error);
+                }
                 // Same shutdown/publication fence as ordinary password unlock.
                 if let Err(error) = super::publish_owner_capture(
                     archive_root,
