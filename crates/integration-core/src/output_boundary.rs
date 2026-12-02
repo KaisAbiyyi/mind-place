@@ -83,22 +83,69 @@ fn archive_entry(object: &Map<String, Value>) -> Option<Provenance> {
 pub fn extract_provenance(content: &Map<String, Value>) -> (Vec<Provenance>, bool) {
     let mut rows: Vec<Provenance> = Vec::new();
     let mut complete = true;
-    let mut push = |entry: Option<Provenance>, rows: &mut Vec<Provenance>| match entry {
-        Some(entry) if rows.contains(&entry) => {}
-        Some(entry) if rows.len() >= MAX_PROVENANCE_ENTRIES => {
-            let _ = entry;
-            complete = false;
-        }
-        Some(entry) => rows.push(entry),
-        None => complete = false,
-    };
+    let push =
+        |entry: Option<Provenance>, rows: &mut Vec<Provenance>, complete: &mut bool| match entry {
+            Some(entry) if rows.contains(&entry) => {}
+            Some(entry) if rows.len() >= MAX_PROVENANCE_ENTRIES => {
+                let _ = entry;
+                *complete = false;
+            }
+            Some(entry) => rows.push(entry),
+            None => *complete = false,
+        };
     if content.contains_key("source_id") {
-        push(archive_entry(content), &mut rows);
+        push(archive_entry(content), &mut rows, &mut complete);
     }
     for key in ["hits", "groups"] {
         if let Some(items) = content.get(key).and_then(Value::as_array) {
             for item in items {
-                push(item.as_object().and_then(archive_entry), &mut rows);
+                push(
+                    item.as_object().and_then(archive_entry),
+                    &mut rows,
+                    &mut complete,
+                );
+            }
+        }
+    }
+    if let Some(shards) = content.get("shards").and_then(Value::as_array) {
+        for shard in shards {
+            if let Some(slices) = shard.get("slices").and_then(Value::as_array) {
+                for slice in slices {
+                    push(
+                        slice.as_object().and_then(archive_entry),
+                        &mut rows,
+                        &mut complete,
+                    );
+                }
+            } else {
+                complete = false;
+            }
+        }
+    }
+    if let Some(nodes) = content.get("nodes").and_then(Value::as_array) {
+        for node in nodes {
+            let Some(obj) = node.as_object() else {
+                complete = false;
+                continue;
+            };
+            let claim_ref =
+                string_field(obj, "node_id").or_else(|| string_field(obj, "canonical_key"));
+            let asserted_by = string_field(obj, "asserted_by");
+            let sources = obj.get("source_ids").and_then(Value::as_array);
+            match (claim_ref, asserted_by, sources) {
+                (Some(claim), Some(author), Some(list)) if !list.is_empty() => {
+                    for sid in list {
+                        match sid.as_str() {
+                            Some(src) => push(
+                                Some(Provenance::memory_claim(src, &claim, &author)),
+                                &mut rows,
+                                &mut complete,
+                            ),
+                            None => complete = false,
+                        }
+                    }
+                }
+                _ => complete = false,
             }
         }
     }

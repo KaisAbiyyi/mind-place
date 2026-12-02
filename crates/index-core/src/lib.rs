@@ -83,6 +83,7 @@ pub use context::{
 pub mod retrieval;
 pub use fetch::{
     FetchBudget, FetchCursor, FetchGranularity, FetchRequest, FetchResponse, FetchSegment,
+    VerifiedIndexedCapture,
 };
 pub use graph::{
     GraphEdge, GraphEvidence, GraphKind, GraphNode, GraphNodeRef, GraphOrigin, GraphProjection,
@@ -321,6 +322,18 @@ pub struct SearchHit {
     pub title: String,
     pub snippet: String,
     pub score: f64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CurrentRevisionRef {
+    pub source_id: String,
+    pub archive_id: String,
+    pub snapshot_id: String,
+    pub provider: String,
+    pub conversation_id: String,
+    pub title: String,
+    pub captured_at: String,
+    pub completeness: String,
 }
 
 fn safe_path(path: &Path) -> Result<()> {
@@ -831,6 +844,53 @@ impl IndexStore {
             }
         }
         Ok(hits)
+    }
+
+    /// Resolves current indexed revision metadata for the specified visible
+    /// sources, failing closed if any hidden source remains in the index.
+    pub fn current_revisions_for_sources(
+        &self,
+        source_ids: &[String],
+        visible: &mut (impl SourceVisibility + ?Sized),
+    ) -> Result<Vec<CurrentRevisionRef>> {
+        let db = self.connection()?;
+        assert_projection_current(&db, visible)?;
+        if source_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let json = serde_json::to_string(source_ids).map_err(|_| IndexError::InvalidQuery)?;
+        let mut statement = db.prepare(
+            "SELECT source_id, archive_id, snapshot_id, provider, conversation_id,
+                    title, captured_at, completeness
+             FROM revisions
+             WHERE is_current = 1
+               AND source_id IN (SELECT value FROM json_each(?1))
+             ORDER BY source_id, snapshot_id",
+        )?;
+        let rows = statement.query_map([&json], |row| {
+            Ok(CurrentRevisionRef {
+                source_id: row.get(0)?,
+                archive_id: row.get(1)?,
+                snapshot_id: row.get(2)?,
+                provider: row.get(3)?,
+                conversation_id: row.get(4)?,
+                title: row.get(5)?,
+                captured_at: row.get(6)?,
+                completeness: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in rows {
+            let item = item?;
+            if !visible.is_visible(&item.source_id)? {
+                return Err(IndexError::StaleGeneration);
+            }
+            if seen.insert(item.source_id.clone()) {
+                out.push(item);
+            }
+        }
+        Ok(out)
     }
 }
 

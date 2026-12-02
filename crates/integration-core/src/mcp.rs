@@ -51,6 +51,8 @@ fn name(name: ToolName) -> &'static str {
         ToolName::MemorySearch => "memory_search",
         ToolName::MemoryFetch => "memory_fetch",
         ToolName::ContextBuild => "context_build",
+        ToolName::CurationPlan => "curation_plan",
+        ToolName::TopicIndex => "topic_index",
     }
 }
 
@@ -195,6 +197,8 @@ pub fn dispatch(
                 Some("memory_search") => ToolName::MemorySearch,
                 Some("memory_fetch") => ToolName::MemoryFetch,
                 Some("context_build") => ToolName::ContextBuild,
+                Some("curation_plan") => ToolName::CurationPlan,
+                Some("topic_index") => ToolName::TopicIndex,
                 _ => return McpReply::error(404, id, -32602, "Unknown tool"),
             };
             let arguments = params
@@ -226,9 +230,13 @@ pub fn dispatch(
             // MP-SEC-11: the only place tool content leaves the server. Both the
             // text block and structuredContent carry the untrusted-data
             // envelope; a result that cannot be wrapped is never disclosed.
+            let origin = match tool {
+                ToolName::TopicIndex => output_boundary::ORIGIN_MEMORY_CLAIM,
+                _ => output_boundary::ORIGIN_ARCHIVED_CAPTURE,
+            };
             let (content, text) = match output_boundary::wrap_untrusted(
                 name(tool),
-                output_boundary::ORIGIN_ARCHIVED_CAPTURE,
+                origin,
                 &response.results[0].result,
             ) {
                 Ok(wrapped) => wrapped,

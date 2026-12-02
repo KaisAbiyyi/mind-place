@@ -2,7 +2,7 @@
 //! All fetches are resolved from a stable indexed source+snapshot, never from
 //! arbitrary filesystem paths or transient FTS row IDs.
 use crate::{verify_snapshot, CaptureArchiveReader, IndexError, IndexStore, Result};
-use mind_place_archive::ArchiveStore;
+use mind_place_archive::{ArchiveStore, Conversation};
 use mind_place_state::{canonical_source_id, SourceDescriptor, SourceKey};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -144,7 +144,46 @@ pub struct FetchResponse {
     pub next_cursor: Option<FetchCursor>,
 }
 
+#[derive(Clone, Debug)]
+pub struct VerifiedIndexedCapture {
+    pub source_id: String,
+    pub archive_id: String,
+    pub snapshot_id: String,
+    pub provider: String,
+    pub conversation_id: String,
+    pub title: String,
+    pub source_url: String,
+    pub captured_at: String,
+    pub completeness: String,
+    pub index_generation: i64,
+    pub is_current: bool,
+    pub conversation: Conversation,
+}
+
 impl IndexStore {
+    pub fn read_verified_capture(
+        &self,
+        archive: &ArchiveStore,
+        source_id: &str,
+        archive_id: &str,
+        snapshot_id: &str,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<VerifiedIndexedCapture> {
+        self.verify_indexed_conversation(archive, source_id, archive_id, snapshot_id, &mut check)
+    }
+
+    #[cfg(feature = "sqlcipher-preview")]
+    pub fn read_verified_vault_capture(
+        &self,
+        archive: &crate::vault_archive::VaultCaptureStore,
+        source_id: &str,
+        archive_id: &str,
+        snapshot_id: &str,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<VerifiedIndexedCapture> {
+        self.verify_indexed_conversation(archive, source_id, archive_id, snapshot_id, &mut check)
+    }
+
     pub fn fetch(&self, archive: &ArchiveStore, request: &FetchRequest) -> Result<FetchResponse> {
         self.fetch_with_check(archive, request, || Ok(()))
     }
@@ -170,29 +209,19 @@ impl IndexStore {
         self.fetch_generic_with_check(archive, request, check)
     }
 
-    pub(crate) fn fetch_generic_with_check(
+    pub(crate) fn verify_indexed_conversation(
         &self,
         archive: &impl CaptureArchiveReader,
-        request: &FetchRequest,
-        mut check: impl FnMut() -> Result<()>,
-    ) -> Result<FetchResponse> {
-        let started = Instant::now();
-        let cap = request.budget.text_cap()?;
-        if request.source_id.len() != 71
-            || !request.source_id.starts_with("src:v1:")
-            || !is_hex(&request.source_id[7..])
-            || !is_hex64(&request.archive_id)
-            || !is_hex64(&request.snapshot_id)
-            || request.before > MAX_WINDOW
-            || request.after > MAX_WINDOW
-            || (request.granularity != FetchGranularity::Window
-                && (request.before != 0 || request.after != 0))
-            || (request.granularity == FetchGranularity::Revision && request.message_id.is_some())
-            || (request.granularity != FetchGranularity::Revision
-                && request
-                    .message_id
-                    .as_ref()
-                    .is_none_or(|id| id.is_empty() || id.len() > 256))
+        source_id: &str,
+        archive_id: &str,
+        snapshot_id: &str,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<VerifiedIndexedCapture> {
+        if source_id.len() != 71
+            || !source_id.starts_with("src:v1:")
+            || !is_hex(&source_id[7..])
+            || !is_hex64(archive_id)
+            || !is_hex64(snapshot_id)
         {
             return Err(IndexError::InvalidQuery);
         }
@@ -202,11 +231,18 @@ impl IndexStore {
             .query_row(
                 "SELECT provider,conversation_id,title,source_url,captured_at,completeness,is_current
                  FROM revisions WHERE source_id=?1 AND archive_id=?2 AND snapshot_id=?3",
-                params![request.source_id, request.archive_id, request.snapshot_id],
-                |row| Ok((
-                    row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
-                    row.get(4)?, row.get(5)?, row.get(6)?,
-                )),
+                params![source_id, archive_id, snapshot_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
             )
             .optional()?;
         let (provider, conversation_id, title, source_url, captured_at, completeness, is_current) =
@@ -219,11 +255,11 @@ impl IndexStore {
             source_kind: "conversation",
             key: SourceKey::External(&conversation_id),
         })?;
-        if canonical != request.source_id {
+        if canonical != source_id {
             return Err(IndexError::InvalidEvidence);
         }
         let expected_archive = mind_place_archive::archive_id(&provider, &conversation_id);
-        if expected_archive != request.archive_id {
+        if expected_archive != archive_id {
             return Err(IndexError::InvalidEvidence);
         }
         let generation: i64 = db.query_row(
@@ -232,12 +268,12 @@ impl IndexStore {
             |row| row.get(0),
         )?;
         check()?;
-        let conversation = archive.read_capture(&request.archive_id, Some(&request.snapshot_id))?;
+        let conversation = archive.read_capture(archive_id, Some(snapshot_id))?;
         check()?;
         // A filename is not proof that its contents match the requested revision.
-        verify_snapshot(&conversation.capture, &request.snapshot_id)?;
+        verify_snapshot(&conversation.capture, snapshot_id)?;
         let capture = &conversation.capture;
-        if conversation.snapshot_id != request.snapshot_id
+        if conversation.snapshot_id != snapshot_id
             || capture.provider != provider
             || capture.conversation_id != conversation_id
             || capture.title != title
@@ -247,6 +283,60 @@ impl IndexStore {
         {
             return Err(IndexError::InvalidEvidence);
         }
+        Ok(VerifiedIndexedCapture {
+            source_id: source_id.to_owned(),
+            archive_id: archive_id.to_owned(),
+            snapshot_id: snapshot_id.to_owned(),
+            provider,
+            conversation_id,
+            title,
+            source_url,
+            captured_at,
+            completeness,
+            index_generation: generation,
+            is_current: is_current == 1,
+            conversation,
+        })
+    }
+
+    pub(crate) fn fetch_generic_with_check(
+        &self,
+        archive: &impl CaptureArchiveReader,
+        request: &FetchRequest,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<FetchResponse> {
+        let started = Instant::now();
+        let cap = request.budget.text_cap()?;
+        if request.before > MAX_WINDOW
+            || request.after > MAX_WINDOW
+            || (request.granularity != FetchGranularity::Window
+                && (request.before != 0 || request.after != 0))
+            || (request.granularity == FetchGranularity::Revision && request.message_id.is_some())
+            || (request.granularity != FetchGranularity::Revision
+                && request
+                    .message_id
+                    .as_ref()
+                    .is_none_or(|id| id.is_empty() || id.len() > 256))
+        {
+            return Err(IndexError::InvalidQuery);
+        }
+        let verified = self.verify_indexed_conversation(
+            archive,
+            &request.source_id,
+            &request.archive_id,
+            &request.snapshot_id,
+            &mut check,
+        )?;
+        let provider = verified.provider;
+        let conversation_id = verified.conversation_id;
+        let title = verified.title;
+        let source_url = verified.source_url;
+        let captured_at = verified.captured_at;
+        let completeness = verified.completeness;
+        let generation = verified.index_generation;
+        let is_current = i64::from(verified.is_current);
+        let conversation = verified.conversation;
+        let capture = &conversation.capture;
         let messages = &capture.messages;
         let (start, end) = match request.granularity {
             FetchGranularity::Revision => (0, messages.len()),
