@@ -548,46 +548,39 @@ pub(crate) fn backfill_v10_topics_and_projects(tx: &Transaction<'_>) -> Result<(
         } else {
             "active"
         };
-        let mapped_topic: Option<String> = tx
-            .query_row(
-                "SELECT pt.topic_id FROM project_topics pt
-                 WHERE pt.project_id=?1
-                   AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.topic_id=pt.topic_id)
-                 ORDER BY pt.topic_id LIMIT 1",
-                [&proj_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let topic_id = if let Some(tid) = mapped_topic {
-            tx.execute(
-                "UPDATE topics SET is_project=1,work_status=?2,updated_at=MAX(updated_at,?3) WHERE id=?1",
-                params![tid, work_status, updated_at],
-            )?;
-            tid
+        // No shortcut through pre-existing `project_topics` rows: no application
+        // code ever wrote that table before v10 (it exists only in schema v1),
+        // so there is nothing legitimate to adopt, and silently turning an
+        // unrelated topic into a project would be surprising. Every legacy
+        // project gets its own topic row, as the design note says.
+        let id_taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM topics WHERE id=?1)",
+            [&proj_id],
+            |r| r.get(0),
+        )?;
+        let topic_id = if !id_taken {
+            proj_id.clone()
         } else {
-            let id_taken: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM topics WHERE id=?1)",
-                [&proj_id],
-                |r| r.get(0),
-            )?;
-            let tid = if !id_taken {
-                proj_id.clone()
-            } else {
-                let digest = format!("{:x}", Sha256::digest(proj_id.as_bytes()));
-                format!("topic:project:{}", &digest[..16])
-            };
-            let slug = allocate_unique_slug(tx, &proj_name, &tid)?;
-            tx.execute(
-                "INSERT INTO topics(id,slug,name,is_project,work_status,created_at,updated_at)
-                 VALUES(?1,?2,?3,1,?4,?5,?6)",
-                params![tid, slug, proj_name, work_status, created_at, updated_at],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO project_topics(project_id,topic_id) VALUES(?1,?2)",
-                params![proj_id, tid],
-            )?;
-            tid
+            let digest = format!("{:x}", Sha256::digest(proj_id.as_bytes()));
+            format!("topic:project:{}", &digest[..16])
         };
+        let slug = allocate_unique_slug(tx, &proj_name, &topic_id)?;
+        tx.execute(
+            "INSERT INTO topics(id,slug,name,is_project,work_status,created_at,updated_at)
+             VALUES(?1,?2,?3,1,?4,?5,?6)",
+            params![
+                topic_id,
+                slug,
+                proj_name,
+                work_status,
+                created_at,
+                updated_at
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO project_topics(project_id,topic_id) VALUES(?1,?2)",
+            params![proj_id, topic_id],
+        )?;
         tx.execute(
             "UPDATE projects SET topic_id=?2 WHERE id=?1",
             params![proj_id, topic_id],

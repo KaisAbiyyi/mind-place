@@ -67,17 +67,41 @@ fn format_attr(value: &AttrValue) -> String {
     }
 }
 
+/// Neutralizes Markdown/HTML syntax in one line of model-written text so the
+/// rendered file cannot contain a link, an image (`![](https://...)` would make
+/// the renderer fetch a URL), raw HTML, a code span or a heading from that
+/// text. Escapes `\`, `` ` ``, `[`, `]`, `<`, `>` and a leading `#`. Bare URLs
+/// may still auto-link in some renderers, but they never load by themselves.
+fn escape_markdown_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut leading = true;
+    for ch in line.chars() {
+        let is_space = ch.is_whitespace();
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '`' => out.push_str("\\`"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '#' if leading => out.push_str("\\#"),
+            _ => out.push(ch),
+        }
+        if !is_space {
+            leading = false;
+        }
+    }
+    out
+}
+
 fn escape_inline(text: &str) -> String {
-    text.replace('\r', " ")
-        .replace('\n', " ")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    escape_markdown_line(&text.replace(['\r', '\n'], " "))
 }
 
 fn render_blockquote(text: &str) -> String {
     let mut out = String::new();
     for line in text.replace('\r', "").split('\n') {
-        let safe = line.replace('<', "&lt;").replace('>', "&gt;");
+        let safe = escape_markdown_line(line);
         let _ = writeln!(&mut out, "> {safe}");
     }
     out

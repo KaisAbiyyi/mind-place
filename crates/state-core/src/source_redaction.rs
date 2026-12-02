@@ -75,6 +75,29 @@ fn tombstone(db: &Connection, id: &str) -> Result<Option<Tombstone>> {
     Ok(Some(parsed))
 }
 
+/// Every redacted source ID with each tombstone fully validated (fail closed).
+/// Behavior-preserving extraction of [`StateStore::redacted_source_ids`] so
+/// curated reads can test membership in memory instead of querying per span.
+pub(crate) fn redacted_source_ids_connection(db: &Connection) -> Result<Vec<String>> {
+    let mut statement =
+        db.prepare("SELECT key FROM settings WHERE substr(key,1,length(?1))=?1 ORDER BY key")?;
+    let keys = statement
+        .query_map([PREFIX], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut ids = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let id = key.strip_prefix(PREFIX).ok_or(StateError::Corrupt)?;
+        if tombstone(db, id)
+            .map_err(|_| StateError::Corrupt)?
+            .is_none()
+        {
+            return Err(StateError::Corrupt);
+        }
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
+}
+
 pub(crate) fn source_is_redacted(db: &Connection, id: &str) -> Result<bool> {
     Ok(tombstone(db, id)?.is_some())
 }
@@ -224,24 +247,7 @@ impl StateStore {
     /// index read can exclude the whole set in one pass (before LIMIT/ranking)
     /// instead of opening this store once per candidate. Malformed fails closed.
     pub fn redacted_source_ids(&self) -> Result<Vec<String>> {
-        let db = self.read_connection()?;
-        let mut statement =
-            db.prepare("SELECT key FROM settings WHERE substr(key,1,length(?1))=?1 ORDER BY key")?;
-        let keys = statement
-            .query_map([PREFIX], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut ids = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let id = key.strip_prefix(PREFIX).ok_or(StateError::Corrupt)?;
-            if tombstone(&db, id)
-                .map_err(|_| StateError::Corrupt)?
-                .is_none()
-            {
-                return Err(StateError::Corrupt);
-            }
-            ids.push(id.to_owned());
-        }
-        Ok(ids)
+        redacted_source_ids_connection(&self.read_connection()?)
     }
 
     /// True when ANY source tombstone exists. The legacy plaintext archive
