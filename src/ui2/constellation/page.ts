@@ -1,4 +1,4 @@
-import type { ClipboardWriter, Invoke } from "../../reader.js";
+import type { Invoke } from "../../reader.js";
 import type { Ui2PageContext, Ui2PageHandle } from "../shell/page.js";
 import { ui2HashForPath } from "../shell/routes.js";
 import {
@@ -17,7 +17,6 @@ import { asGraph, type ConstellationGraph, type GraphNode, type NodeDetail, type
 
 export interface ConstellationPageDeps extends Ui2PageContext {
   invoke: Invoke;
-  clipboard?: ClipboardWriter;
   /** Test seam; the real page waits this long after typing before asking again. */
   findDelayMs?: number;
 }
@@ -45,7 +44,7 @@ function asStaged(value: unknown): StagedSummary[] {
  * Everything shown is derived text with provenance; nothing here edits raw chats.
  */
 export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHandle {
-  const { doc, i18n, invoke, clipboard } = deps;
+  const { doc, i18n, invoke } = deps;
   const findDelay = deps.findDelayMs ?? 250;
   const root = doc.createElement("div");
   root.className = "ui2-stack";
@@ -160,7 +159,6 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
     aside = createNodeAside({
       doc,
       i18n,
-      ...(clipboard ? { clipboard } : {}),
       onOpen: (key) => void openNode(key),
       onClose: () => {
         closeSelection();

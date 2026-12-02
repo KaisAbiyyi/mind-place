@@ -13,12 +13,7 @@ export interface Ui2PageServices {
 export function createUi2Pages(services: Ui2PageServices): Ui2PageMap {
   return {
     constellation: ({ doc, i18n }) =>
-      createConstellationPage({
-        doc,
-        i18n,
-        invoke: services.invoke,
-        ...(services.clipboard ? { clipboard: services.clipboard } : {}),
-      }),
+      createConstellationPage({ doc, i18n, invoke: services.invoke }),
     connections: ({ doc, i18n }) =>
       createConnectionsPage({
         doc,

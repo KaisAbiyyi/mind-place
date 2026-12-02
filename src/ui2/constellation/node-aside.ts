@@ -1,4 +1,3 @@
-import type { ClipboardWriter } from "../../reader.js";
 import type { Ui2I18nController } from "../i18n/index.js";
 import {
   createUi2Aside,
@@ -8,7 +7,6 @@ import {
   createUi2ListRow,
   createUi2Tag,
   createUi2TechnicalDetails,
-  createUi2Toast,
   type Ui2AsideHandle,
 } from "../ui-kit/index.js";
 import { authorLabel, kindLabel, relLabel, revisionLabel, statusLabel } from "./labels.js";
@@ -17,7 +15,6 @@ import type { GraphNode, NodeDetail, NodeLink } from "./types.js";
 export interface NodeAsideDeps {
   doc: Document;
   i18n: Ui2I18nController;
-  clipboard?: ClipboardWriter;
   /** Open another item (a related or replacing one) in the same aside. */
   onOpen(key: string): void;
   onClose(): void;
@@ -35,8 +32,6 @@ export interface NodeAside {
 /** The aside for one item: summary, where it came from, what replaced it, related items. */
 export function createNodeAside(deps: NodeAsideDeps): NodeAside {
   const { doc, i18n } = deps;
-  const toast = createUi2Toast(doc);
-  let toastTimer: ReturnType<typeof setTimeout> | undefined;
   let paint: () => void = () => undefined;
 
   const aside = createUi2Aside(doc, {
@@ -64,36 +59,6 @@ export function createNodeAside(deps: NodeAsideDeps): NodeAside {
       ...(link.status !== "active" ? { tag: { label: statusLabel(i18n.t, link.status) ?? "", tone: "muted" as const } } : {}),
       onClick: () => deps.onOpen(link.key),
     });
-  }
-
-  function showToast(message: string): void {
-    toast.show(message);
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast.hide(), 2400);
-  }
-
-  function refreshButton(detail: NodeDetail): HTMLElement {
-    const wrap = doc.createElement("div");
-    wrap.className = "ui2-stack-sm";
-    const button = createUi2Button(doc, {
-      label: i18n.t("constellation.aside.refresh"),
-      variant: "secondary",
-      icon: "copy",
-      disabled: !deps.clipboard,
-      onClick: () => {
-        const request = i18n.t("constellation.refresh.prompt", {
-          title: detail.title,
-          topic: detail.topic_name,
-          key: detail.key,
-        });
-        void deps.clipboard
-          ?.writeText(request)
-          .then(() => showToast(i18n.t("constellation.aside.refreshCopied")))
-          .catch(() => showToast(i18n.t("constellation.aside.refreshUnavailable")));
-      },
-    });
-    wrap.append(button, note(deps.clipboard ? i18n.t("constellation.aside.refreshHint") : i18n.t("constellation.aside.refreshUnavailable")));
-    return wrap;
   }
 
   function render(detail: NodeDetail): void {
@@ -154,8 +119,6 @@ export function createNodeAside(deps: NodeAsideDeps): NodeAside {
       children.push(heading, list);
     }
 
-    children.push(refreshButton(detail));
-
     if (detail.revisions.length > 1) {
       const history = doc.createElement("div");
       history.className = "ui2-stack-sm";
@@ -182,7 +145,6 @@ export function createNodeAside(deps: NodeAsideDeps): NodeAside {
         ],
       }),
     );
-    children.push(toast.element);
     setBody(...children);
   }
 
@@ -210,7 +172,6 @@ export function createNodeAside(deps: NodeAsideDeps): NodeAside {
       paint();
     },
     destroy() {
-      if (toastTimer) clearTimeout(toastTimer);
       aside.element.remove();
     },
   };

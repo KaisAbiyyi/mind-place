@@ -87,7 +87,6 @@ interface RigOptions {
   failNode?: boolean;
   goneNode?: boolean;
   decision?: "ok" | "fail";
-  clipboard?: "ok" | "missing" | "reject";
   locale?: "en" | "id";
 }
 
@@ -123,22 +122,11 @@ function rig(options: RigOptions = {}) {
     }
   };
   const i18n = createI18nController({ initialLocale: options.locale ?? "en", storage: { getItem: () => null, setItem: () => {} } });
-  const written: string[] = [];
   const page = createConstellationPage({
     doc,
     i18n,
     invoke,
     findDelayMs: 0,
-    ...(options.clipboard === "missing"
-      ? {}
-      : {
-          clipboard: {
-            writeText: async (value: string) => {
-              if (options.clipboard === "reject") throw new Error("NotAllowedError");
-              written.push(value);
-            },
-          },
-        }),
   });
   doc.getElementById("root")!.append(page.element);
   const settle = async () => {
@@ -148,7 +136,7 @@ function rig(options: RigOptions = {}) {
     [...page.element.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label);
   const nodeButton = (title: string) =>
     [...page.element.querySelectorAll<SVGGElement>(".ui2-constellation-node")].find((n) => n.textContent?.startsWith(title));
-  return { dom, doc, page, calls, i18n, settle, button, nodeButton, written };
+  return { dom, doc, page, calls, i18n, settle, button, nodeButton };
 }
 
 test("map shows curated items, links and replaced items without any technical identifiers", async () => {
@@ -278,34 +266,18 @@ test("Enter on a focused map item opens it; a missing or failing item says so an
   assert.match(failing.page.element.querySelector(".ui2-constellation-aside")!.textContent ?? "", /Could not load this view/);
 });
 
-test("refresh this item copies a plain request and never changes anything itself", async () => {
+test("the item aside offers no refresh action until the curation flow exists", async () => {
   const r = rig();
   await r.settle();
   r.nodeButton("Port to Rust")!.dispatchEvent(new r.dom.window.MouseEvent("click", { bubbles: true }));
   await r.settle();
-  r.button("Ask an AI app to refresh this")!.click();
+  const aside = r.page.element.querySelector<HTMLElement>(".ui2-constellation-aside")!;
+  assert.doesNotMatch(aside.textContent ?? "", /refresh|segarkan/i);
+  assert.ok(![...aside.querySelectorAll("button")].some((b) => /refresh/i.test(b.textContent ?? "")));
+  assert.ok(r.calls.every((c) => !/publish|reject/.test(c.command)), "opening an item changes nothing");
+  r.i18n.setLocale("id");
   await r.settle();
-  assert.equal(r.written.length, 1);
-  assert.match(r.written[0]!, /Please refresh the curated memory item/);
-  assert.match(r.written[0]!, /Port to Rust/);
-  assert.match(r.written[0]!, /Reference: sibambo\/decision\/rust-port/);
-  assert.match(r.page.element.textContent ?? "", /Request copied/);
-  assert.ok(r.calls.every((c) => !/publish|reject/.test(c.command)));
-
-  const none = rig({ clipboard: "missing" });
-  await none.settle();
-  none.nodeButton("Port to Rust")!.dispatchEvent(new none.dom.window.MouseEvent("click", { bubbles: true }));
-  await none.settle();
-  assert.equal(none.button("Ask an AI app to refresh this")!.disabled, true);
-  assert.match(none.page.element.textContent ?? "", /Copying is not available here\./);
-
-  const rejects = rig({ clipboard: "reject" });
-  await rejects.settle();
-  rejects.nodeButton("Port to Rust")!.dispatchEvent(new rejects.dom.window.MouseEvent("click", { bubbles: true }));
-  await rejects.settle();
-  rejects.button("Ask an AI app to refresh this")!.click();
-  await rejects.settle();
-  assert.match(rejects.page.element.textContent ?? "", /Copying is not available here\./);
+  assert.doesNotMatch(r.page.element.textContent ?? "", /segarkan/i);
 });
 
 test("find a topic and topic chips ask the backend and keep focus in the box", async () => {

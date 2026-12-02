@@ -18,19 +18,19 @@ Status: design note for claimed work package `MP-R1-WP07`. Not an acceptance cla
 5. **Evidence is summarised.** The aside gets "N saved chats, M passages" and at most three verbatim quotes (only where the generation profile stored them). Source ids, span hashes and message indexes never leave the backend.
 6. **Review by exception is advisory and deterministic.** For a staged generation the backend streams the op log and reports counts, items that need a decision (stale `base_rev`, replace/remove/unlink, confidence below 0.5) and a 5-item sample ranked by `sha256(generation:shard:seq)`. Publishing still enforces revision checks; the screen disables Publish while any item conflicts.
 7. **Owner decision commands** (`publish_staged_generation`, `reject_staged_generation`) run under `document_authority_gate`, the same gate as Lock, with the lease checked inside the gate; the outcome is decided in the gate. They are desktop commands only, never MCP tools.
-8. **"Refresh this node" is honest.** The curation plan and ingest gate arrive with WP04 and WP05 and the agent kit with WP06, so Mind Place cannot run a refresh itself yet. The button copies a plain-language request, including the node's reference, for the owner's AI app. WP06 replaces the copied text with a one-shard plan.
+8. **No "refresh this node" action yet (owner decision 2026-12-02).** The curation plan and ingest gate arrive with WP04 and WP05 and the agent kit with WP06, so Mind Place cannot run a refresh itself. The earlier copy-a-request button is removed along with its strings; WP06 adds the real action.
+9. **Aside placement is stacked under the map** (implementer's call per the owner, 2026-12-02): beside the map the 880 px page shrinks map labels to about 6 px, and a floating drawer hides half of the map at laptop width.
 
 ## 2. Design gap ledger (guide is silent; protocol steps 1-8 of `UI-PRINCIPLES.md`)
 
 | capability | person's job | class | destination | pattern used | owner review |
 | --- | --- | --- | --- | --- | --- |
 | Find a topic (placement matrix row 12) | Narrow a busy map to one topic by typing its name. | Search | Constellation | One text field above the map plus topic chips (chip group) | n |
-| Node aside (row 6/13 partly) | Read what a node says, where it came from and what replaced it. | Detail | Constellation | Info-style aside: summary, related list rows, "Based on N saved chats", collapsed Technical details | n |
+| Node aside (row 6/13 partly) | Read what a node says, where it came from and what replaced it. | Detail | Constellation | Info-style aside stacked under the map: summary, related list rows, "Based on N saved chats", collapsed Technical details | n |
 | Superseded link | See that an older decision was replaced and open the new one. | Detail | Constellation aside | Tag "Replaced" plus two list rows (replaces / replaced by) | n |
-| Refresh this node | Ask my AI app to re-check a node against newer chats. | Configure/Connect | Constellation aside | Secondary button that copies a request (clipboard toast); disabled with reason when clipboard is unavailable | **y** (replaced by a real action in WP06) |
 | Accessible list alternative | Use the map without a pointer or a screen. | Browse | Constellation | Card list of the same nodes, switchable with a segmented control (Map / List) | n |
 | Waiting for review | Know that an AI proposed changes and decide quickly. | Status, Warning | Constellation | One banner with an action at the top of the page | n |
-| Review screen (MP-UX-06) | Approve or discard an AI's proposal by looking only at what needs a decision. | Detail, Danger | Constellation (in-page view with Back) | Summary stat row, list cards for "Needs your decision" and "A few picked at random", Publish (primary) and inline two-step Discard | **y** (in-page view because the shell has no child route renderer; revisit with the shell owner) |
+| Review screen (MP-UX-06) | Approve or discard an AI's proposal by looking only at what needs a decision. | Detail, Danger | Constellation (in-page view with Back) | Summary stat row, list cards for "Needs your decision" and "A few picked at random", Publish (primary) and inline two-step Discard | approved by the owner 2026-12-02 |
 
 ## 3. Copy and i18n
 
