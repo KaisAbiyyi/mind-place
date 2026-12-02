@@ -18,6 +18,7 @@ mod curated;
 mod curated_export;
 mod curated_graph;
 mod curation_coverage;
+mod curation_runs;
 mod document_objects;
 mod document_roots;
 mod document_scanner;
@@ -61,6 +62,11 @@ pub use curation_coverage::{
     PublishedEdgeHead, PublishedNodeHead, PublishedTopicSnapshot, TopicCoverageCounts,
     TopicCoverageSummary, TopicIndexEntry, TopicIndexRequest, TopicIndexResponse,
     TopicSourceMember, DEFAULT_TOPIC_INDEX_LIMIT, MAX_TOPIC_INDEX_LIMIT,
+};
+pub use curation_runs::{
+    curation_run_generation_id, CurationRunRecord, CurationRunStage, CurationRunStageReceipt,
+    CurationWriteAuth, CurationWriteFence, StagedRunRecord, StagedRunSnapshot,
+    MAX_CURATION_GRANTS_PER_CLIENT, MAX_RUNS_PER_CLIENT, MAX_RUN_PLAN_BYTES, MAX_RUN_STAGED_OPS,
 };
 pub use document_objects::{
     DocumentMetadata, DocumentObjectStore, DocumentPreserveReceipt, DocumentVersion,

@@ -984,7 +984,10 @@ fn build_generation(
     })
 }
 
-fn fetch_generation(db: &Connection, generation_id: &str) -> Result<Option<CurationGeneration>> {
+pub(crate) fn fetch_generation(
+    db: &Connection,
+    generation_id: &str,
+) -> Result<Option<CurationGeneration>> {
     let raw = db
         .query_row(
             "SELECT id,topic_id,run_id,profile,asserted_by,model_id,status,
@@ -1008,6 +1011,31 @@ struct StoredOp {
     model_id: Option<String>,
     topic_id: String,
     profile: CurationProfile,
+}
+
+/// One staged op of a generation as the run-staging path needs it.
+#[derive(Clone, Debug)]
+pub(crate) struct StagedOpRecord {
+    pub shard_id: String,
+    pub seq: i64,
+    pub record: CnfRecord,
+    pub record_sha256: String,
+}
+
+/// Integrity-verified staged ops of one generation in publish order.
+pub(crate) fn staged_op_records(
+    db: &Connection,
+    generation: &CurationGeneration,
+) -> Result<Vec<StagedOpRecord>> {
+    Ok(load_generation_ops(db, generation)?
+        .into_iter()
+        .map(|op| StagedOpRecord {
+            shard_id: op.shard_id,
+            seq: op.seq,
+            record: op.record,
+            record_sha256: op.record_sha256,
+        })
+        .collect())
 }
 
 fn load_generation_ops(db: &Connection, generation: &CurationGeneration) -> Result<Vec<StoredOp>> {
@@ -2708,60 +2736,10 @@ impl StateStore {
         &self,
         input: &NewCurationGeneration<'_>,
     ) -> Result<CurationGeneration> {
-        valid_id(input.id)?;
-        valid_id(input.topic_id)?;
-        valid_id(input.run_id)?;
-        if input.asserted_by == AssertionSource::Model && input.model_id.is_none() {
-            return Err(StateError::InvalidValue);
-        }
-        if let Some(m) = input.model_id {
-            valid_text(m)?;
-            if m.trim().len() > 128 || m.chars().any(char::is_control) {
-                return Err(StateError::InvalidValue);
-            }
-        }
-        if let Some(base) = input.base_generation_id {
-            valid_id(base)?;
-            if base == input.id {
-                return Err(StateError::InvalidValue);
-            }
-        }
+        validate_new_generation(input)?;
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let topic = fetch_topic(&tx, input.topic_id)?.ok_or(StateError::InvalidValue)?;
-        if let Some(base) = input.base_generation_id {
-            let base_gen = fetch_generation(&tx, base)?.ok_or(StateError::InvalidValue)?;
-            if base_gen.topic_id != topic.id || base_gen.status != GenerationStatus::Published {
-                return Err(StateError::InvalidValue);
-            }
-        }
-        let clock = next_curated_clock(&tx, 0)?;
-        let trimmed_model = input.model_id.map(str::trim);
-        tx.execute(
-            "INSERT INTO curation_generations (
-               id,topic_id,run_id,profile,asserted_by,model_id,status,
-               base_generation_id,projection_sha256,created_at_ms,published_at_ms
-             ) VALUES (?1,?2,?3,?4,?5,?6,'staged',?7,NULL,?8,NULL)",
-            params![
-                input.id,
-                topic.id,
-                input.run_id,
-                input.profile.as_str(),
-                input.asserted_by.as_str(),
-                trimmed_model,
-                input.base_generation_id,
-                clock,
-            ],
-        )
-        .map_err(|err| match err {
-            rusqlite::Error::SqliteFailure(code, _)
-                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
-                StateError::InvalidValue
-            }
-            other => StateError::Sql(other),
-        })?;
-        let created = fetch_generation(&tx, input.id)?.ok_or(StateError::Corrupt)?;
+        let created = create_staged_generation_in_tx(&tx, input)?;
         tx.commit()?;
         Ok(created)
     }
@@ -2784,11 +2762,94 @@ impl StateStore {
         }
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let generation = fetch_generation(&tx, generation_id)?.ok_or(StateError::InvalidValue)?;
+        let receipts = append_staged_ops_in_tx(&tx, generation_id, shard_id, records)?;
+        tx.commit()?;
+        Ok(receipts)
+    }
+}
+
+/// Shared shape validation for a new generation (`create_staged_generation`
+/// and the MP-R1-WP05 run staging path).
+pub(crate) fn validate_new_generation(input: &NewCurationGeneration<'_>) -> Result<()> {
+    valid_id(input.id)?;
+    valid_id(input.topic_id)?;
+    valid_id(input.run_id)?;
+    if input.asserted_by == AssertionSource::Model && input.model_id.is_none() {
+        return Err(StateError::InvalidValue);
+    }
+    if let Some(m) = input.model_id {
+        valid_text(m)?;
+        if m.trim().len() > 128 || m.chars().any(char::is_control) {
+            return Err(StateError::InvalidValue);
+        }
+    }
+    if let Some(base) = input.base_generation_id {
+        valid_id(base)?;
+        if base == input.id {
+            return Err(StateError::InvalidValue);
+        }
+    }
+    Ok(())
+}
+
+/// Inserts a `staged` generation inside the caller's IMMEDIATE transaction.
+/// Callers validate the input first (see `create_staged_generation`).
+pub(crate) fn create_staged_generation_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    input: &NewCurationGeneration<'_>,
+) -> Result<CurationGeneration> {
+    let topic = fetch_topic(tx, input.topic_id)?.ok_or(StateError::InvalidValue)?;
+    if let Some(base) = input.base_generation_id {
+        let base_gen = fetch_generation(tx, base)?.ok_or(StateError::InvalidValue)?;
+        if base_gen.topic_id != topic.id || base_gen.status != GenerationStatus::Published {
+            return Err(StateError::InvalidValue);
+        }
+    }
+    let clock = next_curated_clock(tx, 0)?;
+    let trimmed_model = input.model_id.map(str::trim);
+    tx.execute(
+        "INSERT INTO curation_generations (
+               id,topic_id,run_id,profile,asserted_by,model_id,status,
+               base_generation_id,projection_sha256,created_at_ms,published_at_ms
+             ) VALUES (?1,?2,?3,?4,?5,?6,'staged',?7,NULL,?8,NULL)",
+        params![
+            input.id,
+            topic.id,
+            input.run_id,
+            input.profile.as_str(),
+            input.asserted_by.as_str(),
+            trimmed_model,
+            input.base_generation_id,
+            clock,
+        ],
+    )
+    .map_err(|err| match err {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            StateError::InvalidValue
+        }
+        other => StateError::Sql(other),
+    })?;
+    let created = fetch_generation(tx, input.id)?.ok_or(StateError::Corrupt)?;
+    Ok(created)
+}
+
+/// Appends validated records to one shard of a staged generation inside the
+/// caller's IMMEDIATE transaction. Shared by `append_staged_ops` and the
+/// MP-R1-WP05 atomic run staging so both enforce identical record rules.
+pub(crate) fn append_staged_ops_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    generation_id: &str,
+    shard_id: &str,
+    records: &[CnfRecord],
+) -> Result<Vec<RecordedCuratedOp>> {
+    {
+        let generation = fetch_generation(tx, generation_id)?.ok_or(StateError::InvalidValue)?;
         if generation.status != GenerationStatus::Staged {
             return Err(StateError::InvalidValue);
         }
-        let topic = fetch_topic(&tx, &generation.topic_id)?.ok_or(StateError::Corrupt)?;
+        let topic = fetch_topic(tx, &generation.topic_id)?.ok_or(StateError::Corrupt)?;
 
         let shard_exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM curated_op_log WHERE generation_id=?1 AND shard_id=?2)",
@@ -2945,10 +3006,11 @@ impl StateStore {
                 recorded_at_ms: clock,
             });
         }
-        tx.commit()?;
         Ok(receipts)
     }
+}
 
+impl StateStore {
     /// Publishes a staged generation atomically into the accepted curated store.
     pub fn publish_generation(&self, generation_id: &str) -> Result<PublishedGenerationReceipt> {
         valid_id(generation_id)?;

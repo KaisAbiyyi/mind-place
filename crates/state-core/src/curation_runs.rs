@@ -1,0 +1,631 @@
+//! MP-R1-WP05: owner-issued per-topic curation write grants, the issued-run
+//! registry and atomic, fenced staging of one run's ops.
+//!
+//! No schema change: encrypted state cannot be migrated in place and a version
+//! bump would stop existing encrypted vaults from opening. Grants are
+//! namespaced `client_capabilities` rows (`curate_topic:<topic id>`), exactly
+//! like the per-source read grants of MP-7MCP-02; the closed
+//! `read`/`write`/`admin` capability queries never match them, so the legacy
+//! `write` and `admin` bits still confer **zero** write authority.
+//!
+//! The run registry lives in `settings` (`curation:run:v1:<client>:<run>`).
+//! A run is the plan this very client was issued; the staged generation that
+//! collects its ops has a deterministic id derived from client and run, so a
+//! credential can only ever reach the generation of a run it was given.
+//!
+//! The curated op log is append-only (delete/update triggers). Staging only
+//! appends; cross-call convergence is therefore computed by the caller against
+//! an overlay of the already staged ops, guarded here by an optimistic digest
+//! of the staged log.
+use crate::clients::{audit, bump_policy};
+use crate::curated::{
+    append_staged_ops_in_tx, create_staged_generation_in_tx, fetch_generation, staged_op_records,
+    validate_new_generation,
+};
+use crate::topics::fetch_topic;
+use crate::{
+    valid_id, AssertionSource, ClientCapability, CnfRecord, CurationGeneration, CurationProfile,
+    GenerationStatus, NewCurationGeneration, RecordedCuratedOp, Result, StateError, StateStore,
+    MAX_RECORDS_PER_APPEND,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const MAX_CURATION_GRANTS_PER_CLIENT: usize = 64;
+pub const MAX_RUNS_PER_CLIENT: usize = 16;
+pub const MAX_RUN_PLAN_BYTES: usize = 512 * 1024;
+pub const MAX_RUN_STAGED_OPS: usize = 5_000;
+const GRANT_PREFIX: &str = "curate_topic:";
+const RUN_KEY_PREFIX: &str = "curation:run:v1:";
+
+/// The point-in-time write authority of one credential over one topic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurationWriteAuth {
+    pub client_id: String,
+    /// Changes on ANY policy mutation of this client; compared to fail closed.
+    pub policy_revision: i64,
+    /// Sorted, de-duplicated source ids the client may read (the evidence scope).
+    pub sources: Vec<String>,
+}
+
+/// The authority a staging transaction re-verifies before it writes.
+#[derive(Clone, Copy, Debug)]
+pub struct CurationWriteFence<'a> {
+    pub client_id: &'a str,
+    pub policy_revision: i64,
+    pub topic_id: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurationRunRecord {
+    pub client_id: String,
+    pub run_id: String,
+    pub topic_id: String,
+    /// The plan exactly as it was issued to this client (opaque to state).
+    pub plan_json: String,
+    pub generation_id: String,
+    /// Bumped when the client re-plans after its previous generation was
+    /// published or rejected; run ids are content-derived, so an identical
+    /// plan must be able to start a fresh staged generation.
+    #[serde(default)]
+    pub epoch: u32,
+    pub issued_at_ms: i64,
+    pub last_submit_ms: Option<i64>,
+    pub submit_count: u64,
+    pub staged_ops: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedRunRecord {
+    pub shard_id: String,
+    pub seq: i64,
+    pub record: CnfRecord,
+}
+
+/// What a run has staged so far, with an optimistic-concurrency digest.
+#[derive(Clone, Debug)]
+pub struct StagedRunSnapshot {
+    pub generation: Option<CurationGeneration>,
+    pub records: Vec<StagedRunRecord>,
+    pub digest: String,
+}
+
+pub struct CurationRunStage<'a> {
+    pub fence: CurationWriteFence<'a>,
+    pub run_id: &'a str,
+    pub profile: CurationProfile,
+    pub model_id: &'a str,
+    /// `StagedRunSnapshot::digest` the new ops were computed against.
+    pub expected_prior_digest: &'a str,
+    pub ops_by_shard: &'a [(String, Vec<CnfRecord>)],
+}
+
+#[derive(Clone, Debug)]
+pub struct CurationRunStageReceipt {
+    pub generation_id: String,
+    pub created_generation: bool,
+    pub accepted_ops: usize,
+    pub staged_ops_total: usize,
+    pub ops: Vec<RecordedCuratedOp>,
+}
+
+/// Deterministic staged-generation id of one client's run (first epoch).
+pub fn curation_run_generation_id(client_id: &str, run_id: &str) -> String {
+    curation_run_generation_id_for_epoch(client_id, run_id, 0)
+}
+
+/// Staged-generation id of one client's run in a given re-plan epoch. Epoch 0
+/// is byte-identical to [`curation_run_generation_id`].
+pub fn curation_run_generation_id_for_epoch(client_id: &str, run_id: &str, epoch: u32) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"mind-place:curation-run-generation:v1\0");
+    hash.update((client_id.len() as u64).to_be_bytes());
+    hash.update(client_id.as_bytes());
+    hash.update((run_id.len() as u64).to_be_bytes());
+    hash.update(run_id.as_bytes());
+    if epoch > 0 {
+        hash.update(b"epoch\0");
+        hash.update(epoch.to_be_bytes());
+    }
+    format!("gen:v1:{}", &format!("{:x}", hash.finalize())[..32])
+}
+
+fn run_key(client_id: &str, run_id: &str) -> String {
+    format!("{RUN_KEY_PREFIX}{client_id}:{run_id}")
+}
+
+fn ops_digest(ops: &[crate::curated::StagedOpRecord]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"mind-place:curation-staged-ops:v1\0");
+    hash.update((ops.len() as u64).to_be_bytes());
+    for op in ops {
+        hash.update((op.shard_id.len() as u64).to_be_bytes());
+        hash.update(op.shard_id.as_bytes());
+        hash.update(op.seq.to_be_bytes());
+        hash.update(op.record_sha256.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn grant_active(db: &Connection, client_id: &str, topic_id: &str) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM client_capabilities g
+           JOIN client_capabilities r ON r.client_id=g.client_id
+           JOIN clients c ON c.id=g.client_id
+           WHERE g.client_id=?1 AND g.capability=?2 AND g.revoked_at IS NULL
+             AND r.capability='read' AND r.revoked_at IS NULL
+             AND c.state='enabled'
+         )",
+        params![client_id, format!("{GRANT_PREFIX}{topic_id}")],
+        |r| r.get(0),
+    )
+    .map_err(StateError::from)
+}
+
+fn fence_holds(db: &Connection, fence: &CurationWriteFence<'_>) -> Result<bool> {
+    let revision: Option<i64> = db
+        .query_row(
+            "SELECT policy_revision FROM clients WHERE id=?1",
+            [fence.client_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if revision != Some(fence.policy_revision) {
+        return Ok(false);
+    }
+    grant_active(db, fence.client_id, fence.topic_id)
+}
+
+fn load_run(db: &Connection, client_id: &str, run_id: &str) -> Result<Option<CurationRunRecord>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value_json FROM settings WHERE key=?1",
+            [run_key(client_id, run_id)],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|json| {
+        let record: CurationRunRecord =
+            serde_json::from_str(&json).map_err(|_| StateError::Corrupt)?;
+        if record.client_id != client_id || record.run_id != run_id {
+            return Err(StateError::Corrupt);
+        }
+        Ok(record)
+    })
+    .transpose()
+}
+
+fn store_run(db: &Connection, record: &CurationRunRecord) -> Result<()> {
+    let json = serde_json::to_string(record).map_err(|_| StateError::Corrupt)?;
+    db.execute(
+        "INSERT INTO settings(key,value_json) VALUES (?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,
+           updated_at=unixepoch()",
+        params![run_key(&record.client_id, &record.run_id), json],
+    )?;
+    Ok(())
+}
+
+fn now_ms() -> Result<i64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StateError::Corrupt)?
+        .as_millis();
+    i64::try_from(ms).map_err(|_| StateError::Corrupt)
+}
+
+impl StateStore {
+    /// Trusted unlocked owner code only. Grants one client the right to stage
+    /// curated records for exactly one existing topic (no wildcard, no
+    /// prefix). The client still needs its `read` capability and read grants
+    /// for every source it cites. Returns whether the grant became newly
+    /// active; re-granting is a no-op.
+    pub fn grant_client_curation_topic(&self, client_id: &str, topic_id: &str) -> Result<bool> {
+        valid_id(client_id)?;
+        valid_id(topic_id)?;
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state: Option<String> = tx
+            .query_row("SELECT state FROM clients WHERE id=?1", [client_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if !matches!(state.as_deref(), Some("enabled" | "disabled")) {
+            return Err(StateError::InvalidValue);
+        }
+        if fetch_topic(&tx, topic_id)?.is_none() {
+            return Err(StateError::InvalidValue);
+        }
+        let capability = format!("{GRANT_PREFIX}{topic_id}");
+        let was_active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM client_capabilities
+             WHERE client_id=?1 AND capability=?2 AND revoked_at IS NULL)",
+            params![client_id, capability],
+            |r| r.get(0),
+        )?;
+        if was_active {
+            return Ok(false);
+        }
+        let active: i64 = tx.query_row(
+            "SELECT count(*) FROM client_capabilities
+             WHERE client_id=?1 AND substr(capability,1,?2)=?3 AND revoked_at IS NULL",
+            params![client_id, GRANT_PREFIX.len() as i64, GRANT_PREFIX],
+            |r| r.get(0),
+        )?;
+        if active as usize >= MAX_CURATION_GRANTS_PER_CLIENT {
+            return Err(StateError::InvalidValue);
+        }
+        tx.execute(
+            "INSERT INTO client_capabilities(client_id,capability,revoked_at)
+             VALUES (?1,?2,NULL) ON CONFLICT(client_id,capability)
+             DO UPDATE SET revoked_at=NULL,granted_at=unixepoch()",
+            params![client_id, capability],
+        )?;
+        tx.execute(
+            "UPDATE clients SET policy_revision=policy_revision+1 WHERE id=?1",
+            [client_id],
+        )?;
+        let policy = bump_policy(&tx, false)?;
+        audit(
+            &tx,
+            Some(client_id),
+            "capability_granted",
+            Some(ClientCapability::Write),
+            policy,
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Revocation takes effect for the very next authorization check and
+    /// fences in-flight writes (policy revision and revocation generation
+    /// advance). Staged generations are left for the owner to reject.
+    pub fn revoke_client_curation_topic(&self, client_id: &str, topic_id: &str) -> Result<bool> {
+        valid_id(client_id)?;
+        valid_id(topic_id)?;
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE client_capabilities SET revoked_at=unixepoch()
+             WHERE client_id=?1 AND capability=?2 AND revoked_at IS NULL",
+            params![client_id, format!("{GRANT_PREFIX}{topic_id}")],
+        )?;
+        if changed == 1 {
+            tx.execute(
+                "UPDATE clients SET policy_revision=policy_revision+1 WHERE id=?1",
+                [client_id],
+            )?;
+            let policy = bump_policy(&tx, true)?;
+            audit(
+                &tx,
+                Some(client_id),
+                "capability_revoked",
+                Some(ClientCapability::Write),
+                policy,
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Owner inventory of a client's active curation topic grants (sorted).
+    pub fn client_curation_topics(&self, client_id: &str) -> Result<Vec<String>> {
+        valid_id(client_id)?;
+        let db = self.read_connection()?;
+        let mut statement = db.prepare(
+            "SELECT substr(capability,?2+1) FROM client_capabilities
+             WHERE client_id=?1 AND substr(capability,1,?2)=?3 AND revoked_at IS NULL
+             ORDER BY capability LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                client_id,
+                GRANT_PREFIX.len() as i64,
+                GRANT_PREFIX,
+                (MAX_CURATION_GRANTS_PER_CLIENT + 1) as i64
+            ],
+            |r| r.get::<_, String>(0),
+        )?;
+        let topics = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        if topics.len() > MAX_CURATION_GRANTS_PER_CLIENT
+            || !topics.iter().all(|t| valid_id(t).is_ok())
+        {
+            return Err(StateError::Corrupt);
+        }
+        Ok(topics)
+    }
+
+    /// One consistent decision: the credential is an enabled client holding
+    /// the global `read` capability AND an active grant for `topic_id`. The
+    /// legacy `write`/`admin` capability bits are never consulted.
+    pub fn authorize_client_curation(
+        &self,
+        token_sha256: &str,
+        topic_id: &str,
+    ) -> Result<Option<CurationWriteAuth>> {
+        valid_id(topic_id)?;
+        let Some(scope) = self.authorize_client_read_scope(token_sha256)? else {
+            return Ok(None);
+        };
+        let db = self.read_connection()?;
+        if !grant_active(&db, &scope.client_id, topic_id)? {
+            return Ok(None);
+        }
+        if self.client_policy_revision(&scope.client_id)? != Some(scope.policy_revision) {
+            return Ok(None);
+        }
+        Ok(Some(CurationWriteAuth {
+            client_id: scope.client_id,
+            policy_revision: scope.policy_revision,
+            sources: scope.sources,
+        }))
+    }
+
+    /// Cheap live fence between steps of one write request.
+    pub fn curation_write_fence_holds(&self, fence: &CurationWriteFence<'_>) -> Result<bool> {
+        valid_id(fence.client_id)?;
+        valid_id(fence.topic_id)?;
+        let db = self.read_connection()?;
+        fence_holds(&db, fence)
+    }
+
+    /// Whether `client_id` currently holds any curation write grant (used to
+    /// decide whether the write tools are advertised to it at all).
+    pub fn client_has_curation_grant(&self, client_id: &str) -> Result<bool> {
+        valid_id(client_id)?;
+        let db = self.read_connection()?;
+        db.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM client_capabilities g
+               JOIN client_capabilities r ON r.client_id=g.client_id
+               JOIN clients c ON c.id=g.client_id
+               WHERE g.client_id=?1 AND substr(g.capability,1,?2)=?3
+                 AND g.revoked_at IS NULL AND r.capability='read'
+                 AND r.revoked_at IS NULL AND c.state='enabled'
+             )",
+            params![client_id, GRANT_PREFIX.len() as i64, GRANT_PREFIX],
+            |r| r.get(0),
+        )
+        .map_err(StateError::from)
+    }
+
+    /// Records the plan a client was just issued so only that client can
+    /// stage records for that run. Returns `false` (and writes nothing) when
+    /// the client has no curation grant for the plan's topic, so ordinary
+    /// read-only planning never touches state. Re-issuing the same run keeps
+    /// its progress counters. The oldest runs beyond
+    /// [`MAX_RUNS_PER_CLIENT`] are forgotten (their staged generations stay
+    /// for the owner to review or reject).
+    pub fn register_curation_run(
+        &self,
+        client_id: &str,
+        topic_id: &str,
+        run_id: &str,
+        plan_json: &str,
+    ) -> Result<bool> {
+        valid_id(client_id)?;
+        valid_id(topic_id)?;
+        valid_id(run_id)?;
+        if plan_json.is_empty() || plan_json.len() > MAX_RUN_PLAN_BYTES {
+            return Err(StateError::CuratedLimit);
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !grant_active(&tx, client_id, topic_id)? {
+            return Ok(false);
+        }
+        let mut record = match load_run(&tx, client_id, run_id)? {
+            Some(mut existing) => {
+                if existing.topic_id != topic_id {
+                    return Err(StateError::Corrupt);
+                }
+                existing.plan_json = plan_json.to_owned();
+                // The previous generation of this identical plan was already
+                // published or rejected by the owner: start a new one.
+                let closed = fetch_generation(&tx, &existing.generation_id)?
+                    .is_some_and(|g| g.status != GenerationStatus::Staged);
+                if closed {
+                    existing.epoch = existing.epoch.checked_add(1).ok_or(StateError::Corrupt)?;
+                    existing.generation_id =
+                        curation_run_generation_id_for_epoch(client_id, run_id, existing.epoch);
+                    existing.issued_at_ms = now_ms()?;
+                    existing.last_submit_ms = None;
+                    existing.submit_count = 0;
+                    existing.staged_ops = 0;
+                }
+                existing
+            }
+            None => {
+                let prefix = format!("{RUN_KEY_PREFIX}{client_id}:");
+                let mut statement = tx.prepare(
+                    "SELECT key,value_json FROM settings
+                     WHERE substr(key,1,?2)=?1",
+                )?;
+                let mut existing: Vec<(String, i64)> = statement
+                    .query_map(params![prefix, prefix.len() as i64], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .map(|(key, json)| {
+                        let issued = serde_json::from_str::<CurationRunRecord>(&json)
+                            .map(|r| r.issued_at_ms)
+                            .unwrap_or(0);
+                        (key, issued)
+                    })
+                    .collect();
+                drop(statement);
+                existing.sort_by_key(|(key, issued)| (*issued, key.clone()));
+                let excess = (existing.len() + 1).saturating_sub(MAX_RUNS_PER_CLIENT);
+                for (key, _) in existing.into_iter().take(excess) {
+                    tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
+                }
+                CurationRunRecord {
+                    client_id: client_id.to_owned(),
+                    run_id: run_id.to_owned(),
+                    topic_id: topic_id.to_owned(),
+                    plan_json: plan_json.to_owned(),
+                    generation_id: curation_run_generation_id(client_id, run_id),
+                    epoch: 0,
+                    issued_at_ms: now_ms()?,
+                    last_submit_ms: None,
+                    submit_count: 0,
+                    staged_ops: 0,
+                }
+            }
+        };
+        record.client_id = client_id.to_owned();
+        store_run(&tx, &record)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// The run exactly as this client was issued it, or `None` (unknown run
+    /// and "issued to another client" are indistinguishable).
+    pub fn load_curation_run(
+        &self,
+        client_id: &str,
+        run_id: &str,
+    ) -> Result<Option<CurationRunRecord>> {
+        valid_id(client_id)?;
+        valid_id(run_id)?;
+        let db = self.read_connection()?;
+        load_run(&db, client_id, run_id)
+    }
+
+    /// What this run has staged so far (empty before the first submit).
+    pub fn staged_run_snapshot(&self, client_id: &str, run_id: &str) -> Result<StagedRunSnapshot> {
+        valid_id(client_id)?;
+        valid_id(run_id)?;
+        let db = self.read_connection()?;
+        let generation = match load_run(&db, client_id, run_id)? {
+            Some(run) => fetch_generation(&db, &run.generation_id)?,
+            None => None,
+        };
+        let Some(generation) = generation else {
+            return Ok(StagedRunSnapshot {
+                generation: None,
+                records: Vec::new(),
+                digest: ops_digest(&[]),
+            });
+        };
+        let ops = staged_op_records(&db, &generation)?;
+        let digest = ops_digest(&ops);
+        let records = ops
+            .into_iter()
+            .map(|op| StagedRunRecord {
+                shard_id: op.shard_id,
+                seq: op.seq,
+                record: op.record,
+            })
+            .collect();
+        Ok(StagedRunSnapshot {
+            generation: Some(generation),
+            records,
+            digest,
+        })
+    }
+
+    /// Appends already gate-verified ops to the run's staged generation in ONE
+    /// transaction that first re-verifies the caller's live authority (client
+    /// enabled, unchanged policy revision, active grant) and that the staged
+    /// log still has the digest the ops were computed against. Publishing is
+    /// never reachable from here.
+    pub fn stage_curation_run_ops(
+        &self,
+        input: &CurationRunStage<'_>,
+    ) -> Result<CurationRunStageReceipt> {
+        valid_id(input.fence.client_id)?;
+        valid_id(input.fence.topic_id)?;
+        valid_id(input.run_id)?;
+        if input.ops_by_shard.is_empty()
+            || input.ops_by_shard.len() > crate::MAX_SHARDS_PER_GENERATION
+        {
+            return Err(StateError::InvalidValue);
+        }
+        let mut new_total = 0usize;
+        for (shard_id, records) in input.ops_by_shard {
+            valid_id(shard_id)?;
+            if shard_id.len() > 64 || records.is_empty() {
+                return Err(StateError::InvalidValue);
+            }
+            new_total += records.len();
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Authority is evaluated inside the writer transaction, not only at
+        // admission: a revoke/rotate/disable that committed first wins.
+        if !fence_holds(&tx, &input.fence)? {
+            return Err(StateError::MemoryDenied);
+        }
+        let mut run =
+            load_run(&tx, input.fence.client_id, input.run_id)?.ok_or(StateError::MemoryDenied)?;
+        if run.topic_id != input.fence.topic_id {
+            return Err(StateError::MemoryDenied);
+        }
+        let generation_id =
+            curation_run_generation_id_for_epoch(input.fence.client_id, input.run_id, run.epoch);
+        if run.generation_id != generation_id {
+            return Err(StateError::Corrupt);
+        }
+        let (generation, created) = match fetch_generation(&tx, &generation_id)? {
+            Some(existing) => {
+                if existing.topic_id != input.fence.topic_id
+                    || existing.run_id != input.run_id
+                    || existing.status != GenerationStatus::Staged
+                    || existing.asserted_by != AssertionSource::Model
+                    || existing.profile != input.profile
+                {
+                    return Err(StateError::InvalidValue);
+                }
+                (existing, false)
+            }
+            None => {
+                let new = NewCurationGeneration {
+                    id: &generation_id,
+                    topic_id: input.fence.topic_id,
+                    run_id: input.run_id,
+                    profile: input.profile,
+                    asserted_by: AssertionSource::Model,
+                    model_id: Some(input.model_id),
+                    base_generation_id: None,
+                };
+                validate_new_generation(&new)?;
+                (create_staged_generation_in_tx(&tx, &new)?, true)
+            }
+        };
+        let prior = staged_op_records(&tx, &generation)?;
+        if ops_digest(&prior) != input.expected_prior_digest {
+            return Err(StateError::RevisionConflict);
+        }
+        if prior.len() + new_total > MAX_RUN_STAGED_OPS {
+            return Err(StateError::CuratedLimit);
+        }
+        let mut recorded = Vec::with_capacity(new_total);
+        for (shard_id, records) in input.ops_by_shard {
+            for chunk in records.chunks(MAX_RECORDS_PER_APPEND) {
+                recorded.extend(append_staged_ops_in_tx(
+                    &tx,
+                    &generation_id,
+                    shard_id,
+                    chunk,
+                )?);
+            }
+        }
+        run.submit_count += 1;
+        run.staged_ops = (prior.len() + recorded.len()) as u64;
+        run.last_submit_ms = Some(now_ms()?);
+        store_run(&tx, &run)?;
+        tx.commit()?;
+        Ok(CurationRunStageReceipt {
+            generation_id,
+            created_generation: created,
+            accepted_ops: recorded.len(),
+            staged_ops_total: prior.len() + recorded.len(),
+            ops: recorded,
+        })
+    }
+}

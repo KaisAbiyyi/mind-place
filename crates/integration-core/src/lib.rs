@@ -15,6 +15,7 @@ use thiserror::Error;
 
 pub mod clients;
 pub mod curation_gate;
+pub mod curation_write;
 pub mod mcp;
 pub mod output_boundary;
 pub mod transport;
@@ -24,6 +25,11 @@ pub use curation_gate::{
     sha256_span_digest, ConflictReason, CurationIngestReceipt, CurationIngestRequest, CurationPlan,
     CurationPlanRequest, CurationShard, CurationSubmission, MergedNodeNotice, PendingConflict,
     RejectedRecord, RejectionReason, ShardSourceSlice,
+};
+
+pub use curation_write::{
+    register_issued_plan, write_tool_catalog, WriteToolDefinition, WriteToolName,
+    MAX_SUBMIT_RECORDS,
 };
 
 pub const CONTRACT_VERSION: u32 = 1;
@@ -53,6 +59,10 @@ pub enum IntegrationError {
     Authority(#[from] mind_place_state::StateError),
     #[error("OS credential generation failed")]
     CredentialGeneration,
+    #[error("curation run is closed: its generation is no longer staged")]
+    CurationRunClosed,
+    #[error("curation run changed concurrently; resubmit")]
+    CurationBusy,
 }
 
 impl IntegrationError {
@@ -68,6 +78,8 @@ impl IntegrationError {
             Self::Serialization => "MP_INTEGRATION_SERIALIZATION",
             Self::Authority(_) => "MP_INTEGRATION_AUTHORITY",
             Self::CredentialGeneration => "MP_INTEGRATION_CREDENTIAL_GENERATION",
+            Self::CurationRunClosed => "MP_INTEGRATION_RUN_CLOSED",
+            Self::CurationBusy => "MP_INTEGRATION_RUN_BUSY",
         }
     }
 }
