@@ -1,0 +1,732 @@
+//! MP-R1-WP07: Constellation projection, node detail and staged-generation review.
+use mind_place_state::{
+    AssertionSource, CnfRecord, ConstellationQuery, CuratedEdgeRel, CuratedNodeKind,
+    CuratedNodeStatus, CurationProfile, EvidenceSpan, NewCurationGeneration, NewTopic,
+    ReviewChange, ReviewReason, SourceDescriptor, SourceKey, StateStore, CONSTELLATION_MAX_EDGES,
+    CONSTELLATION_MAX_NODES, REVIEW_MAX_EXCEPTIONS, REVIEW_SAMPLE_SIZE,
+};
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+fn span(src: &str, msg: i64, quote: Option<&str>) -> EvidenceSpan {
+    let digest = format!("{:x}", Sha256::digest(format!("{src}:{msg}").as_bytes()));
+    EvidenceSpan {
+        src: src.to_owned(),
+        msg,
+        span: [0, 12],
+        sha: format!("b3:{digest}"),
+        quote: quote.map(str::to_owned),
+    }
+}
+
+fn upsert(key: &str, kind: CuratedNodeKind, title: &str, src: &str, base_rev: i64) -> CnfRecord {
+    CnfRecord::Upsert {
+        key: key.to_owned(),
+        kind,
+        title: title.to_owned(),
+        summary: format!("About {title}"),
+        body: None,
+        attrs: BTreeMap::new(),
+        aliases: vec![],
+        evidence: vec![span(src, 1, None)],
+        confidence: Some(0.9),
+        base_rev,
+    }
+}
+
+fn link(from: &str, rel: CuratedEdgeRel, to: &str, src: &str) -> CnfRecord {
+    CnfRecord::Link {
+        from: from.to_owned(),
+        rel,
+        to: to.to_owned(),
+        evidence: vec![span(src, 2, None)],
+        confidence: Some(0.8),
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    db: StateStore,
+    path: std::path::PathBuf,
+    s1: String,
+    s2: String,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite3");
+    let db = StateStore::open(&path).unwrap();
+    let register = |key: &str| {
+        db.register_source(&SourceDescriptor {
+            provider: "chatgpt",
+            source_namespace: "acct-1",
+            source_kind: "conversation",
+            key: SourceKey::External(key),
+        })
+        .unwrap()
+    };
+    let s1 = register("c-1");
+    let s2 = register("c-2");
+    for (id, slug, name) in [
+        ("topic:sibambo", "sibambo", "Sibambo"),
+        ("topic:garden", "garden", "Home Garden"),
+    ] {
+        db.create_topic(&NewTopic {
+            id,
+            slug,
+            name,
+            parent_topic_id: None,
+            is_project: slug == "sibambo",
+            work_status: None,
+            description: None,
+        })
+        .unwrap();
+    }
+    Fixture {
+        _dir: dir,
+        db,
+        path,
+        s1,
+        s2,
+    }
+}
+
+fn generation(
+    db: &StateStore,
+    id: &str,
+    topic_id: &str,
+    profile: CurationProfile,
+    records: &[CnfRecord],
+) {
+    db.create_staged_generation(&NewCurationGeneration {
+        id,
+        topic_id,
+        run_id: &format!("run:{id}"),
+        profile,
+        asserted_by: AssertionSource::Model,
+        model_id: Some("claude-haiku-5.5"),
+        base_generation_id: None,
+    })
+    .unwrap();
+    db.append_staged_ops(id, "shard-00", records).unwrap();
+}
+
+fn publish(db: &StateStore, id: &str, topic_id: &str, records: &[CnfRecord]) {
+    generation(db, id, topic_id, CurationProfile::Detailed, records);
+    db.publish_generation(id).unwrap();
+}
+
+fn tombstone(path: &std::path::Path, source: &str) {
+    let db = Connection::open(path).unwrap();
+    let json = format!(
+        r#"{{"version":1,"source_id":"{source}","actor_id":"owner","reason_sha256":"{}","recorded_at_ms":1}}"#,
+        "a".repeat(64)
+    );
+    db.execute(
+        "INSERT INTO settings(key,value_json) VALUES (?1,?2)",
+        rusqlite::params![format!("privacy:source-redaction:v1:{source}"), json],
+    )
+    .unwrap();
+}
+
+#[test]
+fn empty_store_reports_empty_and_unknown_inputs_are_refused() {
+    let fx = fixture();
+    let graph = fx
+        .db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap();
+    assert!(graph.store_empty);
+    assert!(graph.nodes.is_empty() && graph.edges.is_empty() && graph.topics.is_empty());
+    assert!(!graph.truncated);
+
+    assert!(fx
+        .db
+        .constellation_graph(&ConstellationQuery {
+            topic_slug: Some("Bad Slug"),
+            find: None
+        })
+        .is_err());
+    assert!(fx
+        .db
+        .constellation_graph(&ConstellationQuery {
+            topic_slug: None,
+            find: Some(&"x".repeat(65))
+        })
+        .is_err());
+    assert!(fx
+        .db
+        .constellation_node("sibambo/fact/nope")
+        .unwrap()
+        .is_none());
+    assert!(fx.db.constellation_node("not a key").is_err());
+}
+
+#[test]
+fn graph_projects_only_published_nodes_with_topics_edges_and_find() {
+    let fx = fixture();
+    publish(
+        &fx.db,
+        "gen:a",
+        "topic:sibambo",
+        &[
+            upsert(
+                "sibambo/decision/rust-port",
+                CuratedNodeKind::Decision,
+                "Port to Rust",
+                &fx.s1,
+                0,
+            ),
+            upsert(
+                "sibambo/concept/bom",
+                CuratedNodeKind::Concept,
+                "Bill of materials",
+                &fx.s1,
+                0,
+            ),
+            link(
+                "sibambo/decision/rust-port",
+                CuratedEdgeRel::About,
+                "sibambo/concept/bom",
+                &fx.s1,
+            ),
+        ],
+    );
+    publish(
+        &fx.db,
+        "gen:b",
+        "topic:garden",
+        &[upsert(
+            "garden/fact/tomatoes",
+            CuratedNodeKind::Fact,
+            "Tomatoes need sun",
+            &fx.s2,
+            0,
+        )],
+    );
+    // Staged work never reaches the graph.
+    generation(
+        &fx.db,
+        "gen:draft",
+        "topic:garden",
+        CurationProfile::Detailed,
+        &[upsert(
+            "garden/fact/draft",
+            CuratedNodeKind::Fact,
+            "Draft only",
+            &fx.s2,
+            0,
+        )],
+    );
+
+    let all = fx
+        .db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap();
+    assert!(!all.store_empty);
+    assert_eq!(all.nodes.len(), 3);
+    assert!(all.nodes.iter().all(|n| n.title != "Draft only"));
+    assert_eq!(all.edges.len(), 1);
+    assert_eq!(all.edges[0].rel, CuratedEdgeRel::About);
+    assert_eq!(all.topics.len(), 2);
+    assert_eq!(all.topics[0].slug, "sibambo");
+    assert_eq!(all.topics[0].node_count, 2);
+    // Linked nodes outrank the isolated one.
+    assert_eq!(all.nodes[0].degree, 1);
+    assert_eq!(all.nodes.last().unwrap().degree, 0);
+
+    let by_slug = fx
+        .db
+        .constellation_graph(&ConstellationQuery {
+            topic_slug: Some("garden"),
+            find: None,
+        })
+        .unwrap();
+    assert_eq!(by_slug.nodes.len(), 1);
+    assert!(by_slug.edges.is_empty());
+
+    // Find is case-insensitive over topic names and slugs, and keeps the topic list.
+    let found = fx
+        .db
+        .constellation_graph(&ConstellationQuery {
+            topic_slug: None,
+            find: Some("  HOME gar "),
+        })
+        .unwrap();
+    assert_eq!(found.nodes.len(), 1);
+    assert_eq!(found.nodes[0].topic_name, "Home Garden");
+    assert_eq!(found.topics.len(), 2);
+    let none = fx
+        .db
+        .constellation_graph(&ConstellationQuery {
+            topic_slug: None,
+            find: Some("zzz"),
+        })
+        .unwrap();
+    assert!(none.nodes.is_empty() && !none.store_empty);
+}
+
+#[test]
+fn graph_is_bounded_and_reports_truncation() {
+    let fx = fixture();
+    let total = CONSTELLATION_MAX_NODES + 7;
+    for chunk in (0..total).collect::<Vec<_>>().chunks(150) {
+        let records: Vec<CnfRecord> = chunk
+            .iter()
+            .map(|i| {
+                upsert(
+                    &format!("sibambo/fact/item-{i:03}"),
+                    CuratedNodeKind::Fact,
+                    &format!("Item {i}"),
+                    &fx.s1,
+                    0,
+                )
+            })
+            .collect();
+        publish(
+            &fx.db,
+            &format!("gen:bulk-{}", chunk[0]),
+            "topic:sibambo",
+            &records,
+        );
+    }
+    let graph = fx
+        .db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap();
+    assert_eq!(graph.nodes.len(), CONSTELLATION_MAX_NODES);
+    assert!(graph.truncated);
+    assert_eq!(graph.topics[0].node_count, total);
+    assert!(graph.edges.len() <= CONSTELLATION_MAX_EDGES);
+}
+
+#[test]
+fn node_detail_shows_supersession_relations_revisions_and_evidence_summary_only() {
+    let fx = fixture();
+    publish(
+        &fx.db,
+        "gen:1",
+        "topic:sibambo",
+        &[
+            upsert(
+                "sibambo/decision/patch-ruby",
+                CuratedNodeKind::Decision,
+                "Patch the Ruby plugin",
+                &fx.s1,
+                0,
+            ),
+            upsert(
+                "sibambo/concept/bom",
+                CuratedNodeKind::Concept,
+                "Bill of materials",
+                &fx.s1,
+                0,
+            ),
+        ],
+    );
+    // Second generation: patch the concept and supersede the decision.
+    generation(
+        &fx.db,
+        "gen:2",
+        "topic:sibambo",
+        CurationProfile::Detailed,
+        &[
+            CnfRecord::Patch {
+                key: "sibambo/concept/bom".into(),
+                title: None,
+                summary: Some("Updated summary".into()),
+                body: None,
+                clear_body: false,
+                attrs: None,
+                aliases: Some(vec!["BOM".into()]),
+                evidence: vec![span(&fx.s2, 3, Some("verbatim quote"))],
+                confidence: Some(0.7),
+                base_rev: 1,
+            },
+            CnfRecord::Supersede {
+                key: "sibambo/decision/rust-port".into(),
+                kind: CuratedNodeKind::Decision,
+                supersedes: "sibambo/decision/patch-ruby".into(),
+                title: "Port to Rust".into(),
+                summary: "Chosen over patching".into(),
+                body: None,
+                attrs: BTreeMap::new(),
+                aliases: vec![],
+                evidence: vec![span(&fx.s2, 4, None)],
+                confidence: Some(0.95),
+                base_rev: 0,
+            },
+            link(
+                "sibambo/decision/rust-port",
+                CuratedEdgeRel::About,
+                "sibambo/concept/bom",
+                &fx.s2,
+            ),
+        ],
+    );
+    fx.db.publish_generation("gen:2").unwrap();
+
+    let bom = fx
+        .db
+        .constellation_node("sibambo/concept/bom")
+        .unwrap()
+        .unwrap();
+    assert_eq!(bom.summary, "Updated summary");
+    assert_eq!(bom.aliases, vec!["BOM".to_owned()]);
+    assert_eq!(bom.revisions.len(), 2);
+    assert_eq!(bom.revisions[0].rev, 2);
+    assert!(bom.revisions[0].is_current && !bom.revisions[1].is_current);
+    assert_eq!(bom.evidence.source_count, 1);
+    assert_eq!(bom.evidence.passage_count, 1);
+    assert_eq!(bom.evidence.quotes, vec!["verbatim quote".to_owned()]);
+    assert_eq!(bom.relations.len(), 1);
+    assert!(!bom.relations[0].outgoing);
+    assert_eq!(bom.relations[0].other.title, "Port to Rust");
+    assert_eq!(bom.topic_name, "Sibambo");
+    assert_eq!(bom.current_rev, 2);
+
+    let old = fx
+        .db
+        .constellation_node("sibambo/decision/patch-ruby")
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.status, CuratedNodeStatus::Superseded);
+    assert_eq!(old.superseded_by.as_ref().unwrap().title, "Port to Rust");
+    let new = fx
+        .db
+        .constellation_node("sibambo/decision/rust-port")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        new.supersedes.as_ref().unwrap().title,
+        "Patch the Ruby plugin"
+    );
+
+    // Graph carries the supersession link and both nodes.
+    let graph = fx
+        .db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap();
+    assert_eq!(graph.nodes.len(), 3);
+    assert!(graph
+        .edges
+        .iter()
+        .any(|e| e.rel == CuratedEdgeRel::Supersedes
+            && e.from_key == "sibambo/decision/rust-port"
+            && e.to_key == "sibambo/decision/patch-ruby"));
+    // Superseded nodes never rank above active ones.
+    assert_eq!(
+        graph.nodes.last().unwrap().status,
+        CuratedNodeStatus::Superseded
+    );
+
+    // Evidence shape never exposes source ids or hashes.
+    let json = serde_json::to_string(&new).unwrap();
+    assert!(!json.contains("src:v1:") && !json.contains("b3:"));
+}
+
+#[test]
+fn redacted_sources_remove_nodes_edges_counts_and_detail() {
+    let fx = fixture();
+    publish(
+        &fx.db,
+        "gen:r",
+        "topic:sibambo",
+        &[
+            upsert(
+                "sibambo/fact/public",
+                CuratedNodeKind::Fact,
+                "Public fact",
+                &fx.s1,
+                0,
+            ),
+            upsert(
+                "sibambo/fact/private",
+                CuratedNodeKind::Fact,
+                "Private fact",
+                &fx.s2,
+                0,
+            ),
+            link(
+                "sibambo/fact/public",
+                CuratedEdgeRel::RelatedTo,
+                "sibambo/fact/private",
+                &fx.s1,
+            ),
+        ],
+    );
+    let before = fx
+        .db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap();
+    assert_eq!(before.nodes.len(), 2);
+    assert_eq!(before.edges.len(), 1);
+
+    tombstone(&fx.path, &fx.s2);
+    let after = fx
+        .db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap();
+    assert_eq!(after.nodes.len(), 1);
+    assert_eq!(after.nodes[0].title, "Public fact");
+    assert!(after.edges.is_empty());
+    assert_eq!(after.topics[0].node_count, 1);
+    assert!(fx
+        .db
+        .constellation_node("sibambo/fact/private")
+        .unwrap()
+        .is_none());
+    let public = fx
+        .db
+        .constellation_node("sibambo/fact/public")
+        .unwrap()
+        .unwrap();
+    assert!(public.relations.is_empty());
+
+    // Redacting the remaining source empties the map without revealing history.
+    tombstone(&fx.path, &fx.s1);
+    let gone = fx
+        .db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap();
+    assert!(gone.nodes.is_empty() && gone.topics.is_empty());
+    assert!(gone.store_empty);
+}
+
+#[test]
+fn review_flags_conflicts_risky_and_low_confidence_and_samples_deterministically() {
+    let fx = fixture();
+    publish(
+        &fx.db,
+        "gen:base",
+        "topic:sibambo",
+        &[
+            upsert("sibambo/fact/a", CuratedNodeKind::Fact, "Fact A", &fx.s1, 0),
+            upsert("sibambo/fact/b", CuratedNodeKind::Fact, "Fact B", &fx.s1, 0),
+            upsert("sibambo/fact/c", CuratedNodeKind::Fact, "Fact C", &fx.s1, 0),
+        ],
+    );
+
+    assert!(fx.db.staged_generation_reviews(10).unwrap().is_empty());
+    assert!(fx.db.staged_generation_reviews(0).is_err());
+
+    let mut records = vec![
+        // Brand new, fine.
+        upsert(
+            "sibambo/fact/new-1",
+            CuratedNodeKind::Fact,
+            "New one",
+            &fx.s1,
+            0,
+        ),
+        // Update of an accepted node, current revision known.
+        upsert(
+            "sibambo/fact/a",
+            CuratedNodeKind::Fact,
+            "Fact A v2",
+            &fx.s1,
+            1,
+        ),
+        // Stale: the agent read revision 7 but the accepted node is at 1.
+        CnfRecord::Patch {
+            key: "sibambo/fact/b".into(),
+            title: Some("B renamed".into()),
+            summary: None,
+            body: None,
+            clear_body: false,
+            attrs: None,
+            aliases: None,
+            evidence: vec![span(&fx.s1, 5, None)],
+            confidence: Some(0.9),
+            base_rev: 7,
+        },
+        // Risky removal.
+        CnfRecord::Retire {
+            key: "sibambo/fact/c".into(),
+            reason: Some("outdated".into()),
+            evidence: vec![span(&fx.s1, 6, None)],
+            base_rev: 1,
+        },
+        // Low confidence.
+        CnfRecord::Upsert {
+            key: "sibambo/fact/shaky".into(),
+            kind: CuratedNodeKind::Fact,
+            title: "Shaky".into(),
+            summary: "Maybe".into(),
+            body: None,
+            attrs: BTreeMap::new(),
+            aliases: vec![],
+            evidence: vec![span(&fx.s1, 8, None)],
+            confidence: Some(0.2),
+            base_rev: 0,
+        },
+        link(
+            "sibambo/fact/new-1",
+            CuratedEdgeRel::Supports,
+            "sibambo/fact/a",
+            &fx.s1,
+        ),
+    ];
+    for i in 0..8 {
+        records.push(upsert(
+            &format!("sibambo/fact/bulk-{i}"),
+            CuratedNodeKind::Fact,
+            &format!("Bulk {i}"),
+            &fx.s1,
+            0,
+        ));
+    }
+    generation(
+        &fx.db,
+        "gen:review",
+        "topic:sibambo",
+        CurationProfile::Detailed,
+        &records,
+    );
+
+    let listed = fx.db.staged_generation_reviews(10).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].generation_id, "gen:review");
+    assert_eq!(listed[0].item_count, records.len());
+    assert_eq!(listed[0].topic_name, "Sibambo");
+
+    let review = fx.db.review_staged_generation("gen:review").unwrap();
+    assert_eq!(review.total, records.len());
+    assert_eq!(review.counts.new, 10); // new-1, shaky, 8 bulk
+    assert_eq!(review.counts.changed, 2); // fact/a, fact/b
+    assert_eq!(review.counts.removed, 1);
+    assert_eq!(review.counts.linked, 1);
+    assert_eq!(review.conflict_count, 1);
+    assert!(!review.can_publish);
+    assert_eq!(review.exception_total, 3);
+    assert!(!review.exceptions_truncated);
+    let titles: Vec<&str> = review.exceptions.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, vec!["B renamed", "Fact C", "Shaky"]);
+    assert_eq!(review.exceptions[0].reasons, vec![ReviewReason::Conflict]);
+    assert_eq!(review.exceptions[1].reasons, vec![ReviewReason::Risky]);
+    assert_eq!(review.exceptions[1].change, ReviewChange::Removed);
+    assert_eq!(
+        review.exceptions[2].reasons,
+        vec![ReviewReason::LowConfidence]
+    );
+    assert_eq!(review.sample.len(), REVIEW_SAMPLE_SIZE);
+    assert!(review.sample.iter().all(|i| i.reasons.is_empty()));
+    // Link rows are described in words, not keys.
+    assert_eq!(review.profile, CurationProfile::Detailed);
+    assert_eq!(review.model_id.as_deref(), Some("claude-haiku-5.5"));
+
+    // The sample is deterministic.
+    let again = fx.db.review_staged_generation("gen:review").unwrap();
+    assert_eq!(review.sample, again.sample);
+
+    // A generation with no conflicts can be published.
+    generation(
+        &fx.db,
+        "gen:clean",
+        "topic:garden",
+        CurationProfile::Detailed,
+        &[upsert(
+            "garden/fact/ok",
+            CuratedNodeKind::Fact,
+            "Fine",
+            &fx.s2,
+            0,
+        )],
+    );
+    let clean = fx.db.review_staged_generation("gen:clean").unwrap();
+    assert!(clean.can_publish);
+    assert_eq!(clean.exception_total, 0);
+    assert_eq!(clean.sample.len(), 1);
+
+    // Published and unknown generations are not reviewable.
+    fx.db.publish_generation("gen:clean").unwrap();
+    assert!(fx.db.review_staged_generation("gen:clean").is_err());
+    assert!(fx.db.review_staged_generation("gen:missing").is_err());
+}
+
+#[test]
+fn review_keeps_exceptions_bounded() {
+    let fx = fixture();
+    let mut records = Vec::new();
+    for i in 0..(REVIEW_MAX_EXCEPTIONS + 10) {
+        records.push(CnfRecord::Upsert {
+            key: format!("sibambo/fact/low-{i:03}"),
+            kind: CuratedNodeKind::Fact,
+            title: format!("Low {i}"),
+            summary: "Unsure".into(),
+            body: None,
+            attrs: BTreeMap::new(),
+            aliases: vec![],
+            evidence: vec![span(&fx.s1, i as i64, None)],
+            confidence: Some(0.1),
+            base_rev: 0,
+        });
+    }
+    for chunk in records.chunks(100) {
+        if chunk.as_ptr() == records.as_ptr() {
+            generation(
+                &fx.db,
+                "gen:many",
+                "topic:sibambo",
+                CurationProfile::Detailed,
+                chunk,
+            );
+        } else {
+            fx.db
+                .append_staged_ops("gen:many", "shard-01", chunk)
+                .unwrap();
+        }
+    }
+    let review = fx.db.review_staged_generation("gen:many").unwrap();
+    assert_eq!(review.exception_total, REVIEW_MAX_EXCEPTIONS + 10);
+    assert_eq!(review.exceptions.len(), REVIEW_MAX_EXCEPTIONS);
+    assert!(review.exceptions_truncated);
+    assert!(review.sample.is_empty());
+    assert!(review.can_publish);
+}
+
+#[test]
+fn updating_one_node_leaves_other_nodes_and_the_digest_of_untouched_data_stable() {
+    let fx = fixture();
+    publish(
+        &fx.db,
+        "gen:one",
+        "topic:sibambo",
+        &[
+            upsert("sibambo/fact/a", CuratedNodeKind::Fact, "Fact A", &fx.s1, 0),
+            upsert("sibambo/fact/b", CuratedNodeKind::Fact, "Fact B", &fx.s1, 0),
+        ],
+    );
+    let before_b = fx.db.constellation_node("sibambo/fact/b").unwrap().unwrap();
+    publish(
+        &fx.db,
+        "gen:two",
+        "topic:sibambo",
+        &[upsert(
+            "sibambo/fact/a",
+            CuratedNodeKind::Fact,
+            "Fact A v2",
+            &fx.s1,
+            1,
+        )],
+    );
+    let after_b = fx.db.constellation_node("sibambo/fact/b").unwrap().unwrap();
+    assert_eq!(before_b, after_b);
+    let graph = fx
+        .db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap();
+    assert!(graph.nodes.iter().any(|n| n.title == "Fact A v2"));
+    assert_eq!(graph.nodes.len(), 2);
+    // The graph read is a projection of the accepted tables: it agrees with a rebuild.
+    let digest = fx.db.curated_projection_digest().unwrap();
+    fx.db.rebuild_curated_store().unwrap();
+    assert_eq!(digest, fx.db.curated_projection_digest().unwrap());
+    assert_eq!(
+        graph,
+        fx.db
+            .constellation_graph(&ConstellationQuery::default())
+            .unwrap()
+    );
+}
