@@ -15,13 +15,25 @@ use crate::{
 };
 use mind_place_state::{
     ConstellationGraph, ConstellationNodeDetail, ConstellationQuery, StagedGenerationReview,
-    StagedGenerationSummary, StateStore, REVIEW_MAX_GENERATIONS,
+    StagedGenerationSummary, StateStore, CONSTELLATION_MAX_KEY_BYTES, REVIEW_MAX_GENERATIONS,
 };
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::State;
 
 const NOT_READY: &str = "MP_STATE_NOT_READY:authoritative state not ready";
+const INVALID_INPUT: &str = "MP_STATE_INVALID_VALUE:input is too long";
+/// Renderer-supplied text is capped before it reaches a blocking worker or the parser.
+const MAX_TOPIC_BYTES: usize = 64;
+const MAX_FIND_BYTES: usize = 4 * 64; // 64 characters, up to four bytes each
+const MAX_ID_BYTES: usize = 256;
+
+fn capped(value: &str, max: usize) -> Result<(), String> {
+    if value.len() > max {
+        return Err(INVALID_INPUT.to_owned());
+    }
+    Ok(())
+}
 
 /// What the renderer learns about a completed review decision.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -35,6 +47,8 @@ pub(super) async fn read_constellation(
     topic: Option<String>,
     find: Option<String>,
 ) -> Result<ConstellationGraph, String> {
+    capped(topic.as_deref().unwrap_or(""), MAX_TOPIC_BYTES)?;
+    capped(find.as_deref().unwrap_or(""), MAX_FIND_BYTES)?;
     read_memory_authority(&state, move |authority| {
         authority.constellation_graph(&ConstellationQuery {
             topic_slug: topic.as_deref(),
@@ -49,6 +63,7 @@ pub(super) async fn read_constellation_node(
     state: State<'_, AppState>,
     key: String,
 ) -> Result<Option<ConstellationNodeDetail>, String> {
+    capped(&key, CONSTELLATION_MAX_KEY_BYTES)?;
     read_memory_authority(&state, move |authority| authority.constellation_node(&key)).await
 }
 
@@ -67,6 +82,7 @@ pub(super) async fn review_staged_generation(
     state: State<'_, AppState>,
     generation_id: String,
 ) -> Result<StagedGenerationReview, String> {
+    capped(&generation_id, MAX_ID_BYTES)?;
     read_memory_authority(&state, move |authority| {
         authority.review_staged_generation(&generation_id)
     })
@@ -106,6 +122,7 @@ pub(super) async fn publish_staged_generation(
     state: State<'_, AppState>,
     generation_id: String,
 ) -> Result<ReviewDecisionReceipt, String> {
+    capped(&generation_id, MAX_ID_BYTES)?;
     owner_review_write(&state, move |authority| {
         let receipt = authority.publish_generation(&generation_id)?;
         Ok(ReviewDecisionReceipt {
@@ -122,6 +139,7 @@ pub(super) async fn reject_staged_generation(
     state: State<'_, AppState>,
     generation_id: String,
 ) -> Result<(), String> {
+    capped(&generation_id, MAX_ID_BYTES)?;
     owner_review_write(&state, move |authority| {
         authority.reject_generation(&generation_id).map(|_| ())
     })
@@ -131,6 +149,16 @@ pub(super) async fn reject_staged_generation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_text_is_capped_before_any_work() {
+        assert!(capped(&"a".repeat(MAX_TOPIC_BYTES), MAX_TOPIC_BYTES).is_ok());
+        assert_eq!(
+            capped(&"a".repeat(MAX_TOPIC_BYTES + 1), MAX_TOPIC_BYTES),
+            Err(INVALID_INPUT.to_owned())
+        );
+        assert!(capped(&"x".repeat(1_000_000), CONSTELLATION_MAX_KEY_BYTES).is_err());
+    }
 
     #[test]
     fn receipt_exposes_only_a_count() {

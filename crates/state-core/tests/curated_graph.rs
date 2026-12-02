@@ -870,3 +870,50 @@ fn graph_read_stays_cheap_on_a_large_store_and_after_a_single_node_update() {
         .unwrap();
     assert_eq!(graph.topics[0].node_count, total);
 }
+
+#[test]
+fn a_forgotten_node_is_indistinguishable_from_an_unknown_one_and_inputs_are_capped() {
+    let fx = fixture();
+    publish(
+        &fx.db,
+        "gen:probe",
+        "topic:sibambo",
+        &[upsert(
+            "sibambo/fact/private",
+            CuratedNodeKind::Fact,
+            "Private fact",
+            &fx.s2,
+            0,
+        )],
+    );
+    assert!(fx
+        .db
+        .constellation_node("sibambo/fact/private")
+        .unwrap()
+        .is_some());
+    tombstone(&fx.path, &fx.s2);
+    // Same answer for a redacted key and for one that never existed: no probing.
+    let redacted = fx.db.constellation_node("sibambo/fact/private").unwrap();
+    let unknown = fx
+        .db
+        .constellation_node("sibambo/fact/never-existed")
+        .unwrap();
+    assert_eq!(redacted, None);
+    assert_eq!(redacted, unknown);
+
+    let long_slug = "a".repeat(65);
+    assert!(fx
+        .db
+        .constellation_node(&format!("sibambo/fact/{long_slug}"))
+        .is_err());
+    assert!(fx.db.constellation_node(&"a/".repeat(5_000)).is_err());
+    assert!(fx.db.constellation_node(&"a".repeat(1_000_000)).is_err());
+    assert!(fx
+        .db
+        .constellation_graph(&ConstellationQuery {
+            topic_slug: Some(&long_slug),
+            find: None
+        })
+        .is_err());
+    assert!(fx.db.review_staged_generation(&"g".repeat(257)).is_err());
+}

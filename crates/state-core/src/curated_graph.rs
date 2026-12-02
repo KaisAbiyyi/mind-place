@@ -39,6 +39,8 @@ pub const CONSTELLATION_MAX_NODES: usize = 120;
 pub const CONSTELLATION_MAX_EDGES: usize = 240;
 pub const CONSTELLATION_MAX_TOPICS: usize = 200;
 pub const CONSTELLATION_MAX_FIND_CHARS: usize = 64;
+/// Longest CNF key (`<topic>/<kind>/<slug>`): 64 + 1 + 9 + 1 + 64, rounded to the store's 140 column bound.
+pub const CONSTELLATION_MAX_KEY_BYTES: usize = 140;
 pub const NODE_MAX_REVISIONS: usize = 50;
 pub const NODE_MAX_RELATIONS: usize = 50;
 pub const NODE_MAX_QUOTES: usize = 3;
@@ -457,6 +459,9 @@ impl StateStore {
     /// One accepted node with the context shown in the Constellation aside.
     /// `None` when the key is unknown or the node leans on a redacted source.
     pub fn constellation_node(&self, key: &str) -> Result<Option<ConstellationNodeDetail>> {
+        if key.len() > CONSTELLATION_MAX_KEY_BYTES {
+            return Err(StateError::InvalidValue);
+        }
         let parsed = crate::curated::CuratedKey::parse(key)?;
         let redacted = redaction_json(self)?;
         let db = self.read_connection()?;
