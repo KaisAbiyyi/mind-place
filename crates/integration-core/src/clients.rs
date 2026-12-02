@@ -277,7 +277,8 @@ impl IntegrationCore<'_> {
         // on a stale projection; prune it and retry once so the client sees
         // only visible results and no stale-generation signal.
         let run = || {
-            self.execute_batch_scoped(
+            self.execute_batch_with_state(
+                state,
                 batch,
                 authorize,
                 &mut mind_place_index::AuthorityVisibility(state),

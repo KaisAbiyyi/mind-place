@@ -120,7 +120,7 @@ fn modern_wire_has_discovery_tools_and_verified_evidence() {
             .as_array()
             .unwrap()
             .len(),
-        3
+        5
     );
     let hit = f.call(
         "tools/call",
@@ -214,7 +214,7 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 5);
         assert!(tools
             .iter()
             .all(|tool| tool["annotations"]["readOnlyHint"] == true));
@@ -479,7 +479,16 @@ async fn real_http_deny_rebinding_origin_and_locked_epoch() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["memory_search", "memory_fetch", "context_build"]);
+    assert_eq!(
+        names,
+        [
+            "memory_search",
+            "memory_fetch",
+            "context_build",
+            "curation_plan",
+            "topic_index"
+        ]
+    );
     assert!(tools
         .iter()
         .all(|tool| tool["annotations"]["readOnlyHint"] == true));

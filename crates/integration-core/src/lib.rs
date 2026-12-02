@@ -14,10 +14,17 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 pub mod clients;
+pub mod curation_gate;
 pub mod mcp;
 pub mod output_boundary;
 pub mod transport;
 pub use clients::{ClientAuthority, IssuedClient, CREDENTIAL_PREFIX};
+pub use curation_gate::{
+    build_curation_plan, compute_plan_sha256, extract_char_span, ingest_curation_submissions,
+    sha256_span_digest, ConflictReason, CurationIngestReceipt, CurationIngestRequest, CurationPlan,
+    CurationPlanRequest, CurationShard, CurationSubmission, MergedNodeNotice, PendingConflict,
+    RejectedRecord, RejectionReason, ShardSourceSlice,
+};
 
 pub const CONTRACT_VERSION: u32 = 1;
 pub const MAX_BATCH_CALLS: usize = 8;
@@ -79,6 +86,8 @@ pub enum ToolName {
     MemorySearch,
     MemoryFetch,
     ContextBuild,
+    CurationPlan,
+    TopicIndex,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -224,6 +233,41 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: ToolName::CurationPlan,
+            description: "Plan deterministic sharded curation batches for a topic from visible indexed sources with coverage counts and source provenance.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["topic"],
+                "additionalProperties": false,
+                "properties": {
+                    "topic": {"type": "string"},
+                    "source_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 1024},
+                    "include_covered": {"type": "boolean"},
+                    "profile": {"enum": ["exact", "detailed", "brief"]},
+                    "max_msgs_per_shard": {"type": "integer", "minimum": 1, "maximum": 2000},
+                    "max_chars_per_shard": {"type": "integer", "minimum": 1, "maximum": 400000},
+                    "max_shards": {"type": "integer", "minimum": 1, "maximum": 64}
+                }
+            }),
+        },
+        ToolDefinition {
+            name: ToolName::TopicIndex,
+            description: "List compact published curated nodes (canonical keys, titles, aliases, current revisions) and per-topic source coverage counts without evidence text.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["topic"],
+                "additionalProperties": false,
+                "properties": {
+                    "topic": {"type": "string"},
+                    "include_summaries": {"type": "boolean"},
+                    "include_superseded": {"type": "boolean"},
+                    "kind": {"enum": ["topic", "entity", "concept", "decision", "fact", "question", "task", "event", "artifact"]},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+                }
+            }),
+        },
     ]
 }
 
@@ -306,6 +350,30 @@ impl<'a> IntegrationCore<'a> {
     pub fn execute_batch_scoped(
         &self,
         batch: &ToolBatch,
+        authorize_read: impl FnMut() -> Result<()>,
+        visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
+        scope: Option<&[String]>,
+    ) -> Result<ToolBatchResponse> {
+        self.execute_batch_inner(None, batch, authorize_read, visible, scope)
+    }
+
+    /// Executes a batch against both archive/index and authoritative state so
+    /// read-only topic planning and compact curation indexes enforce grants.
+    pub fn execute_batch_with_state(
+        &self,
+        state: &mind_place_state::StateStore,
+        batch: &ToolBatch,
+        authorize_read: impl FnMut() -> Result<()>,
+        visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
+        scope: Option<&[String]>,
+    ) -> Result<ToolBatchResponse> {
+        self.execute_batch_inner(Some(state), batch, authorize_read, visible, scope)
+    }
+
+    fn execute_batch_inner(
+        &self,
+        state: Option<&mind_place_state::StateStore>,
+        batch: &ToolBatch,
         mut authorize_read: impl FnMut() -> Result<()>,
         visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
         scope: Option<&[String]>,
@@ -386,6 +454,31 @@ impl<'a> IntegrationCore<'a> {
                         }
                     };
                     serde_json::to_value(context).map_err(|_| IntegrationError::Serialization)?
+                }
+                ToolName::CurationPlan => {
+                    let state = state.ok_or(IntegrationError::InvalidRequest)?;
+                    let request: CurationPlanRequest =
+                        serde_json::from_value(call.arguments.clone())
+                            .map_err(|_| IntegrationError::InvalidArguments)?;
+                    let plan = curation_gate::build_curation_plan(
+                        self,
+                        state,
+                        &request,
+                        &mut authorize_read,
+                        visible,
+                        scope,
+                    )?;
+                    serde_json::to_value(plan).map_err(|_| IntegrationError::Serialization)?
+                }
+                ToolName::TopicIndex => {
+                    let state = state.ok_or(IntegrationError::InvalidRequest)?;
+                    let request: mind_place_state::TopicIndexRequest =
+                        serde_json::from_value(call.arguments.clone())
+                            .map_err(|_| IntegrationError::InvalidArguments)?;
+                    let index = state
+                        .topic_index(&request, scope)
+                        .map_err(curation_gate::map_coverage_error)?;
+                    serde_json::to_value(index).map_err(|_| IntegrationError::Serialization)?
                 }
             };
             self.check(lease, &mut authorize_read)?;
