@@ -1042,6 +1042,7 @@ async fn unlock_security(
         let ready = state.authority_ready.clone();
         let native_capture = state.native_capture.clone();
         let archive_root = state.archive_root.clone();
+        let active_hosted_id = hosted_tunnel::active_client_id(&state);
         let commit_gate = state.document_authority_gate.clone();
         let shutdown_requested = state.shutdown_requested.clone();
         return tauri::async_runtime::spawn_blocking(move || {
@@ -1099,6 +1100,7 @@ async fn unlock_security(
                 &adapter,
                 &vault_root,
                 data_dir,
+                active_hosted_id.as_deref(),
             ) {
                 security.lock_if_lease(lease);
                 return Err(error);
@@ -1128,6 +1130,7 @@ async fn unlock_security(
     let request_epoch = security.status().epoch;
     let owner_unlock_gate = state.owner_unlock_gate.clone();
     let state_path = state.state_path.clone();
+    let active_hosted_id = hosted_tunnel::active_client_id(&state);
     let data_dir = state
         .archive_root
         .parent()
@@ -1159,9 +1162,11 @@ async fn unlock_security(
                 return Err(format!("{}:{}", error.code(), error));
             }
         };
-        if let Err(error) =
-            hosted_tunnel::revoke_orphaned_credentials_in_store(&store, &data_dir, None)
-        {
+        if let Err(error) = hosted_tunnel::revoke_orphaned_credentials_in_store(
+            &store,
+            &data_dir,
+            active_hosted_id.as_deref(),
+        ) {
             if !authority_ready.load(Ordering::Acquire) {
                 security.lock_if_lease(lease);
             }

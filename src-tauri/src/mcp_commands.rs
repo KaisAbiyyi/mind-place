@@ -152,6 +152,9 @@ pub(super) async fn issue_local_mcp_reader(
     state: State<'_, AppState>,
     display_name: String,
 ) -> Result<McpReaderCredential, String> {
+    if mind_place_integration::clients::is_reserved_hosted_tunnel_name(&display_name) {
+        return Err("MP_MCP_CLIENT:This display name is reserved for the hosted tunnel".to_owned());
+    }
     let lease = begin_unlocked(&state)?;
     with_owner_authority(&state, lease, move |authority, security| {
         let issued = ClientAuthority::new(authority, security)
