@@ -2996,7 +2996,10 @@ impl StateStore {
         )?;
         state.write_incremental(&tx)?;
         // `foreign_keys=ON` makes every curated FK immediate, so the incremental
-        // write cannot leave a dangling reference. The full-database
+        // write cannot leave a dangling reference. This relies on the pragma set
+        // in `StateStore::connection` (the only writer connection) and on no
+        // curated FK being declared DEFERRABLE; if either changes, restore the
+        // unconditional check. The full-database
         // `foreign_key_check` is O(store) and therefore only runs in debug/test
         // builds here; `rebuild_curated_store` and `verify_curated_integrity`
         // always run it.

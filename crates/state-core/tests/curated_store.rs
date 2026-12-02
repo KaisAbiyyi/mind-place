@@ -1429,3 +1429,106 @@ fn markdown_export_neutralizes_links_images_code_and_headings_in_model_text() {
     assert!(!md.contains("> ## "), "quoted heading injected:\n{md}");
     assert!(md.contains("\\[link\\]"));
 }
+
+#[test]
+fn publish_rechecks_topic_scope_for_ops_staged_by_an_older_build() {
+    let (_dir, db, topic_id, s1, _) = fixture();
+    let other = db
+        .create_topic(&NewTopic {
+            id: "topic:other",
+            slug: "other",
+            name: "Other",
+            parent_topic_id: None,
+            is_project: false,
+            work_status: None,
+            description: None,
+        })
+        .unwrap();
+    stage_and_publish(
+        &db,
+        &other.id,
+        "gen:other",
+        &[fact("other/fact/old", "Old", &s1, vec![])],
+    )
+    .unwrap();
+
+    // Stage a legitimate op through the API, then plant a cross-topic
+    // `supersede` row in the immutable op log the way a build without the
+    // scope rule would have recorded it (the API now refuses to append it).
+    let gen = db
+        .create_staged_generation(&NewCurationGeneration {
+            id: "gen:legacy",
+            topic_id: &topic_id,
+            run_id: "run:legacy",
+            profile: CurationProfile::Detailed,
+            asserted_by: AssertionSource::User,
+            model_id: None,
+            base_generation_id: None,
+        })
+        .unwrap();
+    db.append_staged_ops(
+        &gen.id,
+        "shard-00",
+        &[fact("sibambo/fact/new", "New", &s1, vec![])],
+    )
+    .unwrap();
+    let evidence = span(&s1, 2, 0, 10, None);
+    let planted = CnfRecord::Supersede {
+        key: "sibambo/fact/newer".into(),
+        kind: CuratedNodeKind::Fact,
+        supersedes: "other/fact/old".into(),
+        title: "Newer".into(),
+        summary: "Planted cross-topic supersede".into(),
+        body: None,
+        attrs: BTreeMap::new(),
+        aliases: vec![],
+        evidence: vec![evidence.clone()],
+        confidence: None,
+        base_rev: 0,
+    };
+    let payload = serde_json::to_string(&planted).unwrap();
+    let sha = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let raw = Connection::open(db.path()).unwrap();
+    raw.execute(
+        "INSERT INTO curated_op_log (
+           generation_id,shard_id,seq,op,target_key,kind,rel,to_key,supersedes_key,
+           base_rev,payload_json,record_sha256,recorded_at_ms
+         ) VALUES ('gen:legacy','shard-00',2,'supersede','sibambo/fact/newer','fact',
+                   NULL,NULL,'other/fact/old',0,?1,?2,4102444800000)",
+        rusqlite::params![payload, sha],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO curated_op_evidence_spans (
+           generation_id,shard_id,seq,ordinal,source_ref,msg_index,span_start,span_end,
+           span_sha,quote
+         ) VALUES ('gen:legacy','shard-00',2,0,?1,?2,?3,?4,?5,NULL)",
+        rusqlite::params![
+            evidence.src,
+            evidence.msg,
+            evidence.span[0],
+            evidence.span[1],
+            evidence.sha
+        ],
+    )
+    .unwrap();
+    drop(raw);
+
+    assert!(matches!(
+        db.publish_generation(&gen.id),
+        Err(StateError::InvalidValue)
+    ));
+    // Nothing was published and the foreign node is untouched.
+    assert_eq!(
+        db.get_generation(&gen.id).unwrap().unwrap().status,
+        GenerationStatus::Staged
+    );
+    assert!(db.get_curated_node("sibambo/fact/new").unwrap().is_none());
+    assert_eq!(
+        db.get_curated_node("other/fact/old")
+            .unwrap()
+            .unwrap()
+            .status,
+        CuratedNodeStatus::Active
+    );
+}
