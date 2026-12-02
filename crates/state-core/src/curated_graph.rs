@@ -227,6 +227,8 @@ pub struct StagedGenerationReview {
     pub counts: ReviewCounts,
     pub conflict_count: usize,
     pub exception_total: usize,
+    /// Items hidden because they cite a source the owner asked Mind Place to forget.
+    pub withheld: usize,
     pub exceptions: Vec<ReviewItem>,
     pub exceptions_truncated: bool,
     pub sample: Vec<ReviewItem>,
@@ -723,6 +725,7 @@ impl StateStore {
     /// sample, so memory is bounded regardless of how large the run was.
     pub fn review_staged_generation(&self, generation_id: &str) -> Result<StagedGenerationReview> {
         valid_id(generation_id)?;
+        let redacted = redaction_json(self)?;
         let db = self.read_connection()?;
         let header = db
             .query_row(
@@ -783,16 +786,21 @@ impl StateStore {
              WHERE generation_id = ?1 AND shard_id = ?2 AND seq = ?3",
         )?;
         let mut stmt = db.prepare(
-            "SELECT shard_id, seq, op, target_key, to_key, base_rev, payload_json
-             FROM curated_op_log WHERE generation_id = ?1
-             ORDER BY (shard_id = 'reconcile'), shard_id, seq",
+            "SELECT o.shard_id, o.seq, o.op, o.target_key, o.to_key, o.base_rev, o.payload_json,
+                    EXISTS(SELECT 1 FROM curated_op_evidence_spans e
+                           WHERE e.generation_id = o.generation_id AND e.shard_id = o.shard_id
+                             AND e.seq = o.seq
+                             AND e.source_ref IN (SELECT value FROM json_each(?2)))
+             FROM curated_op_log o WHERE o.generation_id = ?1
+             ORDER BY (o.shard_id = 'reconcile'), o.shard_id, o.seq",
         )?;
-        let mut rows = stmt.query([generation_id])?;
+        let mut rows = stmt.query(params![generation_id, redacted])?;
 
         let mut counts = ReviewCounts::default();
         let mut total = 0usize;
         let mut conflict_count = 0usize;
         let mut exception_total = 0usize;
+        let mut withheld = 0usize;
         let mut exceptions: Vec<ReviewItem> = Vec::new();
         // (score, shard, seq) of the lowest-scoring non-exception ops.
         let mut sample_picks: Vec<(u64, String, i64)> = Vec::new();
@@ -805,7 +813,13 @@ impl StateStore {
             let to_key: Option<String> = row.get(4)?;
             let base_rev: i64 = row.get(5)?;
             let payload: String = row.get(6)?;
+            let cites_redacted: bool = row.get::<_, i64>(7)? != 0;
             total += 1;
+            if cites_redacted {
+                // Never describe, count or sample what leans on a forgotten source.
+                withheld += 1;
+                continue;
+            }
 
             let change = match op.as_str() {
                 "upsert" => ReviewChange::New, // refined below
@@ -874,6 +888,7 @@ impl StateStore {
                         .query_row(params![generation_id, shard, seq], |r| r.get(0))?;
                     exceptions.push(build_item(
                         &db,
+                        &redacted,
                         generation_id,
                         &shard,
                         seq,
@@ -928,6 +943,7 @@ impl StateStore {
             };
             sample.push(build_item(
                 &db,
+                &redacted,
                 generation_id,
                 shard,
                 *seq,
@@ -952,10 +968,11 @@ impl StateStore {
             counts,
             conflict_count,
             exception_total,
+            withheld,
             exceptions_truncated: exception_total > exceptions.len(),
             exceptions,
             sample,
-            can_publish: total > 0 && conflict_count == 0,
+            can_publish: total > 0 && conflict_count == 0 && withheld == 0,
         })
     }
 }
@@ -970,13 +987,22 @@ fn any_visible_node(db: &Connection, redacted: &str) -> Result<bool> {
 
 /// Best human title for a CNF key: this generation's own record first, then the
 /// accepted node, then the last key segment with dashes turned into spaces.
-fn title_for_key(db: &Connection, generation_id: &str, key: &str) -> Result<String> {
+fn title_for_key(
+    db: &Connection,
+    redacted: &str,
+    generation_id: &str,
+    key: &str,
+) -> Result<String> {
     let staged: Option<String> = db
         .query_row(
-            "SELECT payload_json FROM curated_op_log
-             WHERE generation_id = ?1 AND target_key = ?2 AND op IN ('upsert','supersede')
-             ORDER BY seq LIMIT 1",
-            params![generation_id, key],
+            "SELECT o.payload_json FROM curated_op_log o
+             WHERE o.generation_id = ?1 AND o.target_key = ?2 AND o.op IN ('upsert','supersede')
+               AND NOT EXISTS(SELECT 1 FROM curated_op_evidence_spans e
+                              WHERE e.generation_id = o.generation_id AND e.shard_id = o.shard_id
+                                AND e.seq = o.seq
+                                AND e.source_ref IN (SELECT value FROM json_each(?3)))
+             ORDER BY o.seq LIMIT 1",
+            params![generation_id, key, redacted],
             |r| r.get(0),
         )
         .optional()?;
@@ -987,12 +1013,12 @@ fn title_for_key(db: &Connection, generation_id: &str, key: &str) -> Result<Stri
             return Ok(title.to_owned());
         }
     }
+    let accepted_sql = format!(
+        "SELECT n.title FROM curated_nodes n WHERE n.canonical_key = ?1 AND {}",
+        node_visible_clause(2)
+    );
     let accepted: Option<String> = db
-        .query_row(
-            "SELECT title FROM curated_nodes WHERE canonical_key = ?1",
-            [key],
-            |r| r.get(0),
-        )
+        .query_row(&accepted_sql, params![key, redacted], |r| r.get(0))
         .optional()?;
     if let Some(title) = accepted {
         return Ok(title);
@@ -1003,6 +1029,7 @@ fn title_for_key(db: &Connection, generation_id: &str, key: &str) -> Result<Stri
 #[allow(clippy::too_many_arguments)]
 fn build_item(
     db: &Connection,
+    redacted: &str,
     generation_id: &str,
     shard: &str,
     seq: i64,
@@ -1016,7 +1043,7 @@ fn build_item(
     let is_link = matches!(change, ReviewChange::Linked | ReviewChange::Unlinked);
     let title = match value.get("title").and_then(serde_json::Value::as_str) {
         Some(title) if !is_link => title.to_owned(),
-        _ => title_for_key(db, generation_id, target_key)?,
+        _ => title_for_key(db, redacted, generation_id, target_key)?,
     };
     let kind = value
         .get("kind")
@@ -1031,7 +1058,7 @@ fn build_item(
         .transpose()
         .map_err(|_| StateError::Corrupt)?;
     let other_title = match (is_link, to_key) {
-        (true, Some(to)) => Some(title_for_key(db, generation_id, to)?),
+        (true, Some(to)) => Some(title_for_key(db, redacted, generation_id, to)?),
         _ => None,
     };
     Ok(ReviewItem {

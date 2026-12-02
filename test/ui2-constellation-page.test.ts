@@ -1,0 +1,552 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { JSDOM } from "jsdom";
+import type { Invoke } from "../src/reader.js";
+import { createConstellationPage } from "../src/ui2/constellation/page.js";
+import { layoutNodes, MAP_HEIGHT, MAP_WIDTH } from "../src/ui2/constellation/layout.js";
+import { asGraph, type ConstellationGraph, type NodeDetail, type StagedReview, type StagedSummary } from "../src/ui2/constellation/types.js";
+import { createI18nController } from "../src/ui2/i18n/index.js";
+import { mountUi2Shell } from "../src/ui2/shell/shell.js";
+import { createUi2Pages } from "../src/ui2/shell/pages.js";
+
+const SRC = `src:v1:${"a".repeat(64)}`;
+const HASH = `b3:${"c".repeat(64)}`;
+
+function graphFixture(overrides: Partial<ConstellationGraph> = {}): ConstellationGraph {
+  return {
+    topics: [
+      { slug: "sibambo", name: "Sibambo", is_project: true, node_count: 2 },
+      { slug: "garden", name: "Home Garden", is_project: false, node_count: 1 },
+    ],
+    topics_truncated: false,
+    nodes: [
+      { key: "sibambo/decision/rust-port", topic_slug: "sibambo", topic_name: "Sibambo", kind: "decision", title: "Port to Rust", summary: "Chosen over patching.", status: "active", degree: 2 },
+      { key: "sibambo/decision/patch-ruby", topic_slug: "sibambo", topic_name: "Sibambo", kind: "decision", title: "Patch the Ruby plugin", summary: "Earlier plan.", status: "superseded", degree: 1 },
+      { key: "garden/fact/tomatoes", topic_slug: "garden", topic_name: "Home Garden", kind: "fact", title: "Tomatoes need sun", summary: "Six hours a day.", status: "active", degree: 0 },
+    ],
+    edges: [{ from_key: "sibambo/decision/rust-port", rel: "supersedes", to_key: "sibambo/decision/patch-ruby" }],
+    truncated: false,
+    store_empty: false,
+    ...overrides,
+  };
+}
+
+function detailFixture(key: string): NodeDetail {
+  if (key === "sibambo/decision/patch-ruby") {
+    return {
+      key, topic_slug: "sibambo", topic_name: "Sibambo", kind: "decision", title: "Patch the Ruby plugin", summary: "Earlier plan.", body: null,
+      aliases: [], status: "superseded", asserted_by: "model",
+      supersedes: null, superseded_by: { key: "sibambo/decision/rust-port", title: "Port to Rust", status: "active" },
+      relations: [], relations_truncated: false,
+      revisions: [{ rev: 1, op: "upsert", summary: "Earlier plan.", recorded_at_ms: 1_700_000_000_000, asserted_by: "model", is_current: true }],
+      evidence: { source_count: 1, passage_count: 1, quotes: [] }, updated_at_ms: 1_700_000_000_000, current_rev: 1, model_id: "claude-haiku-5.5",
+    };
+  }
+  return {
+    key, topic_slug: "sibambo", topic_name: "Sibambo", kind: "decision", title: "Port to Rust", summary: "Chosen over patching.", body: "Longer explanation.",
+    aliases: ["rust rewrite"], status: "active", asserted_by: "model",
+    supersedes: { key: "sibambo/decision/patch-ruby", title: "Patch the Ruby plugin", status: "superseded" }, superseded_by: null,
+    relations: [{ rel: "about", outgoing: true, other: { key: "garden/fact/tomatoes", title: "Tomatoes need sun", status: "active" } }],
+    relations_truncated: false,
+    revisions: [
+      { rev: 2, op: "patch", summary: "Chosen over patching.", recorded_at_ms: 1_700_100_000_000, asserted_by: "model", is_current: true },
+      { rev: 1, op: "upsert", summary: "Draft.", recorded_at_ms: 1_700_000_000_000, asserted_by: "model", is_current: false },
+    ],
+    evidence: { source_count: 2, passage_count: 3, quotes: ["we should port it"] }, updated_at_ms: 1_700_100_000_000, current_rev: 2, model_id: "claude-haiku-5.5",
+  };
+}
+
+const STAGED: StagedSummary[] = [
+  { generation_id: "gen:one", topic_slug: "sibambo", topic_name: "Sibambo", asserted_by: "model", created_at_ms: 1_700_200_000_000, item_count: 6 },
+];
+
+function reviewFixture(overrides: Partial<StagedReview> = {}): StagedReview {
+  return {
+    generation_id: "gen:one", topic_slug: "sibambo", topic_name: "Sibambo", asserted_by: "model", created_at_ms: 1_700_200_000_000,
+    total: 6,
+    counts: { new: 3, changed: 1, replaced: 0, removed: 1, linked: 1, unlinked: 0 },
+    conflict_count: 0, exception_total: 2, withheld: 0,
+    exceptions: [
+      { item_ref: "shard-00:4", change: "removed", kind: null, title: "Old fact", summary: null, rel: null, other_title: null, evidence_count: 1, confidence: 0.9, reasons: ["risky"] },
+      { item_ref: "shard-00:5", change: "new", kind: "fact", title: "Shaky guess", summary: "Maybe.", rel: null, other_title: null, evidence_count: 2, confidence: 0.2, reasons: ["low_confidence"] },
+    ],
+    exceptions_truncated: false,
+    sample: [
+      { item_ref: "shard-00:1", change: "new", kind: "concept", title: "Bill of materials", summary: "BOM.", rel: null, other_title: null, evidence_count: 1, confidence: 0.9, reasons: [] },
+      { item_ref: "shard-00:3", change: "linked", kind: null, title: "Port to Rust", summary: null, rel: "about", other_title: "Bill of materials", evidence_count: 1, confidence: 0.8, reasons: [] },
+    ],
+    can_publish: true,
+    ...overrides,
+  };
+}
+
+interface RigOptions {
+  graph?: unknown | ((args: Record<string, unknown>) => unknown | Promise<unknown>);
+  staged?: StagedSummary[] | "fail";
+  review?: StagedReview;
+  failNode?: boolean;
+  goneNode?: boolean;
+  decision?: "ok" | "fail";
+  clipboard?: "ok" | "missing" | "reject";
+  locale?: "en" | "id";
+}
+
+function rig(options: RigOptions = {}) {
+  const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { pretendToBeVisual: true });
+  const doc = dom.window.document;
+  Object.assign(globalThis, { document: doc, window: dom.window });
+  const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+  const invoke: Invoke = async <T>(command: string, args: Record<string, unknown> = {}) => {
+    calls.push({ command, args });
+    switch (command) {
+      case "read_constellation": {
+        const source = options.graph === undefined ? graphFixture() : options.graph;
+        const value = typeof source === "function" ? await (source as (a: Record<string, unknown>) => unknown)(args) : source;
+        if (value instanceof Error) throw value;
+        return value as T;
+      }
+      case "read_constellation_node":
+        if (options.failNode) throw new Error("MP_X");
+        if (options.goneNode) return null as T;
+        return detailFixture(String(args.key)) as T;
+      case "list_staged_generations":
+        if (options.staged === "fail") throw new Error("MP_X");
+        return (options.staged ?? []) as T;
+      case "review_staged_generation":
+        return (options.review ?? reviewFixture()) as T;
+      case "publish_staged_generation":
+      case "reject_staged_generation":
+        if (options.decision === "fail") throw new Error("MP_X");
+        return (command === "publish_staged_generation" ? { items_applied: 6 } : undefined) as T;
+      default:
+        throw new Error(`unexpected ${command}`);
+    }
+  };
+  const i18n = createI18nController({ initialLocale: options.locale ?? "en", storage: { getItem: () => null, setItem: () => {} } });
+  const written: string[] = [];
+  const page = createConstellationPage({
+    doc,
+    i18n,
+    invoke,
+    findDelayMs: 0,
+    ...(options.clipboard === "missing"
+      ? {}
+      : {
+          clipboard: {
+            writeText: async (value: string) => {
+              if (options.clipboard === "reject") throw new Error("NotAllowedError");
+              written.push(value);
+            },
+          },
+        }),
+  });
+  doc.getElementById("root")!.append(page.element);
+  const settle = async () => {
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  const button = (label: string) =>
+    [...page.element.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label);
+  const nodeButton = (title: string) =>
+    [...page.element.querySelectorAll<SVGGElement>(".ui2-constellation-node")].find((n) => n.textContent?.startsWith(title));
+  return { dom, doc, page, calls, i18n, settle, button, nodeButton, written };
+}
+
+test("map shows curated items, links and replaced items without any technical identifiers", async () => {
+  const r = rig();
+  await r.settle();
+  assert.equal(r.page.element.querySelectorAll(".ui2-constellation-node").length, 3);
+  assert.equal(r.page.element.querySelectorAll(".ui2-constellation-edge").length, 1);
+  assert.equal(r.page.element.querySelectorAll(".ui2-constellation-node-replaced").length, 1);
+  const names = [...r.page.element.querySelectorAll(".ui2-constellation-node")].map((n) => n.getAttribute("aria-label"));
+  assert.ok(names.includes("Port to Rust. Decision"));
+  assert.ok(names.includes("Patch the Ruby plugin. Decision. Replaced"));
+  const html = r.doc.body.innerHTML;
+  assert.doesNotMatch(html, /sibambo\/decision|src:v1:|b3:|sha256|gen:one|rust-port/);
+  assert.match(r.page.element.textContent ?? "", /Larger circles have more links/);
+  assert.deepEqual(r.calls[0], { command: "read_constellation", args: { topic: null, find: null } });
+});
+
+test("list view shows the same items as the accessible alternative", async () => {
+  const r = rig();
+  await r.settle();
+  r.page.element.querySelector<HTMLButtonElement>('[data-ui2-seg-value="list"]')!.click();
+  const rows = [...r.page.element.querySelectorAll(".ui2-list-row")];
+  assert.equal(rows.length, 3);
+  assert.match(rows[0]!.textContent ?? "", /Port to Rust/);
+  assert.match(rows[0]!.textContent ?? "", /Decision · Sibambo/);
+  assert.match(rows[1]!.textContent ?? "", /Replaced/);
+  assert.equal(r.page.element.querySelector("svg.ui2-constellation-svg"), null);
+});
+
+test("empty store, no match, failed and malformed answers all have honest states", async () => {
+  const empty = rig({ graph: graphFixture({ store_empty: true, nodes: [], edges: [], topics: [] }) });
+  await empty.settle();
+  assert.match(empty.page.element.textContent ?? "", /Your map is empty/);
+  assert.match(empty.page.element.textContent ?? "", /Items appear here after an AI app writes notes/);
+  empty.button("Go to Memory")!.click();
+  assert.equal(empty.dom.window.location.hash, "#ui2=%2Fmemory");
+
+  const failing = rig({ graph: new Error("MP_X") });
+  await failing.settle();
+  assert.match(failing.page.element.textContent ?? "", /Could not load this view/);
+  assert.equal(failing.page.element.querySelector(".ui2-constellation-svg"), null, "never an empty map for an error");
+  assert.ok(failing.button("Retry"));
+
+  const malformed = rig({ graph: { nodes: "nope" } });
+  await malformed.settle();
+  assert.match(malformed.page.element.textContent ?? "", /Could not load this view/);
+});
+
+test("asGraph drops malformed rows and edges that point nowhere", () => {
+  const graph = asGraph({
+    ...graphFixture(),
+    nodes: [...graphFixture().nodes, { key: 5 }, { key: "x", title: "Bad kind", kind: "weird", status: "active" }],
+    edges: [...graphFixture().edges, { from_key: "ghost", rel: "about", to_key: "garden/fact/tomatoes" }, { from_key: "a", rel: "owns", to_key: "b" }],
+  });
+  assert.equal(graph?.nodes.length, 3);
+  assert.equal(graph?.edges.length, 1);
+  assert.equal(asGraph(null), null);
+});
+
+test("opening an item shows where it came from, what replaced it and related items; technical details stay collapsed", async () => {
+  const r = rig();
+  await r.settle();
+  r.nodeButton("Port to Rust")!.dispatchEvent(new r.dom.window.MouseEvent("click", { bubbles: true }));
+  await r.settle();
+  const aside = r.page.element.querySelector<HTMLElement>(".ui2-constellation-aside")!;
+  assert.equal(aside.hidden, false);
+  const text = aside.textContent ?? "";
+  assert.match(text, /Port to Rust/);
+  assert.match(text, /Chosen over patching\./);
+  assert.match(text, /In Sibambo/);
+  assert.match(text, /Based on 2 chats/);
+  assert.match(text, /Written by an AI app/);
+  assert.match(text, /Replaces/);
+  assert.match(text, /Patch the Ruby plugin/);
+  assert.match(text, /About/);
+  assert.match(text, /Tomatoes need sun/);
+  assert.match(text, /we should port it/);
+  assert.match(text, /Earlier versions/);
+  const tech = aside.querySelector<HTMLDetailsElement>("[data-ui2-technical-details]")!;
+  assert.equal(tech.open, false);
+  assert.match(tech.textContent ?? "", /sibambo\/decision\/rust-port/);
+  assert.match(tech.textContent ?? "", /claude-haiku-5\.5/);
+  // The default (visible) text never shows the reference, the model or a revision number.
+  const visible = aside.cloneNode(true) as HTMLElement;
+  visible.querySelectorAll("details").forEach((d) => d.remove());
+  assert.doesNotMatch(visible.textContent ?? "", /rust-port|claude-haiku|Version number/);
+  assert.equal(r.nodeButton("Port to Rust")!.getAttribute("aria-pressed"), "true");
+  assert.deepEqual(r.calls.at(-1), { command: "read_constellation_node", args: { key: "sibambo/decision/rust-port" } });
+});
+
+test("a related or replaced item opens in the same aside, and closing returns focus to the map", async () => {
+  const r = rig();
+  await r.settle();
+  const opener = r.nodeButton("Port to Rust")!;
+  opener.dispatchEvent(new r.dom.window.MouseEvent("click", { bubbles: true }));
+  await r.settle();
+  const aside = r.page.element.querySelector<HTMLElement>(".ui2-constellation-aside")!;
+  const replaced = [...aside.querySelectorAll<HTMLButtonElement>("button.ui2-list-row")].find((b) => b.textContent?.includes("Patch the Ruby plugin"))!;
+  replaced.click();
+  await r.settle();
+  assert.match(aside.textContent ?? "", /Replaced by/);
+  assert.match(aside.textContent ?? "", /Port to Rust/);
+  assert.equal(r.nodeButton("Patch the Ruby plugin")!.getAttribute("aria-pressed"), "true");
+  assert.equal(r.nodeButton("Port to Rust")!.getAttribute("aria-pressed"), "false");
+  aside.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click();
+  assert.equal(aside.hidden, true);
+  assert.equal(r.nodeButton("Patch the Ruby plugin")!.getAttribute("aria-pressed"), "false");
+});
+
+test("Enter on a focused map item opens it; a missing or failing item says so and can retry", async () => {
+  const r = rig();
+  await r.settle();
+  r.nodeButton("Tomatoes need sun")!.dispatchEvent(new r.dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await r.settle();
+  assert.match(r.page.element.querySelector(".ui2-constellation-aside")!.textContent ?? "", /Port to Rust|Tomatoes/);
+
+  const gone = rig({ goneNode: true });
+  await gone.settle();
+  gone.nodeButton("Port to Rust")!.dispatchEvent(new gone.dom.window.MouseEvent("click", { bubbles: true }));
+  await gone.settle();
+  assert.match(gone.page.element.textContent ?? "", /This item is no longer available\./);
+
+  const failing = rig({ failNode: true });
+  await failing.settle();
+  failing.nodeButton("Port to Rust")!.dispatchEvent(new failing.dom.window.MouseEvent("click", { bubbles: true }));
+  await failing.settle();
+  assert.match(failing.page.element.querySelector(".ui2-constellation-aside")!.textContent ?? "", /Could not load this view/);
+});
+
+test("refresh this item copies a plain request and never changes anything itself", async () => {
+  const r = rig();
+  await r.settle();
+  r.nodeButton("Port to Rust")!.dispatchEvent(new r.dom.window.MouseEvent("click", { bubbles: true }));
+  await r.settle();
+  r.button("Ask an AI app to refresh this")!.click();
+  await r.settle();
+  assert.equal(r.written.length, 1);
+  assert.match(r.written[0]!, /Please refresh the curated memory item/);
+  assert.match(r.written[0]!, /Port to Rust/);
+  assert.match(r.written[0]!, /Reference: sibambo\/decision\/rust-port/);
+  assert.match(r.page.element.textContent ?? "", /Request copied/);
+  assert.ok(r.calls.every((c) => !/publish|reject/.test(c.command)));
+
+  const none = rig({ clipboard: "missing" });
+  await none.settle();
+  none.nodeButton("Port to Rust")!.dispatchEvent(new none.dom.window.MouseEvent("click", { bubbles: true }));
+  await none.settle();
+  assert.equal(none.button("Ask an AI app to refresh this")!.disabled, true);
+  assert.match(none.page.element.textContent ?? "", /Copying is not available here\./);
+
+  const rejects = rig({ clipboard: "reject" });
+  await rejects.settle();
+  rejects.nodeButton("Port to Rust")!.dispatchEvent(new rejects.dom.window.MouseEvent("click", { bubbles: true }));
+  await rejects.settle();
+  rejects.button("Ask an AI app to refresh this")!.click();
+  await rejects.settle();
+  assert.match(rejects.page.element.textContent ?? "", /Copying is not available here\./);
+});
+
+test("find a topic and topic chips ask the backend and keep focus in the box", async () => {
+  const r = rig({
+    graph: (args: Record<string, unknown>) => {
+      if (args.find === "garden") {
+        return graphFixture({ nodes: graphFixture().nodes.slice(2), edges: [] });
+      }
+      if (args.find === "zzz") return graphFixture({ nodes: [], edges: [] });
+      if (args.topic === "sibambo") return graphFixture({ nodes: graphFixture().nodes.slice(0, 2) });
+      return graphFixture();
+    },
+  });
+  await r.settle();
+  const input = r.page.element.querySelector<HTMLInputElement>("input.ui2-input")!;
+  assert.equal(input.placeholder, "Type a topic name");
+  input.value = "garden";
+  input.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
+  await r.settle();
+  assert.deepEqual(r.calls.at(-1), { command: "read_constellation", args: { topic: null, find: "garden" } });
+  assert.equal(r.page.element.querySelectorAll(".ui2-constellation-node").length, 1);
+  assert.equal(r.doc.activeElement, r.page.element.querySelector("input.ui2-input"), "typing is not interrupted");
+
+  const again = r.page.element.querySelector<HTMLInputElement>("input.ui2-input")!;
+  again.value = "zzz";
+  again.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
+  await r.settle();
+  assert.match(r.page.element.textContent ?? "", /No topic matches “zzz”/);
+
+  r.page.element.querySelector<HTMLButtonElement>('[data-ui2-chip="sibambo"]')!.click();
+  await r.settle();
+  assert.deepEqual(r.calls.at(-1), { command: "read_constellation", args: { topic: "sibambo", find: null } });
+  assert.equal(r.page.element.querySelectorAll(".ui2-constellation-node").length, 2);
+  assert.equal(r.page.element.querySelector<HTMLInputElement>("input.ui2-input")!.value, "");
+});
+
+test("a slow older answer never replaces a newer one", async () => {
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => { release = resolve; });
+  const r = rig({
+    graph: async (args: Record<string, unknown>) => {
+      if (args.find === "old") {
+        await slow;
+        return graphFixture({ nodes: graphFixture().nodes.slice(0, 1), edges: [] });
+      }
+      return graphFixture();
+    },
+  });
+  await r.settle();
+  const input = r.page.element.querySelector<HTMLInputElement>("input.ui2-input")!;
+  input.value = "old";
+  input.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
+  await r.settle();
+  const second = r.page.element.querySelector<HTMLInputElement>("input.ui2-input");
+  if (second) {
+    second.value = "";
+    second.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
+  }
+  await r.settle();
+  release();
+  await r.settle();
+  assert.equal(r.page.element.querySelectorAll(".ui2-constellation-node").length, 3);
+});
+
+test("language switch repaints in place and keeps the open item", async () => {
+  const r = rig();
+  await r.settle();
+  r.nodeButton("Port to Rust")!.dispatchEvent(new r.dom.window.MouseEvent("click", { bubbles: true }));
+  await r.settle();
+  r.i18n.setLocale("id");
+  await r.settle();
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /Cari topik/);
+  assert.match(text, /Tentang item ini/);
+  assert.match(text, /Berdasarkan 2 obrolan/);
+  assert.match(text, /Detail teknis/);
+  assert.match(text, /Port to Rust/, "AI-written item text is shown as written");
+  assert.equal(r.nodeButton("Port to Rust")!.getAttribute("aria-pressed"), "true");
+  r.i18n.setLocale("en");
+  assert.match(r.page.element.textContent ?? "", /Find a topic/);
+});
+
+test("review banner appears only when something is staged and the map still works without the list", async () => {
+  const none = rig();
+  await none.settle();
+  assert.doesNotMatch(none.page.element.textContent ?? "", /suggested changes/);
+
+  const failing = rig({ staged: "fail" });
+  await failing.settle();
+  assert.doesNotMatch(failing.page.element.textContent ?? "", /suggested changes/);
+  assert.equal(failing.page.element.querySelectorAll(".ui2-constellation-node").length, 3);
+
+  const staged = rig({ staged: STAGED });
+  await staged.settle();
+  assert.match(staged.page.element.textContent ?? "", /An AI app suggested changes/);
+  assert.match(staged.page.element.textContent ?? "", /Nothing changes until you review and accept them\./);
+});
+
+test("review by exception: counts, decisions first, a small sample, then accept", async () => {
+  const r = rig({ staged: STAGED });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /Review suggested changes/);
+  assert.match(text, /Sibambo · suggested/);
+  assert.match(text, /New items/);
+  assert.match(text, /Needs your decision/);
+  assert.match(text, /Old fact/);
+  assert.match(text, /Replaces or removes something you already accepted/);
+  assert.match(text, /The AI app was not sure about this/);
+  assert.match(text, /A few picked at random/);
+  assert.match(text, /Bill of materials/);
+  assert.match(text, /Passages cited: 2/);
+  assert.doesNotMatch(r.doc.body.innerHTML, /gen:one|shard-00|src:v1:/);
+  assert.deepEqual(r.calls.find((c) => c.command === "review_staged_generation"), {
+    command: "review_staged_generation",
+    args: { generationId: "gen:one" },
+  });
+  r.button("Accept these changes")!.click();
+  await r.settle();
+  assert.ok(r.calls.some((c) => c.command === "publish_staged_generation" && c.args.generationId === "gen:one"));
+  assert.equal(r.page.element.querySelector(".ui2-constellation-svg") !== null, true, "back on the map after accepting");
+  assert.ok(r.calls.filter((c) => c.command === "read_constellation").length >= 2, "the map is read again");
+});
+
+test("conflicts block accepting; discard is an inline two-step and never touches chats", async () => {
+  const r = rig({
+    staged: STAGED,
+    review: reviewFixture({
+      can_publish: false,
+      conflict_count: 1,
+      exceptions: [
+        { item_ref: "shard-00:2", change: "changed", kind: "fact", title: "Stale edit", summary: null, rel: null, other_title: null, evidence_count: 1, confidence: 0.9, reasons: ["conflict"] },
+      ],
+    }),
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  assert.equal(r.button("Accept these changes")!.disabled, true);
+  assert.match(r.page.element.textContent ?? "", /Changed since the AI app read it/);
+  assert.match(r.page.element.textContent ?? "", /cannot be accepted as they are/);
+  assert.equal(r.calls.some((c) => c.command === "reject_staged_generation"), false);
+  r.button("Discard")!.click();
+  assert.match(r.page.element.textContent ?? "", /Discard these suggestions\? Your chats are not affected\./);
+  assert.equal(r.calls.some((c) => c.command === "reject_staged_generation"), false, "one click does nothing");
+  const confirm = [...r.page.element.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent === "Discard").at(-1)!;
+  confirm.click();
+  await r.settle();
+  assert.ok(r.calls.some((c) => c.command === "reject_staged_generation" && c.args.generationId === "gen:one"));
+});
+
+test("items that cite forgotten chats are reported as hidden and block accepting", async () => {
+  const r = rig({ staged: STAGED, review: reviewFixture({ withheld: 2, can_publish: false }) });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  assert.match(r.page.element.textContent ?? "", /Some items are hidden/);
+  assert.match(r.page.element.textContent ?? "", /chats you asked Mind Place to forget/);
+  assert.equal(r.button("Accept these changes")!.disabled, true);
+});
+
+test("a failed decision changes nothing on screen and says so; Back leaves without deciding", async () => {
+  const r = rig({ staged: STAGED, decision: "fail" });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  r.button("Accept these changes")!.click();
+  await r.settle();
+  assert.match(r.page.element.textContent ?? "", /Nothing was changed\. Try again\./);
+  assert.equal(r.page.element.querySelector(".ui2-constellation-svg"), null, "still on the review, nothing applied");
+  assert.equal(r.button("Accept these changes")!.disabled, false, "the owner can try again");
+  r.button("Back")!.click();
+  await r.settle();
+  assert.equal(r.page.element.querySelector(".ui2-constellation-svg") !== null, true);
+  assert.equal(r.calls.filter((c) => c.command === "reject_staged_generation").length, 0);
+});
+
+test("with several suggestions waiting the owner picks one first", async () => {
+  const two: StagedSummary[] = [
+    ...STAGED,
+    { generation_id: "gen:two", topic_slug: "garden", topic_name: "Home Garden", asserted_by: "model", created_at_ms: 1_700_300_000_000, item_count: 1 },
+  ];
+  const r = rig({ staged: two });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  assert.match(r.page.element.textContent ?? "", /Suggestions waiting for you/);
+  assert.match(r.page.element.textContent ?? "", /1 item/);
+  assert.match(r.page.element.textContent ?? "", /6 items/);
+  assert.equal(r.calls.some((c) => c.command === "review_staged_generation"), false, "nothing is read before choosing");
+});
+
+test("layout is deterministic, bounded and keeps every item inside the frame", () => {
+  const nodes = Array.from({ length: 120 }, (_, i) => ({
+    ...graphFixture().nodes[0]!,
+    key: `t${i % 5}/fact/n${i}`,
+    topic_slug: `t${i % 5}`,
+    degree: i % 7,
+  }));
+  const a = layoutNodes(nodes);
+  const b = layoutNodes(nodes);
+  assert.deepEqual([...a.entries()], [...b.entries()]);
+  assert.equal(a.size, 120);
+  for (const place of a.values()) {
+    assert.ok(place.x >= 0 && place.x <= MAP_WIDTH && place.y >= 0 && place.y <= MAP_HEIGHT);
+    assert.ok(place.r >= 10 && place.r <= 22);
+  }
+});
+
+test("destroying the page ignores late answers and leaves nothing behind", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const r = rig({ graph: async () => { await gate; return graphFixture(); } });
+  r.page.destroy();
+  release();
+  await r.settle();
+  assert.equal(r.doc.body.querySelector(".ui2-constellation-svg"), null);
+  assert.equal(r.doc.getElementById("root")!.children.length, 0);
+});
+
+test("the shell mounts the Constellation page for its destination and nothing else", async () => {
+  const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { pretendToBeVisual: true });
+  const doc = dom.window.document;
+  Object.assign(globalThis, { document: doc, window: dom.window });
+  const invoke: Invoke = async <T>(command: string) => {
+    if (command === "read_constellation") return graphFixture() as T;
+    if (command === "list_staged_generations") return [] as T;
+    throw new Error(`unexpected ${command}`);
+  };
+  const i18n = createI18nController({ initialLocale: "en", storage: { getItem: () => null, setItem: () => {} } });
+  const shell = mountUi2Shell(doc.getElementById("root")!, { onLock: () => {}, i18n, pages: createUi2Pages({ invoke }) });
+  shell.navigate("/constellation");
+  for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(doc.querySelectorAll(".ui2-constellation-node").length, 3);
+  assert.doesNotMatch(doc.body.textContent ?? "", /This section is not ready/);
+  shell.navigate("/memory");
+  assert.equal(doc.querySelectorAll(".ui2-constellation-node").length, 0, "leaving destroys the page");
+  shell.destroy();
+});
+
+void SRC;
+void HASH;

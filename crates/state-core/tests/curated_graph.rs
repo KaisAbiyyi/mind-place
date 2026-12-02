@@ -730,3 +730,143 @@ fn updating_one_node_leaves_other_nodes_and_the_digest_of_untouched_data_stable(
             .unwrap()
     );
 }
+
+#[test]
+fn review_withholds_items_that_cite_a_forgotten_source() {
+    let fx = fixture();
+    publish(
+        &fx.db,
+        "gen:base",
+        "topic:sibambo",
+        &[upsert(
+            "sibambo/fact/kept",
+            CuratedNodeKind::Fact,
+            "Kept fact",
+            &fx.s1,
+            0,
+        )],
+    );
+    generation(
+        &fx.db,
+        "gen:staged",
+        "topic:sibambo",
+        CurationProfile::Detailed,
+        &[
+            upsert(
+                "sibambo/fact/fine",
+                CuratedNodeKind::Fact,
+                "Fine item",
+                &fx.s1,
+                0,
+            ),
+            upsert(
+                "sibambo/fact/secret",
+                CuratedNodeKind::Fact,
+                "Secret item",
+                &fx.s2,
+                0,
+            ),
+            link(
+                "sibambo/fact/fine",
+                CuratedEdgeRel::Supports,
+                "sibambo/fact/secret",
+                &fx.s1,
+            ),
+        ],
+    );
+    let before = fx.db.review_staged_generation("gen:staged").unwrap();
+    assert_eq!(before.withheld, 0);
+    assert!(before.can_publish);
+
+    tombstone(&fx.path, &fx.s2);
+    let after = fx.db.review_staged_generation("gen:staged").unwrap();
+    assert_eq!(after.total, 3);
+    assert_eq!(after.withheld, 1);
+    assert!(!after.can_publish, "never accept what the owner cannot see");
+    assert_eq!(after.counts.new, 1);
+    let json = serde_json::to_string(&after).unwrap();
+    assert!(
+        !json.contains("Secret item"),
+        "withheld text never leaves the store"
+    );
+    // The link row names its other end without borrowing the withheld title.
+    let link_row = after
+        .sample
+        .iter()
+        .chain(after.exceptions.iter())
+        .find(|i| i.change == ReviewChange::Linked)
+        .expect("link row is listed");
+    assert_eq!(link_row.other_title.as_deref(), Some("secret"));
+}
+
+#[test]
+fn graph_read_stays_cheap_on_a_large_store_and_after_a_single_node_update() {
+    let fx = fixture();
+    let total = 2_000usize;
+    fx.db
+        .create_staged_generation(&NewCurationGeneration {
+            id: "gen:large",
+            topic_id: "topic:sibambo",
+            run_id: "run:large",
+            profile: CurationProfile::Brief,
+            asserted_by: AssertionSource::Model,
+            model_id: Some("claude-haiku-5.5"),
+            base_generation_id: None,
+        })
+        .unwrap();
+    let records: Vec<CnfRecord> = (0..total)
+        .map(|i| {
+            upsert(
+                &format!("sibambo/fact/item-{i:04}"),
+                CuratedNodeKind::Fact,
+                &format!("Item {i}"),
+                &fx.s1,
+                0,
+            )
+        })
+        .collect();
+    for chunk in records.chunks(200) {
+        fx.db
+            .append_staged_ops("gen:large", "shard-00", chunk)
+            .unwrap();
+    }
+    fx.db.publish_generation("gen:large").unwrap();
+
+    let time = |label: &str| {
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            let graph = fx
+                .db
+                .constellation_graph(&ConstellationQuery::default())
+                .unwrap();
+            assert_eq!(graph.nodes.len(), CONSTELLATION_MAX_NODES);
+            assert!(graph.truncated);
+        }
+        let per_read = started.elapsed() / 5;
+        eprintln!("{label}: {per_read:?} per graph read over {total} accepted nodes");
+        per_read
+    };
+    let before = time("before update");
+    publish(
+        &fx.db,
+        "gen:update",
+        "topic:sibambo",
+        &[upsert(
+            "sibambo/fact/item-0000",
+            CuratedNodeKind::Fact,
+            "Item zero, updated",
+            &fx.s1,
+            1,
+        )],
+    );
+    let after = time("after update");
+    // A graph read is a bounded projection of indexed tables, not a replay of the op log.
+    assert!(before < std::time::Duration::from_secs(2), "{before:?}");
+    assert!(after < std::time::Duration::from_secs(2), "{after:?}");
+    assert!(after < before * 4 + std::time::Duration::from_millis(100));
+    let graph = fx
+        .db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap();
+    assert_eq!(graph.topics[0].node_count, total);
+}
