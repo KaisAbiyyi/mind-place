@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 mod browser_registration;
+mod constellation_commands;
 mod document_refresh;
 mod forget_commands;
 mod hosted_tunnel;
@@ -1765,6 +1766,12 @@ fn main() {
             forget_commands::preview_source_forget,
             forget_commands::confirm_source_forget,
             forget_commands::get_source_forget_progress,
+            constellation_commands::read_constellation,
+            constellation_commands::read_constellation_node,
+            constellation_commands::list_staged_generations,
+            constellation_commands::review_staged_generation,
+            constellation_commands::publish_staged_generation,
+            constellation_commands::reject_staged_generation,
             import_commands::pick_import_source,
             import_commands::inspect_import_source,
             import_commands::start_import,

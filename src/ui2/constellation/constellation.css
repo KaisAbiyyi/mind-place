@@ -1,0 +1,108 @@
+/* MP-R1-WP07: layout and map drawing only. Tokens only; no new colours or sizes. */
+.ui2-constellation-layout {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+}
+
+/* The aside opens right under the map at every width: a map squeezed beside it
+   would shrink its labels below a readable size. */
+.ui2-constellation-aside {
+  max-width: none;
+}
+
+.ui2-constellation-aside-title {
+  margin: var(--s0);
+}
+
+.ui2-constellation-summary {
+  margin: var(--s0);
+  color: var(--fg);
+  font-size: var(--t-base);
+  line-height: 1.5;
+}
+
+.ui2-constellation-quote {
+  margin: var(--s0);
+  padding: var(--s2) var(--s3);
+  border-left: var(--ring-w) solid var(--line-strong);
+  background: var(--sunken);
+  border-radius: var(--r-sm);
+  color: var(--fg-2);
+  font-size: var(--t-sm);
+  overflow-wrap: anywhere;
+}
+
+.ui2-constellation-map {
+  width: 100%;
+  overflow: hidden;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+}
+
+.ui2-constellation-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  font-family: var(--font);
+}
+
+.ui2-constellation-edge {
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+  fill: none;
+}
+
+.ui2-constellation-edge-replaced {
+  stroke-dasharray: 4 4;
+}
+
+.ui2-constellation-node {
+  cursor: pointer;
+  outline: none;
+}
+
+.ui2-constellation-node circle {
+  fill: var(--surface);
+  stroke: var(--fg-2);
+  stroke-width: 2;
+}
+
+.ui2-constellation-label {
+  fill: var(--fg-2);
+  font-size: var(--t-xs);
+  pointer-events: none;
+  paint-order: stroke;
+  stroke: var(--sunken);
+  stroke-width: 4;
+  stroke-linejoin: round;
+}
+
+.ui2-constellation-label-active {
+  fill: var(--fg);
+  font-weight: var(--w-medium);
+}
+
+.ui2-constellation-node:hover circle {
+  fill: var(--sunken);
+  stroke: var(--fg);
+}
+
+.ui2-constellation-node:focus-visible circle {
+  stroke: var(--focus-ring);
+  stroke-width: 4;
+}
+
+.ui2-constellation-node[aria-pressed="true"] circle {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+.ui2-constellation-node-replaced circle {
+  stroke-dasharray: 4 3;
+  stroke: var(--fg-3);
+}
+
+.ui2-list-row[aria-pressed="true"] {
+  background: var(--sunken);
+}
