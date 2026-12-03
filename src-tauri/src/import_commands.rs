@@ -824,6 +824,33 @@ pub(crate) fn run_vault_import_with_ttl(
     cancel: &AtomicBool,
     ttl: Duration,
 ) -> Result<VaultImportReceipt, String> {
+    run_vault_import_inner(
+        vault,
+        index_write_gate,
+        gate,
+        lease,
+        credential,
+        request,
+        sink,
+        cancel,
+        ttl,
+        &|_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_vault_import_inner(
+    vault: &VaultCaptureStore,
+    index_write_gate: &Mutex<()>,
+    gate: &SecurityGate,
+    lease: UnlockLease,
+    credential: Zeroizing<Vec<u8>>,
+    request: StartRequest<'_>,
+    sink: &dyn Fn(ProgressEvent),
+    cancel: &AtomicBool,
+    ttl: Duration,
+    on_authorized: &dyn Fn(&str),
+) -> Result<VaultImportReceipt, String> {
     check_provider(request.provider)?;
     let path = check_path(request.path)?;
     gate.verify_owner_credential(credential.as_slice())
@@ -852,6 +879,7 @@ pub(crate) fn run_vault_import_with_ttl(
         gate,
         job_id: capability.job_id(),
     };
+    on_authorized(capability.job_id());
     let progress = CommandProgress {
         cancel,
         sink,
@@ -887,6 +915,33 @@ pub(crate) fn run_import_batch_with_ttl(
     sink: &dyn Fn(ProgressEvent),
     cancel: &AtomicBool,
     ttl: Duration,
+) -> Result<Vec<BatchPartResult>, String> {
+    run_import_batch_inner(
+        target,
+        gate,
+        lease,
+        credential,
+        provider,
+        parts,
+        sink,
+        cancel,
+        ttl,
+        &|_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_import_batch_inner(
+    target: &ImportTarget,
+    gate: &SecurityGate,
+    lease: UnlockLease,
+    credential: Zeroizing<String>,
+    provider: &str,
+    parts: &[ResolvedBatchPart],
+    sink: &dyn Fn(ProgressEvent),
+    cancel: &AtomicBool,
+    ttl: Duration,
+    on_authorized: &dyn Fn(&[&str]),
 ) -> Result<Vec<BatchPartResult>, String> {
     check_provider(provider)?;
     if parts.is_empty() {
@@ -947,6 +1002,8 @@ pub(crate) fn run_import_batch_with_ttl(
             job_id: cap.job_id(),
         })
         .collect();
+    let job_ids: Vec<&str> = capabilities.iter().map(|cap| cap.job_id()).collect();
+    on_authorized(&job_ids);
 
     let mut results = Vec::with_capacity(prepared.len());
     for (part, cap) in prepared.iter().zip(capabilities.iter()) {
@@ -2606,7 +2663,9 @@ mod tests {
         .unwrap();
         let s0 = grant_selection(&zip_exp_0, lease.epoch()).unwrap();
         let s1 = grant_selection(&zip_exp_1, lease.epoch()).unwrap();
-        let exp_batch = run_import_batch_with_ttl(
+        let exp_job_ids = Mutex::new(Vec::<String>::new());
+        let exp_revoked = AtomicBool::new(false);
+        let exp_batch = run_import_batch_inner(
             &target,
             &security,
             lease,
@@ -2628,14 +2687,23 @@ mod tests {
             ],
             &|event| {
                 if event.phase == "finishing" {
-                    std::thread::sleep(Duration::from_millis(300));
+                    for job_id in exp_job_ids.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                        security.revoke_import_job(job_id).unwrap();
+                    }
+                    exp_revoked.store(true, Ordering::Release);
                 }
             },
             &AtomicBool::new(false),
-            Duration::from_millis(150),
+            CAPABILITY_TTL,
+            &|job_ids| {
+                *exp_job_ids.lock().unwrap_or_else(|e| e.into_inner()) =
+                    job_ids.iter().map(|id| (*id).to_owned()).collect();
+            },
         )
         .unwrap();
+        assert!(exp_revoked.load(Ordering::Acquire));
         assert_eq!(exp_batch.len(), 2);
+        assert!(exp_batch[0].ok);
         assert!(!exp_batch[1].ok);
         assert!(exp_batch[1].needs_confirmation_again);
         assert!(exp_batch[1]
@@ -2657,7 +2725,9 @@ mod tests {
             mid_zip.to_str().unwrap(),
         )
         .unwrap();
-        let mid_err = run_vault_import_with_ttl(
+        let mid_job_id = Mutex::new(None::<String>);
+        let mid_revoked = AtomicBool::new(false);
+        let mid_err = run_vault_import_inner(
             &vault,
             &write_gate,
             &security,
@@ -2671,13 +2741,24 @@ mod tests {
             },
             &|event| {
                 if event.phase == "publishing" && event.done == 0 {
-                    std::thread::sleep(Duration::from_millis(250));
+                    if let Some(job_id) = mid_job_id
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_deref()
+                    {
+                        security.revoke_import_job(job_id).unwrap();
+                        mid_revoked.store(true, Ordering::Release);
+                    }
                 }
             },
             &AtomicBool::new(false),
-            Duration::from_millis(80),
+            CAPABILITY_TTL,
+            &|job_id| {
+                *mid_job_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(job_id.to_owned());
+            },
         )
         .unwrap_err();
+        assert!(mid_revoked.load(Ordering::Acquire));
         assert!(
             mid_err.starts_with("E_IMPORT_AUTH_EXPIRED"),
             "expected E_IMPORT_AUTH_EXPIRED, got {mid_err}"
