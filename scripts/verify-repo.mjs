@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { verifyUiRules } from './verify-ui-rules.mjs';
 import { guideDrift } from './mcp-local-read-setup.mjs';
+import { kitDrift } from './curation-kit.mjs';
 import { duplicateExampleNames } from './cargo-example-names.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -112,6 +113,10 @@ if (forbidden.length) throw new Error(`Repository contains generated or legacy t
 // MP-R1-WP02: the local read setup guides must match the single setup source.
 const staleGuides = guideDrift(root);
 if (staleGuides.length) throw new Error(`Setup guides out of date (${staleGuides.join(', ')}); run: node scripts/mcp-local-read-setup.mjs guides`);
+
+// MP-R1-WP06: the reference curation agent kit must match its single prompt source.
+const staleKit = kitDrift(root);
+if (staleKit.length) throw new Error(`Curation agent kit out of date (${staleKit.join(', ')}); run: node scripts/curation-kit.mjs kit render`);
 
 const uiRules = verifyUiRules({ rootDir: root });
 if (!uiRules.ok) {

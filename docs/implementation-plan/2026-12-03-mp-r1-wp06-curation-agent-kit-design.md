@@ -75,14 +75,22 @@ Local validation is a convenience, never a gate: the server re-checks everything
 ## 5. Per-generation quality score (deterministic)
 
 Inputs per generation: submitted records `S`, accepted `A`, local+server rejections `R` by reason, conflicts `C`,
-merges `M`, shards planned `P` and shards with a submit `W`, audit verdicts.
+duplicates `D` (see below), merges `M`, shards planned `P` and shards with a submit `W`, audit verdicts.
 
-- gate pass rate `g = A / S` · shard completion `w = W / P` · conflict rate `c = C / max(S,1)`
+- gate pass rate `g = A / (S − D)` · shard completion `w = W / P` · conflict rate `c = C / max(S − D, 1)`
 - audit support `a = (supported + 0.5·partial) / audited`; `a = 0` when nothing was audited but `A > 0`
 - **score = round(100 · (0.45·a + 0.30·g + 0.15·w + 0.10·(1 − c)))**
 - **recommendation:** `do_not_publish` if any `unsupported` verdict or `a < 0.6` or `A = 0`; else `review_closely` if
   `score < 80` or any `wrong_kind` or `w < 1`; else `ready_for_owner_review`. The owner still publishes; the score is
   advice, never authority (the record `confidence` is ignored for the same reason).
+
+A rejected draft lowers `g` but does not by itself change the recommendation: it never reached the generation.
+
+**Duplicates.** Two shards that find the same thing derive the same key. WP05 stages the first; the second `upsert`
+(declared `base_rev 0`) meets the staged overlay node at rev 1 and comes back as a pending conflict
+`stale_base_revision`. The helper reports these as `duplicates` (first shard's node kept), not as conflicts, and the
+score leaves them out of `g` and `c`. Their extra evidence is not appended: a `patch` would attach that evidence to a
+new revision only, which misstates provenance. A server-side evidence merge for same-run upserts is a follow-up.
 
 The score is printed in the run report. Storing it beside the staged generation (so the WP07 review screen can show
 it) needs a store field and is a follow-up, not done here.
@@ -102,7 +110,7 @@ needs the gap protocol.
 `docs/curation/agent-kit/` (checked for drift by `verify:repo`):
 
 - Claude Code: `.claude/skills/mind-place-curate/SKILL.md`, `.claude/agents/mind-place-curation-worker.md`
-  (`model: haiku`, tools `Bash, Read` only: no MCP tool, the helper does the talking).
+  (`model: haiku`, tool `Bash` only: no MCP tool, the helper does the talking).
 - Antigravity: `.agents/skills/mind-place-curate/SKILL.md`, `.agents/skills/mind-place-curate/WORKER.md`.
 
 `kit install <client> --dir <project>` writes them with the absolute helper path; it never overwrites, never writes a
@@ -131,4 +139,7 @@ the helper wraps `read` output in a banner.
 2. Quality score is reported, not stored with the generation (needs a store field; follow-up).
 3. Antigravity sub-agent mechanics (how a Neon session starts Flash workers) are not verifiable in CI; the skill falls
    back to processing assignments one by one in the same session. Confirm in the `L` gate.
-4. The whitespace-tolerant match only absorbs whitespace differences; a paraphrased quote is rejected (by design).
+4. The tolerant quote match only absorbs whitespace runs and typographic quotes/dashes (folded one to one); a
+   paraphrased quote is rejected (by design).
+5. Same-run duplicate upserts keep the first shard's node and drop the second shard's evidence (see §5); follow-up
+   needs a server change (evidence merge for same-run upserts, or multi-shard submit).
