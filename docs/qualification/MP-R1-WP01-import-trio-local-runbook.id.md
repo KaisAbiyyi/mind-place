@@ -23,21 +23,21 @@ Dijalankan oleh **owner** di **Windows x64** pada **ekspor asli**, ke arsip atau
 
 ## Sebelum mulai
 
-1. **Siapkan checkout / worktree khusus yang bersih** pada commit/PR yang hendak dikualifikasi dan catat SHA persisnya: `git rev-parse HEAD`. Jika memakai worktree khusus (misalnya `D:\projects\mind-place-l1-qual`), buat di luar folder sumber ekspor dan di luar folder run:
+1. **Siapkan checkout / worktree khusus yang bersih** pada commit/PR yang hendak dikualifikasi dan catat SHA persisnya: `git rev-parse HEAD`. Jika memakai worktree khusus (misalnya `D:\mind-place-l1-qual`), buat di luar `<FOLDER-EKSPOR-ASLI>` dan di luar folder run `D:\mp-import-l1\`:
    - `git fetch origin`
-   - `git worktree add --detach D:\projects\mind-place-l1-qual origin/integration/r1-curation` (atau `<exact-SHA>`)
+   - `git worktree add --detach D:\mind-place-l1-qual origin/integration/r1-curation` (atau `<exact-SHA>`)
    - Pastikan `git status` bersih dan jangan menambal kode di worktree lokal supaya uji lulus.
-2. **Ekspor asli (jika sudah siap di `D:\projects\archived chat`, pakai apa adanya):**
-   - **Jangan** edit, buka-lalu-zip-ulang, atau mengubah berkas ekspor asli.
-   - *(Jika perlu mengunduh ulang di masa depan)*:
+2. **Ekspor asli (pakai ekspor yang sudah disiapkan apa adanya):**
+   - **Jangan** edit, buka-lalu-zip-ulang, atau mengubah berkas ekspor asli di `<FOLDER-EKSPOR-ASLI>` (ganti `<FOLDER-EKSPOR-ASLI>` dengan jalur lokal di mesinmu).
+   - *(Referensi opsional bila perlu mengunduh ulang di masa depan)*:
      - ChatGPT: Settings → Data controls → Export data (`.zip` via email).
      - Gemini: Google Takeout → "My Activity", hanya Gemini Apps (`.zip`).
      - Claude.ai: Settings → Privacy → Export data (`.zip` via email). Sejak 2026 ekspor bisa datang **terpisah (split)**: `manifest-*.json` plus satu `.zip` per kategori dan part (`conversations-000.zip`, `projects-000.zip`, `memories-000.zip`, `frames-000.zip`, `claude_code_cloud-000.zip`, `light_metadata-000.zip`). Di CLI harness, jalankan sekali untuk tiap `conversations-NNN.zip` dan sekali untuk tiap `projects-NNN.zip` (masing-masing ke direktori run baru); kategori lain bukan member impor. Catatan: di aplikasi desktop (`choose_members`), sumber berisi proyek saja (`projects-000.zip` atau `projects.json` saja) ditolak dengan `E_IMPORT_NO_MEMBERS`, sedangkan folder gabungan atau batch yang berisi obrolan berhasil. Ekspor memori Markdown (`claude-memory-*.zip`) bukan ekspor akun lengkap.
-3. **Taruh ekspor di luar repo dan di luar OneDrive** (misalnya sudah siap di `"D:\projects\archived chat"`, atau di `D:\mp-import-l1\exports\`). Pastikan folder sumber ekspor maupun folder run **bukan** folder OneDrive / *reparse point* (`(Get-Item "D:\projects\archived chat").Attributes` tidak mencantumkan `ReparsePoint`), dan buat folder induk run sementara lebih dulu (`New-Item -ItemType Directory -Force -Path D:\mp-import-l1`).
-   - **Catatan spasi pada nama folder:** jika folder sumber memiliki spasi seperti `"D:\projects\archived chat"`, selalu apit jalur dengan tanda kutip `"..."` pada setiap perintah PowerShell.
-   - Jangan meletakkan folder `run-*` di dalam `"D:\projects\archived chat"` atau di dalam repo atau di dalam folder data Mind Place asli.
+3. **Taruh ekspor di luar repo dan di luar OneDrive** di `<FOLDER-EKSPOR-ASLI>` (misalnya `D:\mp-import-l1\exports\`, atau folder lokal non-OneDrive lain milikmu). Pastikan `<FOLDER-EKSPOR-ASLI>` maupun folder run `D:\mp-import-l1` **bukan** folder OneDrive / *reparse point* (`(Get-Item "<FOLDER-EKSPOR-ASLI>").Attributes` tidak mencantumkan `ReparsePoint`), dan buat folder induk run sementara lebih dulu (`New-Item -ItemType Directory -Force -Path D:\mp-import-l1`).
+   - **Catatan spasi pada nama folder:** jika `<FOLDER-EKSPOR-ASLI>` mengandung spasi, selalu apit jalur dengan tanda kutip `"..."` pada setiap perintah PowerShell.
+   - Jangan meletakkan folder `run-*` di dalam `<FOLDER-EKSPOR-ASLI>`, di dalam repo, atau di dalam folder data Mind Place asli.
 4. **Pilih nama direktori run baru** untuk setiap eksekusi di dalam `D:\mp-import-l1\`, misalnya `D:\mp-import-l1\run-chatgpt-vault-1`. Harness menolak direktori yang tidak kosong, berada di dalam ekspor, atau berada di dalam direktori data Mind Place asli, dan akan gagal dengan `Os { code: 2, NotFound }` bila folder induk (`D:\mp-import-l1`) belum dibuat.
-5. **Windows Antivirus (opsional):** Jangan matikan antivirus secara global. Jika ingin mencegah *sharing violation* (`EBUSY`) atau perlambatan scan `.zip` besar, tambahkan **folder exclusion** sementara di Windows Security untuk `"D:\projects\archived chat"` dan `D:\mp-import-l1` (atau pause *Real-time protection* sebentar hanya selama run lalu hidupkan lagi segera setelah selesai), dan catat status AV di template bukti. Lihat tutorial lengkapnya di [`MP-IMPORT-L1-panduan-owner.id.md`](MP-IMPORT-L1-panduan-owner.id.md).
+5. **Windows Antivirus (hanya kondisional):** **Antivirus tidak dimatikan total dalam keadaan apa pun.** Jangan tambahkan pengecualian pada `<FOLDER-EKSPOR-ASLI>` (data pribadi asli) maupun folder `target` Rust. Hanya jika sebuah run gagal dengan *sharing violation* (`EBUSY` / `EACCES`), kamu boleh mengecualikan atau menjeda sebentar pemindaian pada **`D:\mp-import-l1`** saja, lalu mencabutnya kembali di akhir (cek dengan `Get-MpPreference`) dan mencatat status AV di template bukti. Lihat tutorialnya di [`MP-IMPORT-L1-panduan-owner.id.md`](MP-IMPORT-L1-panduan-owner.id.md).
 
 ---
 
@@ -53,33 +53,33 @@ cargo build --release -p mind-place-index --features sqlcipher-preview --example
 
 ### 2. Jalankan mode vault berurutan (`ChatGPT` → `Gemini` → `Claude` → `Folder ekstrak`)
 
-Ganti `<nama-file-...>` sesuai isi di `"D:\projects\archived chat"` milikmu:
+Ganti `<FOLDER-EKSPOR-ASLI>` dan `<nama-file-...>` sesuai lokasi serta nama berkas di mesinmu:
 
 ```powershell
-cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault chatgpt "D:\projects\archived chat\<nama-file-chatgpt>.zip" D:\mp-import-l1\run-chatgpt-vault-1
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault chatgpt "<FOLDER-EKSPOR-ASLI>\<nama-file-chatgpt>.zip" D:\mp-import-l1\run-chatgpt-vault-1
 ```
 
 ```powershell
-cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault gemini "D:\projects\archived chat\<nama-file-gemini>.zip" D:\mp-import-l1\run-gemini-vault-1
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault gemini "<FOLDER-EKSPOR-ASLI>\<nama-file-gemini>.zip" D:\mp-import-l1\run-gemini-vault-1
 ```
 
 Untuk **Claude gabungan** (satu `.zip`):
 
 ```powershell
-cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault claude "D:\projects\archived chat\<nama-file-claude>.zip" D:\mp-import-l1\run-claude-vault-1
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault claude "<FOLDER-EKSPOR-ASLI>\<nama-file-claude>.zip" D:\mp-import-l1\run-claude-vault-1
 ```
 
 Untuk **Claude split export** (jalankan terpisah untuk `conversations-NNN.zip` dan `projects-NNN.zip`, masing-masing ke folder `run-*` baru):
 
 ```powershell
-cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault claude "D:\projects\archived chat\conversations-000.zip" D:\mp-import-l1\run-claude-conv-vault-1
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault claude "<FOLDER-EKSPOR-ASLI>\conversations-000.zip" D:\mp-import-l1\run-claude-conv-vault-1
 ```
 
 ```powershell
-cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault claude "D:\projects\archived chat\projects-000.zip" D:\mp-import-l1\run-claude-proj-vault-1
+cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault claude "<FOLDER-EKSPOR-ASLI>\projects-000.zip" D:\mp-import-l1\run-claude-proj-vault-1
 ```
 
-Ulangi minimal **satu provider** dengan **folder hasil ekstrak** (ekstrak ke `D:\mp-import-l1\extracted-test\` agar `.zip` asli di `"D:\projects\archived chat"` tetap utuh) ke folder run baru untuk memastikan sumber folder berperilaku sama:
+Ulangi minimal **satu provider** dengan **folder hasil ekstrak** (ekstrak ke `D:\mp-import-l1\extracted-test\` agar `.zip` asli di `<FOLDER-EKSPOR-ASLI>` tetap utuh) ke folder run baru untuk memastikan sumber folder berperilaku sama:
 
 ```powershell
 cargo run --release -p mind-place-index --features sqlcipher-preview --example import_trio_local_vault -- --vault claude D:\mp-import-l1\extracted-test\claude D:\mp-import-l1\run-claude-folder-vault-1
@@ -94,15 +94,15 @@ cargo build --release -p mind-place-archive --example import_trio_local
 ```
 
 ```powershell
-cargo run --release -p mind-place-archive --example import_trio_local -- claude "D:\projects\archived chat\<nama-file-claude>.zip" D:\mp-import-l1\run-claude-legacy-1
+cargo run --release -p mind-place-archive --example import_trio_local -- claude "<FOLDER-EKSPOR-ASLI>\<nama-file-claude>.zip" D:\mp-import-l1\run-claude-legacy-1
 ```
 
 ```powershell
-cargo run --release -p mind-place-archive --example import_trio_local -- chatgpt "D:\projects\archived chat\<nama-file-chatgpt>.zip" D:\mp-import-l1\run-chatgpt-legacy-1
+cargo run --release -p mind-place-archive --example import_trio_local -- chatgpt "<FOLDER-EKSPOR-ASLI>\<nama-file-chatgpt>.zip" D:\mp-import-l1\run-chatgpt-legacy-1
 ```
 
 ```powershell
-cargo run --release -p mind-place-archive --example import_trio_local -- gemini "D:\projects\archived chat\<nama-file-gemini>.zip" D:\mp-import-l1\run-gemini-legacy-1
+cargo run --release -p mind-place-archive --example import_trio_local -- gemini "<FOLDER-EKSPOR-ASLI>\<nama-file-gemini>.zip" D:\mp-import-l1\run-gemini-legacy-1
 ```
 
 Setiap harness hanya mencetak angka, nama member ekspor (mis. `conversations.json`), kategori alasan/peringatan bebas konten, dan `RESULT=PASS`, `BLOCKED`, atau `FAIL`. Tidak pernah mencetak judul, teks pesan, pengidentifikasi pribadi, atau nama berkas lain.
@@ -137,12 +137,12 @@ Untuk pengujian UI app (`Archive > Import` dialog, picker `G6`, penolakan OneDri
 
 ## Laporkan kembali
 
-Isi [`MP-IMPORT-L1-template-bukti.md`](MP-IMPORT-L1-template-bukti.md) dan tempelkan **hanya** template tersebut (beserta baris kategori bebas-konten jika perlu). Jangan melampirkan ekspor asli, direktori run, judul obrolan, isi pesan, alamat email, atau nama berkas yang memuat identitas.
+Isi [`MP-IMPORT-L1-template-bukti.md`](MP-IMPORT-L1-template-bukti.md) dan tempelkan **hanya** template tersebut (beserta baris kategori bebas-konten jika perlu). Jangan melampirkan ekspor asli, direktori run, jalur pribadi, judul obrolan, isi pesan, alamat email, atau nama berkas yang memuat identitas.
 
 Jika ingin membagikan struktur berkas untuk debug bug parser, jalankan sanitizer terlebih dahulu dan periksa sendiri blok `RESIDUAL METADATA` di layar maupun laporan JSON sebelum membagikan apa pun:
 
 ```powershell
-node scripts/import-sanitizer/cli.mjs --input "D:\projects\archived chat\<nama-file-claude>.zip" --output D:\mp-import-l1\sanitized-claude.zip --report D:\mp-import-l1\sanitized-claude-report.json
+node scripts/import-sanitizer/cli.mjs --input "<FOLDER-EKSPOR-ASLI>\<nama-file-claude>.zip" --output D:\mp-import-l1\sanitized-claude.zip --report D:\mp-import-l1\sanitized-claude-report.json
 ```
 
 *(Catatan: untuk split export `projects-000.zip`, daftar struktural sanitizer belum memasukkan folder `projects/`, sehingga jalur `projects/<id>.json` dipseudonimkan — tinjau isi report sebelum dibagikan.)*
@@ -152,5 +152,5 @@ node scripts/import-sanitizer/cli.mjs --input "D:\projects\archived chat\<nama-f
 ## Bersih-bersih & Jika ada yang gagal
 
 - Hapus seluruh `D:\mp-import-l1\run-*` (dan folder ekstrak uji jika dibuat) setelah selesai: `Remove-Item -Recurse -Force D:\mp-import-l1\run-*`. Mode plaintext menyimpan salinan utuh obrolan; mode vault mengenkripsinya dengan kunci yang terbungkus akun Windows di folder run tersebut, sehingga perlakuan kebersihannya sama. Jika run vault terhenti mendadak sebelum mencetak `lock_sentinels_removed=2`, hapus juga sisa `D:\mp-import-l1\.mp9c-*.lock`.
-- Hapus pengecualian folder di Windows Defender (jika sempat ditambahkan) dan pastikan **Real-time protection** kembali **On**.
+- Hanya jika sempat menambahkan pengecualian untuk `D:\mp-import-l1` atau menjeda *Real-time protection* karena `EBUSY` / `EACCES`: cabut pengecualian `D:\mp-import-l1`, cek `Get-MpPreference` agar tidak ada pengecualian tersisa, dan pastikan **Real-time protection** kembali **On**.
 - Jika ada yang gagal, kirimkan baris error bebas-konten (dan, bila perlu, hasil sanitizer yang sudah kamu tinjau) ke unit perbaikan cloud. Jangan menambal checkout lokal agar run terlihat lulus.

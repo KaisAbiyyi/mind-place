@@ -4,7 +4,7 @@ Salin blok kode di bawah ini, isi dengan hasil dari mesin lokalmu, lalu kirimkan
 
 > **ATURAN PRIVASI WAJIB — BACA SEBELUM MENGIRIM:**
 > - **JANGAN** tempelkan judul percakapan, cuplikan prompt/balasan, atau teks pesan apa pun.
-> - **JANGAN** tulis alamat email, nomor telepon, nama akun, PIN, atau kunci vault.
+> - **JANGAN** tulis alamat email, nomor telepon, nama akun, PIN, kunci vault, atau path pribadi di komputermu.
 > - **JANGAN** tulis nama berkas ekspor asli jika nama file tersebut memuat nama/email/identitas (pakai label generik seperti `chatgpt-zip-1`, `takeout-zip-1`, `claude-conv-000`).
 > - Untuk alasan `raw_only` atau `warning`, salin **hanya baris kategori/kode** yang dicetak harness (sudah disamarkan oleh harness).
 > - Jika uji UI app tidak dijalankan (misal karena dialog `Archive > Import` belum mendarat di cabang yang diuji), isi statusnya dengan `NOT_RUN` atau `BLOCKED` beserta alasannya.
@@ -19,7 +19,8 @@ MP-IMPORT-L1 / MP-R1-WP01 — Laporan Bukti Lokal (Bebas Isi Pribadi)
 SHA yang diuji (git rev-parse HEAD): <isi SHA exact>
 Versi OS:                            Windows <10/11>, <Build/Version>, x64
 Mode harness utama:                  vault (--vault) | legacy plaintext
-Status Antivirus (AV):               aktif normal | jeda/pengecualian sementara di folder run-uji (sebutkan jika ya)
+Status Antivirus (AV):               aktif normal | exclusion sementara D:\mp-import-l1 karena EBUSY/EACCES | jeda real-time sementara karena EBUSY/EACCES (antivirus tidak dimatikan total)
+Cek Get-MpPreference:                tidak ada pengecualian tersisa (atau tidak pernah menambah pengecualian)
 
 1. CHATGPT
 ----------
@@ -102,5 +103,6 @@ Status Antivirus (AV):               aktif normal | jeda/pengecualian sementara 
 ## Daftar Periksa Sebelum Mengirim
 
 - [ ] Semua angka terisi sesuai output terminal (atau diisi `NOT_RUN` jika memang tidak dijalankan).
-- [ ] Tidak ada judul percakapan, pesan, email, nama akun, nama berkas bermuatan identitas, atau PIN/kunci vault.
+- [ ] Tidak ada judul percakapan, pesan, email, nama akun, jalur pribadi, nama berkas bermuatan identitas, atau PIN/kunci vault.
 - [ ] Semua direktori `D:\mp-import-l1\run-*` dan sisa `.mp9c-*.lock` sudah dihapus dari komputer lokal.
+- [ ] Cek `Get-MpPreference`: tidak ada pengecualian yang tersisa (dan Real-time protection kembali **On** jika sempat dijeda).
