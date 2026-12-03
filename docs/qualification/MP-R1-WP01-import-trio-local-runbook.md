@@ -2,6 +2,7 @@
 
 Owner-run, on Windows x64, on **real** exports, into a **disposable** archive or disposable encrypted vault. Agents never run this on real exports, never see the exports, and never touch or store PINs/vault keys. Until the owner reports a result via the filled evidence template, the local gate of MP-R1-WP01 (`MP-IMPORT-L1`) is `NOT_RUN`.
 
+- **Versi Bahasa Indonesia (runbook lengkap):** [`MP-R1-WP01-import-trio-local-runbook.id.md`](MP-R1-WP01-import-trio-local-runbook.id.md)
 - **Step-by-step owner guide (simple Indonesian):** [`MP-IMPORT-L1-panduan-owner.id.md`](MP-IMPORT-L1-panduan-owner.id.md)
 - **Clean, content-free evidence template:** [`MP-IMPORT-L1-template-bukti.md`](MP-IMPORT-L1-template-bukti.md)
 
