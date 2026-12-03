@@ -42,7 +42,11 @@ function options(args, { flags = [], multi = [] } = {}) {
   return out;
 }
 
-const readStdin = () => fs.readFileSync(0, 'utf8');
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks).toString('utf8');
+}
 const jsonLines = (raw) => String(raw).replace(/^﻿/, '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((l) => {
   try { return JSON.parse(l); } catch { throw new Error(`Not a JSON line: ${l.slice(0, 60)}`); }
 });
@@ -104,23 +108,23 @@ async function main(argv) {
     }
     case 'read': {
       const o = options(rest);
-      const line = readStdin().split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+      const line = (await readStdin()).split(/\r?\n/).map((l) => l.trim()).find(Boolean);
       print(formatRead(await readAssignment(client(o), line, { msgs: o.msgs })));
       return;
     }
     case 'submit': {
       const o = options(rest, { flags: ['dry-run'] });
-      const input = parseSubmitInput(readStdin());
+      const input = parseSubmitInput(await readStdin());
       const summary = await submitShard(client(o), input, { model: o.model, dryRun: o['dry-run'] });
       print(summary);
       return;
     }
     case 'audit': {
-      for (const item of auditQueue(jsonLines(readStdin()).filter((x) => x.kind === 'shard_summary'), AUDIT.perRun)) print({ kind: 'audit_item', ...item });
+      for (const item of auditQueue(jsonLines(await readStdin()).filter((x) => x.kind === 'shard_summary'), AUDIT.perRun)) print({ kind: 'audit_item', ...item });
       return;
     }
     case 'score': {
-      const items = jsonLines(readStdin());
+      const items = jsonLines(await readStdin());
       const plan = items.find((x) => x.kind === 'plan_summary') ?? null;
       const summaries = items.filter((x) => x.kind === 'shard_summary');
       const verdicts = items.filter((x) => x.kind === 'audit_verdict');

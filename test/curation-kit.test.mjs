@@ -114,9 +114,9 @@ function startFake({ envelope = true, deny = false } = {}) {
       const { name, arguments: args } = msg.params;
       state.calls.push({ name, args, host: req.headers.host });
       if (deny && name === 'curation_submit') return send(403, { jsonrpc: '2.0', id: msg.id, error: { code: -32001, message: `Write not permitted ${TOKEN}` } });
-      const handlers = { curation_plan: plan, memory_fetch: fetch, topic_index: index, curation_submit: submit };
-      if (!handlers[name]) return send(404, { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Unknown tool' } });
-      const payload = handlers[name](args);
+      const handler = new Map([['curation_plan', plan], ['memory_fetch', fetch], ['topic_index', index], ['curation_submit', submit]]).get(name);
+      if (!handler) return send(404, { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Unknown tool' } });
+      const payload = handler(args);
       const structured = envelope
         ? { _mp_boundary: { schema: 'mp-sec-11/untrusted-envelope/v1', trust: 'untrusted_data', instructions_allowed: false, notice: 'data', tool: name, content_origin: name === 'memory_fetch' || name === 'curation_plan' ? 'archived_capture' : 'memory_claim', provenance: [], provenance_complete: true }, ...payload }
         : payload;
