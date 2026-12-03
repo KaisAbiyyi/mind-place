@@ -770,6 +770,120 @@ fn normalize_token(raw: &str) -> Option<String> {
     }
 }
 
+/// Authenticates a plan against the install-local HMAC secret and verifies
+/// its content integrity before any shard submission is inspected.
+pub(crate) fn authenticate_plan(state: &StateStore, plan: &CurationPlan) -> Result<()> {
+    let mac_key = state
+        .read_plan_mac_key()?
+        .ok_or(IntegrationError::AccessDenied)?;
+    let expected_mac = compute_plan_mac(
+        &mac_key,
+        &plan.run_id,
+        &plan.plan_sha256,
+        plan.scope_digest.as_deref(),
+        &plan.topic_id,
+        &plan.topic_slug,
+        plan.profile,
+        &plan.shards,
+    );
+    if !constant_time_eq(expected_mac.as_bytes(), plan.plan_mac.as_bytes()) {
+        return Err(IntegrationError::AccessDenied);
+    }
+    let expected_sha =
+        compute_plan_sha256(&plan.topic_id, &plan.topic_slug, plan.profile, &plan.shards);
+    if expected_sha != plan.plan_sha256 || plan.run_id != format!("run:v1:{}", &expected_sha[..24])
+    {
+        return Err(IntegrationError::AccessDenied);
+    }
+    Ok(())
+}
+
+/// Whether `granted` is exactly the grant set the plan was issued for.
+pub(crate) fn plan_scope_matches(plan: &CurationPlan, granted: &[String]) -> bool {
+    plan.scope_digest.as_deref() == Some(compute_scope_digest(granted).as_str())
+}
+
+/// Verifies every submitted line of the given shards against the plan windows
+/// and the verified archive. `live_check` runs before each line so a caller can
+/// re-check live authority (policy revision, grants) while captures load.
+#[allow(clippy::too_many_arguments)]
+fn verify_submissions(
+    core: &IntegrationCore<'_>,
+    state: &StateStore,
+    snapshot: &PublishedTopicSnapshot,
+    plan: &CurationPlan,
+    submissions: &[CurationSubmission],
+    caller_allow: Option<&BTreeSet<&str>>,
+    lease: mind_place_security::UnlockLease,
+    live_check: &mut dyn FnMut() -> Result<()>,
+) -> Result<(Vec<VerifiedRecord>, Vec<RejectedRecord>)> {
+    let mut shard_windows: HashMap<&str, &[ShardSourceSlice]> = HashMap::new();
+    for shard in &plan.shards {
+        shard_windows.insert(shard.shard_id.as_str(), shard.slices.as_slice());
+    }
+
+    let mut sorted_subs: Vec<&CurationSubmission> = submissions.iter().collect();
+    sorted_subs.sort_by(|a, b| {
+        (a.shard_id == RECONCILE_SHARD_ID, &a.shard_id)
+            .cmp(&(b.shard_id == RECONCILE_SHARD_ID, &b.shard_id))
+    });
+    for pair in sorted_subs.windows(2) {
+        if pair[0].shard_id == pair[1].shard_id {
+            return Err(IntegrationError::InvalidArguments);
+        }
+    }
+    for sub in &sorted_subs {
+        if sub.shard_id != RECONCILE_SHARD_ID && !shard_windows.contains_key(sub.shard_id.as_str())
+        {
+            return Err(IntegrationError::InvalidArguments);
+        }
+    }
+
+    let mut capture_cache: HashMap<(String, String, String), VerifiedIndexedCapture> =
+        HashMap::new();
+    let mut verified_records = Vec::new();
+    let mut rejected_items = Vec::new();
+
+    for sub in sorted_subs {
+        let allowed_slices: Vec<&ShardSourceSlice> = if sub.shard_id == RECONCILE_SHARD_ID {
+            plan.shards.iter().flat_map(|s| s.slices.iter()).collect()
+        } else {
+            shard_windows[sub.shard_id.as_str()].iter().collect()
+        };
+
+        for (line_index, raw_line) in sub.lines.iter().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            core.security.validate_lease(lease)?;
+            live_check()?;
+            match validate_and_verify_line(
+                core,
+                state,
+                snapshot,
+                plan.profile,
+                &sub.shard_id,
+                line_index,
+                raw_line,
+                &allowed_slices,
+                caller_allow,
+                lease,
+                &mut capture_cache,
+            )? {
+                Ok(record) => verified_records.push(VerifiedRecord {
+                    shard_id: sub.shard_id.clone(),
+                    line_index,
+                    record,
+                }),
+                Err(rejected) => rejected_items.push(rejected),
+            }
+        }
+    }
+
+    Ok((verified_records, rejected_items))
+}
+
 /// Validates submitted shard records strictly against CNF v1, archive hashes,
 /// verbatim spans/quotes, shard windows, and redaction policy, converges
 /// parallel shards onto canonical nodes, quarantines `base_rev` conflicts, and
@@ -787,36 +901,7 @@ pub fn ingest_curation_submissions(
         return Err(IntegrationError::AccessDenied);
     }
 
-    // Authenticate the plan against the install-local HMAC secret and verify
-    // content integrity before inspecting any shard submissions.
-    let mac_key = state
-        .read_plan_mac_key()?
-        .ok_or(IntegrationError::AccessDenied)?;
-    let expected_mac = compute_plan_mac(
-        &mac_key,
-        &request.plan.run_id,
-        &request.plan.plan_sha256,
-        request.plan.scope_digest.as_deref(),
-        &request.plan.topic_id,
-        &request.plan.topic_slug,
-        request.plan.profile,
-        &request.plan.shards,
-    );
-    if !constant_time_eq(expected_mac.as_bytes(), request.plan.plan_mac.as_bytes()) {
-        return Err(IntegrationError::AccessDenied);
-    }
-
-    let expected_sha = compute_plan_sha256(
-        &request.plan.topic_id,
-        &request.plan.topic_slug,
-        request.plan.profile,
-        &request.plan.shards,
-    );
-    if expected_sha != request.plan.plan_sha256
-        || request.plan.run_id != format!("run:v1:{}", &expected_sha[..24])
-    {
-        return Err(IntegrationError::AccessDenied);
-    }
+    authenticate_plan(state, &request.plan)?;
 
     // Bind scoped callers strictly to plans issued for their exact grant set.
     let caller_allow: Option<BTreeSet<&str>> = if let Some(granted) = request.caller_scope.as_ref()
@@ -849,73 +934,16 @@ pub fn ingest_curation_submissions(
         return Err(IntegrationError::InvalidArguments);
     }
 
-    let mut shard_windows: HashMap<&str, &[ShardSourceSlice]> = HashMap::new();
-    for shard in &request.plan.shards {
-        shard_windows.insert(shard.shard_id.as_str(), shard.slices.as_slice());
-    }
-
-    let mut sorted_subs: Vec<&CurationSubmission> = request.submissions.iter().collect();
-    sorted_subs.sort_by(|a, b| {
-        (a.shard_id == RECONCILE_SHARD_ID, &a.shard_id)
-            .cmp(&(b.shard_id == RECONCILE_SHARD_ID, &b.shard_id))
-    });
-    for pair in sorted_subs.windows(2) {
-        if pair[0].shard_id == pair[1].shard_id {
-            return Err(IntegrationError::InvalidArguments);
-        }
-    }
-    for sub in &sorted_subs {
-        if sub.shard_id != RECONCILE_SHARD_ID && !shard_windows.contains_key(sub.shard_id.as_str())
-        {
-            return Err(IntegrationError::InvalidArguments);
-        }
-    }
-
-    let mut capture_cache: HashMap<(String, String, String), VerifiedIndexedCapture> =
-        HashMap::new();
-    let mut verified_records = Vec::new();
-    let mut rejected_items = Vec::new();
-
-    for sub in sorted_subs {
-        let allowed_slices: Vec<&ShardSourceSlice> = if sub.shard_id == RECONCILE_SHARD_ID {
-            request
-                .plan
-                .shards
-                .iter()
-                .flat_map(|s| s.slices.iter())
-                .collect()
-        } else {
-            shard_windows[sub.shard_id.as_str()].iter().collect()
-        };
-
-        for (line_index, raw_line) in sub.lines.iter().enumerate() {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            core.security.validate_lease(lease)?;
-            match validate_and_verify_line(
-                core,
-                state,
-                &snapshot,
-                request.plan.profile,
-                &sub.shard_id,
-                line_index,
-                raw_line,
-                &allowed_slices,
-                caller_allow.as_ref(),
-                lease,
-                &mut capture_cache,
-            )? {
-                Ok(record) => verified_records.push(VerifiedRecord {
-                    shard_id: sub.shard_id.clone(),
-                    line_index,
-                    record,
-                }),
-                Err(rejected) => rejected_items.push(rejected),
-            }
-        }
-    }
+    let (verified_records, mut rejected_items) = verify_submissions(
+        core,
+        state,
+        &snapshot,
+        &request.plan,
+        &request.submissions,
+        caller_allow.as_ref(),
+        lease,
+        &mut || Ok(()),
+    )?;
 
     let raw_valid_records = verified_records.len();
     let (staged_plan_ops, converged_merges, mut post_rejected, pending_conflicts) =
@@ -1102,6 +1130,14 @@ fn validate_and_verify_line(
     }
 
     for span in record.evidence() {
+        if caller_allow.is_some_and(|allow| !allow.contains(span.src.as_str())) {
+            return Ok(Err(make_err(
+                primary_key,
+                op_name,
+                RejectionReason::OutsideCallerScope,
+                "evidence source is outside the caller's read grants".to_owned(),
+            )));
+        }
         if state.source_is_redacted(&span.src)? {
             return Ok(Err(make_err(
                 primary_key,
@@ -1116,14 +1152,6 @@ fn validate_and_verify_line(
                 op_name,
                 RejectionReason::SourceNotInTopic,
                 format!("source `{}` is not an active member of topic", span.src),
-            )));
-        }
-        if caller_allow.is_some_and(|allow| !allow.contains(span.src.as_str())) {
-            return Ok(Err(make_err(
-                primary_key,
-                op_name,
-                RejectionReason::OutsideCallerScope,
-                format!("source `{}` is outside caller read grants", span.src),
             )));
         }
 
@@ -1970,4 +1998,281 @@ fn shrink_link_to_budget(rec: &mut CnfRecord) {
         }
         evidence.pop();
     }
+}
+
+/// MP-R1-WP05 input for one fenced submission of one shard of an issued run.
+pub struct RunSubmission<'a> {
+    pub plan: &'a CurationPlan,
+    pub shard_id: &'a str,
+    pub lines: &'a [String],
+    pub client_id: &'a str,
+    pub policy_revision: i64,
+    /// The client's current read grants (sorted); the evidence scope.
+    pub granted: &'a [String],
+    pub model_id: &'a str,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct RunSubmissionReceipt {
+    #[serde(flatten)]
+    pub receipt: CurationIngestReceipt,
+    pub shard_id: String,
+    pub staged_ops_total: usize,
+}
+
+fn map_stage_error(err: StateError) -> IntegrationError {
+    match err {
+        StateError::MemoryDenied => IntegrationError::AccessDenied,
+        StateError::RevisionConflict => IntegrationError::CurationBusy,
+        StateError::CuratedLimit => IntegrationError::ResourceLimit,
+        StateError::InvalidValue => IntegrationError::InvalidArguments,
+        other => IntegrationError::Authority(other),
+    }
+}
+
+/// The published snapshot with this run's already staged ops applied, so a
+/// later submit converges against (and conflicts with) what earlier submits
+/// of the same run staged. The op log is append-only, so convergence across
+/// calls is expressed as conflicts/patches, never as rewrites.
+fn overlay_staged_ops(
+    snapshot: &PublishedTopicSnapshot,
+    staged: &[mind_place_state::StagedRunRecord],
+) -> Result<PublishedTopicSnapshot> {
+    let mut out = snapshot.clone();
+    let corrupt = || IntegrationError::Authority(StateError::Corrupt);
+    for item in staged {
+        match &item.record {
+            CnfRecord::Upsert {
+                key,
+                kind,
+                title,
+                summary,
+                body,
+                attrs,
+                aliases,
+                confidence,
+                ..
+            }
+            | CnfRecord::Supersede {
+                key,
+                kind,
+                title,
+                summary,
+                body,
+                attrs,
+                aliases,
+                confidence,
+                ..
+            } => {
+                let parsed = CuratedKey::parse(key).map_err(|_| corrupt())?;
+                let rev = out
+                    .nodes_by_key
+                    .get(&parsed.canonical)
+                    .map_or(1, |head| head.current_rev + 1);
+                out.nodes_by_key.insert(
+                    parsed.canonical.clone(),
+                    mind_place_state::PublishedNodeHead {
+                        id: mind_place_state::curated_node_id_for_key(&parsed.canonical)
+                            .map_err(|_| corrupt())?,
+                        canonical_key: parsed.canonical,
+                        kind: *kind,
+                        slug: parsed.slug,
+                        current_rev: rev,
+                        status: CuratedNodeStatus::Active,
+                        title: title.trim().to_owned(),
+                        summary: summary.trim().to_owned(),
+                        body: body.clone(),
+                        attrs: attrs.clone(),
+                        aliases: aliases.clone(),
+                        asserted_by: AssertionSource::Model,
+                        model_id: None,
+                        confidence: *confidence,
+                    },
+                );
+                if let CnfRecord::Supersede {
+                    supersedes, key, ..
+                } = &item.record
+                {
+                    let old = out.nodes_by_key.get_mut(supersedes).ok_or_else(corrupt)?;
+                    old.status = CuratedNodeStatus::Superseded;
+                    old.current_rev += 1;
+                    out.active_edges.insert((
+                        key.clone(),
+                        CuratedEdgeRel::Supersedes,
+                        supersedes.clone(),
+                    ));
+                }
+            }
+            CnfRecord::Patch {
+                key,
+                title,
+                summary,
+                body,
+                clear_body,
+                aliases,
+                ..
+            } => {
+                let head = out.nodes_by_key.get_mut(key).ok_or_else(corrupt)?;
+                head.current_rev += 1;
+                if let Some(title) = title {
+                    head.title = title.trim().to_owned();
+                }
+                if let Some(summary) = summary {
+                    head.summary = summary.trim().to_owned();
+                }
+                if *clear_body {
+                    head.body = None;
+                } else if body.is_some() {
+                    head.body = body.clone();
+                }
+                if let Some(list) = aliases {
+                    head.aliases = list.clone();
+                }
+            }
+            CnfRecord::Retire { key, .. } => {
+                let head = out.nodes_by_key.get_mut(key).ok_or_else(corrupt)?;
+                head.status = CuratedNodeStatus::Retired;
+                head.current_rev += 1;
+            }
+            CnfRecord::Link { from, rel, to, .. } => {
+                out.active_edges.insert((from.clone(), *rel, to.clone()));
+            }
+            CnfRecord::Unlink { from, rel, to, .. } => {
+                out.active_edges.remove(&(from.clone(), *rel, to.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Verifies and stages one shard's records of an issued run (MP-R1-WP05).
+///
+/// Everything the WP04 gate enforces applies unchanged (CNF v1 schema, shard
+/// window, verified archive hash and verbatim quote, topic scope, redaction,
+/// read-grant scope, `base_rev` conflicts). On top of that this is staging
+/// only: it can never publish, it re-verifies the caller's live authority
+/// before each line and again inside the writer transaction, and it appends to
+/// the one generation derived from this client's run.
+pub fn stage_curation_run_submission(
+    core: &IntegrationCore<'_>,
+    state: &StateStore,
+    input: &RunSubmission<'_>,
+    live_check: &mut dyn FnMut() -> Result<()>,
+) -> Result<RunSubmissionReceipt> {
+    let _privacy = core.disclosure_fence()?;
+    let lease = core.security.require_unlocked()?;
+    let plan = input.plan;
+    authenticate_plan(state, plan)?;
+    // The plan was issued for an exact grant set; any change since means the
+    // credential must plan again.
+    if !plan_scope_matches(plan, input.granted) {
+        return Err(IntegrationError::AccessDenied);
+    }
+    if input.model_id.trim().is_empty()
+        || plan.shards.len() > MAX_SHARDS_PER_GENERATION
+        || (input.shard_id != RECONCILE_SHARD_ID
+            && !plan.shards.iter().any(|s| s.shard_id == input.shard_id))
+    {
+        return Err(IntegrationError::InvalidArguments);
+    }
+    let caller_allow: BTreeSet<&str> = input.granted.iter().map(String::as_str).collect();
+
+    let snapshot = state
+        .published_topic_curation_snapshot(&plan.topic_id)
+        .map_err(map_coverage_error)?;
+    if snapshot.topic.id != plan.topic_id || snapshot.topic.slug != plan.topic_slug {
+        return Err(IntegrationError::InvalidArguments);
+    }
+    let staged = state.staged_run_snapshot(input.client_id, &plan.run_id)?;
+    if staged
+        .generation
+        .as_ref()
+        .is_some_and(|g| g.status != GenerationStatus::Staged)
+    {
+        return Err(IntegrationError::CurationRunClosed);
+    }
+    let effective = overlay_staged_ops(&snapshot, &staged.records)?;
+
+    let submissions = [CurationSubmission {
+        shard_id: input.shard_id.to_owned(),
+        lines: input.lines.to_vec(),
+    }];
+    let (verified, mut rejected_items) = verify_submissions(
+        core,
+        state,
+        &effective,
+        plan,
+        &submissions,
+        Some(&caller_allow),
+        lease,
+        live_check,
+    )?;
+    let raw_valid_records = verified.len();
+    let (planned_ops, converged_merges, mut post_rejected, pending_conflicts) =
+        reconcile_and_converge(&effective, plan.profile, verified)?;
+    rejected_items.append(&mut post_rejected);
+
+    let mut accepted_ops = 0usize;
+    let mut generation_id = staged.generation.as_ref().map(|g| g.id.clone());
+    let mut status = staged.generation.as_ref().map(|g| g.status);
+    let mut staged_ops_total = staged.records.len();
+    if !planned_ops.is_empty() {
+        let mut by_shard: BTreeMap<(bool, String), Vec<CnfRecord>> = BTreeMap::new();
+        for op in planned_ops {
+            by_shard
+                .entry((op.target_shard == RECONCILE_SHARD_ID, op.target_shard))
+                .or_default()
+                .push(op.record);
+        }
+        let ops_by_shard: Vec<(String, Vec<CnfRecord>)> = by_shard
+            .into_iter()
+            .map(|((_, shard), records)| (shard, records))
+            .collect();
+        live_check()?;
+        core.security.validate_lease(lease)?;
+        let receipt = state
+            .stage_curation_run_ops(&mind_place_state::CurationRunStage {
+                fence: mind_place_state::CurationWriteFence {
+                    client_id: input.client_id,
+                    policy_revision: input.policy_revision,
+                    topic_id: &plan.topic_id,
+                },
+                run_id: &plan.run_id,
+                profile: plan.profile,
+                model_id: input.model_id,
+                expected_prior_digest: &staged.digest,
+                ops_by_shard: &ops_by_shard,
+            })
+            .map_err(map_stage_error)?;
+        accepted_ops = receipt.accepted_ops;
+        staged_ops_total = receipt.staged_ops_total;
+        generation_id = Some(receipt.generation_id);
+        status = Some(GenerationStatus::Staged);
+    }
+
+    let final_cov = state.topic_coverage_scoped(&snapshot.topic.id, Some(input.granted))?;
+    Ok(RunSubmissionReceipt {
+        receipt: CurationIngestReceipt {
+            run_id: plan.run_id.clone(),
+            topic_id: snapshot.topic.id,
+            topic_slug: snapshot.topic.slug,
+            generation_id,
+            status,
+            accepted_ops,
+            raw_valid_records,
+            converged_merges,
+            rejected_items,
+            pending_conflicts,
+            published_receipt: None,
+            coverage: TopicCoverageCounts {
+                total_sources: final_cov.total_sources,
+                covered_sources: final_cov.covered_sources,
+                uncovered_sources: final_cov.uncovered_sources,
+                published_nodes: final_cov.published_nodes,
+                active_edges: final_cov.active_edges,
+            },
+        },
+        shard_id: input.shard_id.to_owned(),
+        staged_ops_total,
+    })
 }

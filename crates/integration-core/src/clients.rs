@@ -30,7 +30,7 @@ fn new_credential() -> Result<Zeroizing<String>> {
     bytes.fill(0);
     Ok(Zeroizing::new(credential))
 }
-fn credential_hash(token: &str) -> Result<String> {
+pub(crate) fn credential_hash(token: &str) -> Result<String> {
     if token.len() != CREDENTIAL_PREFIX.len() + 64
         || !token.starts_with(CREDENTIAL_PREFIX)
         || !token[CREDENTIAL_PREFIX.len()..]
@@ -121,6 +121,28 @@ impl<'a> ClientAuthority<'a> {
         let sources = self.state.client_read_sources(id)?;
         self.security.validate_lease(lease)?;
         Ok(sources)
+    }
+    /// MP-R1-WP05: let a client stage curated records for exactly one topic.
+    /// Owner-only, requires a live unlock lease. The legacy `write`/`admin`
+    /// capability bits confer nothing; only this explicit grant does, and the
+    /// client still needs read grants for every source it cites.
+    pub fn grant_curation_topic(&self, id: &str, topic_id: &str) -> Result<bool> {
+        let lease = self.security.require_unlocked()?;
+        let changed = self.state.grant_client_curation_topic(id, topic_id)?;
+        self.security.validate_lease(lease)?;
+        Ok(changed)
+    }
+    pub fn revoke_curation_topic(&self, id: &str, topic_id: &str) -> Result<bool> {
+        let lease = self.security.require_unlocked()?;
+        let changed = self.state.revoke_client_curation_topic(id, topic_id)?;
+        self.security.validate_lease(lease)?;
+        Ok(changed)
+    }
+    pub fn curation_topics(&self, id: &str) -> Result<Vec<String>> {
+        let lease = self.security.require_unlocked()?;
+        let topics = self.state.client_curation_topics(id)?;
+        self.security.validate_lease(lease)?;
+        Ok(topics)
     }
     pub fn authorize(&self, token: &str, capability: ClientCapability) -> Result<String> {
         let lease = self.security.require_unlocked()?;

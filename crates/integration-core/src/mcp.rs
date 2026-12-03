@@ -1,6 +1,9 @@
 //! MCP 2026-07-28 stateless and 2025-11-25 handshake-era wire projection.
 //! Only Phase 3B's credential-authorized read dispatcher may serve evidence.
-use crate::{output_boundary, tool_catalog, IntegrationCore, ToolBatch, ToolCall, ToolName};
+use crate::{
+    output_boundary, tool_catalog, write_tool_catalog, IntegrationCore, ToolBatch, ToolCall,
+    ToolName, WriteToolName,
+};
 use mind_place_state::{ClientCapability, StateStore};
 use serde_json::{json, Value};
 
@@ -68,6 +71,48 @@ pub fn catalog() -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// The curated write tools. Not annotated read-only, so clients can ask the
+/// owner before running them. Listed only to credentials that hold a
+/// curation grant (see `dispatch`).
+pub fn write_catalog() -> Vec<Value> {
+    write_tool_catalog()
+        .into_iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name.as_str(),
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": false,
+                    "idempotentHint": false,
+                    "openWorldHint": false
+                }
+            })
+        })
+        .collect()
+}
+
+fn catalog_for(include_write: bool) -> Vec<Value> {
+    let mut tools = catalog();
+    if include_write {
+        tools.extend(write_catalog());
+    }
+    tools
+}
+
+fn write_error(id: Value, error: crate::IntegrationError) -> McpReply {
+    use crate::IntegrationError as E;
+    match error {
+        E::AccessDenied | E::Locked => McpReply::error(403, id, -32001, "Write not permitted"),
+        E::InvalidArguments => McpReply::error(400, id, -32602, "Invalid params"),
+        E::CurationRunClosed => McpReply::error(409, id, -32011, "Run closed"),
+        E::CurationBusy => McpReply::error(409, id, -32012, "Run busy, resubmit"),
+        E::ResourceLimit => McpReply::error(413, id, -32013, "Limit exceeded"),
+        _ => McpReply::error(500, id, -32603, "Internal error"),
+    }
 }
 
 fn meta() -> Value {
@@ -147,11 +192,12 @@ pub fn dispatch(
 
     // Authentication is mandatory even for initialize, discovery, ping and
     // tools/list. No client ever identifies itself via untrusted request params.
-    let authorized =
-        crate::ClientAuthority::new(state, core.security).authorize(bearer, ClientCapability::Read);
-    if authorized.is_err() {
-        return McpReply::error(401, id, -32001, "Unauthorized");
-    }
+    let client_id = match crate::ClientAuthority::new(state, core.security)
+        .authorize(bearer, ClientCapability::Read)
+    {
+        Ok(client_id) => client_id,
+        Err(_) => return McpReply::error(401, id, -32001, "Unauthorized"),
+    };
 
     if id.is_null() {
         return if !modern && method == "notifications/initialized" {
@@ -185,60 +231,82 @@ pub fn dispatch(
             if params.get("cursor").is_some() {
                 return McpReply::error(400, id, -32602, "Invalid params");
             }
+            // Write tools are advertised only to a credential that holds an
+            // owner-issued curation grant; everyone else sees the read-only
+            // catalog exactly as before.
+            let include_write = state.client_has_curation_grant(&client_id).unwrap_or(false);
             if modern {
-                json!({"resultType":"complete","tools":catalog(),"ttlMs":0,"cacheScope":"private","_meta":meta()})
+                json!({"resultType":"complete","tools":catalog_for(include_write),"ttlMs":0,"cacheScope":"private","_meta":meta()})
             } else {
-                json!({"tools":catalog()})
+                json!({"tools":catalog_for(include_write)})
             }
         }
         "tools/call" => {
             let tool_name = params.get("name").and_then(Value::as_str);
-            let tool = match tool_name {
-                Some("memory_search") => ToolName::MemorySearch,
-                Some("memory_fetch") => ToolName::MemoryFetch,
-                Some("context_build") => ToolName::ContextBuild,
-                Some("curation_plan") => ToolName::CurationPlan,
-                Some("topic_index") => ToolName::TopicIndex,
-                _ => return McpReply::error(404, id, -32602, "Unknown tool"),
-            };
             let arguments = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let response = match core.execute_client_batch(
-                state,
-                bearer,
-                &ToolBatch {
-                    calls: vec![ToolCall {
-                        name: tool,
-                        arguments,
-                    }],
-                },
-            ) {
-                Ok(reply) => reply,
-                Err(crate::IntegrationError::AccessDenied | crate::IntegrationError::Locked) => {
-                    return McpReply::error(403, id, -32001, "Access revoked");
+            let (label, origin, payload) = if let Some(write_tool) =
+                tool_name.and_then(WriteToolName::parse)
+            {
+                match core.execute_client_curation_write(state, bearer, write_tool, &arguments) {
+                    Ok(receipt) => (
+                        write_tool.as_str(),
+                        output_boundary::ORIGIN_MEMORY_CLAIM,
+                        receipt,
+                    ),
+                    Err(error) => return write_error(id, error),
                 }
-                Err(
-                    crate::IntegrationError::InvalidArguments
-                    | crate::IntegrationError::Index(mind_place_index::IndexError::InvalidQuery),
-                ) => {
-                    return McpReply::error(400, id, -32602, "Invalid params");
+            } else {
+                let tool = match tool_name {
+                    Some("memory_search") => ToolName::MemorySearch,
+                    Some("memory_fetch") => ToolName::MemoryFetch,
+                    Some("context_build") => ToolName::ContextBuild,
+                    Some("curation_plan") => ToolName::CurationPlan,
+                    Some("topic_index") => ToolName::TopicIndex,
+                    _ => return McpReply::error(404, id, -32602, "Unknown tool"),
+                };
+                let response = match core.execute_client_batch(
+                    state,
+                    bearer,
+                    &ToolBatch {
+                        calls: vec![ToolCall {
+                            name: tool,
+                            arguments,
+                        }],
+                    },
+                ) {
+                    Ok(reply) => reply,
+                    Err(
+                        crate::IntegrationError::AccessDenied | crate::IntegrationError::Locked,
+                    ) => {
+                        return McpReply::error(403, id, -32001, "Access revoked");
+                    }
+                    Err(
+                        crate::IntegrationError::InvalidArguments
+                        | crate::IntegrationError::Index(mind_place_index::IndexError::InvalidQuery),
+                    ) => {
+                        return McpReply::error(400, id, -32602, "Invalid params");
+                    }
+                    Err(_) => return McpReply::error(500, id, -32603, "Internal error"),
+                };
+                if tool == ToolName::CurationPlan {
+                    // Issuing a plan to a credential that holds a curation
+                    // grant for its topic is what lets that credential (and
+                    // only it) submit records for the run.
+                    crate::register_issued_plan(state, &client_id, &response.results[0].result);
                 }
-                Err(_) => return McpReply::error(500, id, -32603, "Internal error"),
+                let origin = match tool {
+                    ToolName::TopicIndex => output_boundary::ORIGIN_MEMORY_CLAIM,
+                    _ => output_boundary::ORIGIN_ARCHIVED_CAPTURE,
+                };
+                (name(tool), origin, response.results[0].result.clone())
             };
             // MP-SEC-11: the only place tool content leaves the server. Both the
             // text block and structuredContent carry the untrusted-data
             // envelope; a result that cannot be wrapped is never disclosed.
-            let origin = match tool {
-                ToolName::TopicIndex => output_boundary::ORIGIN_MEMORY_CLAIM,
-                _ => output_boundary::ORIGIN_ARCHIVED_CAPTURE,
-            };
-            let (content, text) = match output_boundary::wrap_untrusted(
-                name(tool),
-                origin,
-                &response.results[0].result,
-            ) {
+            let (content, text) = match output_boundary::wrap_untrusted(label, origin, &payload) {
                 Ok(wrapped) => wrapped,
                 Err(_) => return McpReply::error(500, id, -32603, "Internal error"),
             };
