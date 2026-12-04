@@ -8,6 +8,13 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub const CREDENTIAL_PREFIX: &str = "mpc_v1_";
+pub const HOSTED_TUNNEL_CLIENT_NAME: &str = "Mind Place hosted tunnel (ephemeral read-only)";
+
+/// Reserved for the short-lived hosted tunnel credential so ordinary client
+/// inventory management or startup orphan sweeps cannot collide with user clients.
+pub fn is_reserved_hosted_tunnel_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(HOSTED_TUNNEL_CLIENT_NAME)
+}
 
 /// Secret is intentionally not Debug/Serialize/Clone.
 pub struct IssuedClient {
@@ -53,6 +60,22 @@ impl<'a> ClientAuthority<'a> {
         Self { state, security }
     }
     pub fn issue(&self, name: &str, capabilities: &[ClientCapability]) -> Result<IssuedClient> {
+        if is_reserved_hosted_tunnel_name(name) {
+            return Err(mind_place_state::StateError::InvalidValue.into());
+        }
+        self.issue_internal(name, capabilities)
+    }
+
+    /// Issues an ephemeral read-only credential exclusively for the hosted tunnel.
+    pub fn issue_ephemeral_hosted_tunnel(&self) -> Result<IssuedClient> {
+        self.issue_internal(HOSTED_TUNNEL_CLIENT_NAME, &[ClientCapability::Read])
+    }
+
+    fn issue_internal(
+        &self,
+        name: &str,
+        capabilities: &[ClientCapability],
+    ) -> Result<IssuedClient> {
         let lease = self.security.require_unlocked()?;
         let credential = new_credential()?;
         let hash = credential_hash(&credential)?;
