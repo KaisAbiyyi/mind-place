@@ -814,6 +814,7 @@ fn reads_and_a_forget_run_concurrently_with_a_publish_without_deadlock() {
             read_tx.send(()).unwrap();
             result
         });
+        let (forget_ready_tx, forget_ready_rx) = mpsc::channel();
         let (forgot_tx, forgot_rx) = mpsc::channel();
         let forget_store = Arc::clone(&store);
         let forgetter = scope.spawn(move || {
@@ -826,6 +827,7 @@ fn reads_and_a_forget_run_concurrently_with_a_publish_without_deadlock() {
                     key: SourceKey::External(B),
                 })
                 .unwrap();
+            forget_ready_tx.send(()).unwrap();
             let hook = forget_store.import_forget_hook();
             let preview = state
                 .preview_source_forget_with_import_impact(&admin, &id, "concurrent", &hook)
@@ -840,6 +842,9 @@ fn reads_and_a_forget_run_concurrently_with_a_publish_without_deadlock() {
             forgot_tx.send(()).unwrap();
             done
         });
+        forget_ready_rx
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap();
         assert!(read_rx.recv_timeout(Duration::from_millis(300)).is_err());
         assert!(forgot_rx.recv_timeout(Duration::from_millis(300)).is_err());
         release_tx.send(()).unwrap();
