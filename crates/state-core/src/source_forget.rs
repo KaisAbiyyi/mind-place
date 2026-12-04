@@ -33,6 +33,28 @@ pub struct SourceForgetPreview {
     /// archive inside this step's privacy lock and bound into
     /// `preview_sha256` (MP-R1-WP01 phase 2 §7). `None` without a hook.
     pub import_impact: Option<ImportForgetImpact>,
+    /// Curated records (CNF v1) this forget would conceal. Always counted from
+    /// the same transaction and bound into `preview_sha256` (MP-R1-WP03-F1).
+    pub curated_impact: CuratedForgetImpact,
+}
+
+/// Curated records concealed once a source is forgotten, counted with exactly
+/// the rules the read surfaces use to hide them, so the preview cannot promise
+/// less than the tombstone does. Counts are distinct records, historical
+/// revisions included, because a concealed node hides its whole history.
+///
+/// A logical tombstone keeps immutable curated quotes until physical erase;
+/// that is the same disclosed limit as `physical_inventory_complete: false`.
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct CuratedForgetImpact {
+    /// Accepted nodes with any revision whose evidence cites the source.
+    pub nodes: u64,
+    /// Accepted edges whose own evidence cites the source, or either of whose
+    /// endpoint nodes is concealed through it.
+    pub edges: u64,
+    /// Topic memberships of the source itself, citing it as evidence, or
+    /// holding a concealed curated node or memory claim.
+    pub topic_memberships: u64,
 }
 
 /// Vault import records that name a source (counted by index-core).
@@ -153,18 +175,123 @@ fn source_exists(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Includes relation endpoints and historical event evidence, not just the
-/// present claim state. Any evidence clock change invalidates the preview.
-fn impact(db: &Connection, id: &str, actor_id: &str) -> Result<(usize, usize, String)> {
-    let mut stmt = db.prepare(
-        "SELECT claim_id FROM claim_evidence WHERE source_ref=?1
+/// Claims that cite `?1` as support, event evidence or a relation endpoint.
+const CLAIMS_CITING_SOURCE: &str = "SELECT claim_id FROM claim_evidence WHERE source_ref=?1
          UNION SELECT claim_id FROM memory_claim_event_evidence WHERE source_ref=?1
          UNION SELECT from_claim_id FROM memory_claim_relations WHERE source_ref=?1
          UNION SELECT to_claim_id FROM memory_claim_relations WHERE source_ref=?1
          UNION SELECT from_claim_id FROM memory_claim_relation_resolutions WHERE source_ref=?1
-         UNION SELECT to_claim_id FROM memory_claim_relation_resolutions WHERE source_ref=?1
-         ORDER BY claim_id",
+         UNION SELECT to_claim_id FROM memory_claim_relation_resolutions WHERE source_ref=?1";
+
+/// Nodes with any revision whose evidence cites `?1` (the concealment rule of
+/// `curated_node_has_redacted_source`, which inspects every revision).
+const NODES_CITING_SOURCE: &str =
+    "SELECT node_id FROM curated_node_evidence_spans WHERE source_ref=?1";
+
+/// Everything one forget step discloses and binds into the preview hash.
+struct FullImpact {
+    claims: usize,
+    shared_claims: usize,
+    import: Option<ImportForgetImpact>,
+    curated: CuratedForgetImpact,
+    sha256: String,
+}
+
+/// Single computation used by BOTH preview and confirm, inside the step's own
+/// transaction, so the two cannot drift: claims, then the optional import
+/// hook, then curated records, bound in that fixed order.
+fn full_impact(
+    db: &Connection,
+    id: &str,
+    actor_id: &str,
+    import_hook: Option<ImportImpactHook<'_>>,
+) -> Result<FullImpact> {
+    let (claims, shared_claims, sha256) = impact(db, id, actor_id)?;
+    let import = import_hook.map(|hook| hook(id)).transpose()?;
+    let sha256 = bind_import_impact(sha256, import);
+    let (curated, sha256) = bind_curated_impact(db, id, sha256)?;
+    Ok(FullImpact {
+        claims,
+        shared_claims,
+        import,
+        curated,
+        sha256,
+    })
+}
+
+fn ids_for(db: &Connection, sql: &str, id: &str) -> Result<Vec<String>> {
+    let mut stmt = db.prepare(sql)?;
+    let rows = stmt
+        .query_map([id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Counts curated records the tombstone would conceal and binds their sorted
+/// identifiers into the preview hash. Identifiers (not only counts) are bound
+/// so a different set of equal size also invalidates the preview.
+fn bind_curated_impact(
+    db: &Connection,
+    id: &str,
+    impact_sha256: String,
+) -> Result<(CuratedForgetImpact, String)> {
+    let nodes = ids_for(
+        db,
+        &format!("SELECT DISTINCT node_id FROM ({NODES_CITING_SOURCE}) ORDER BY node_id"),
+        id,
     )?;
+    let edges = ids_for(
+        db,
+        &format!(
+            "SELECT id FROM curated_edges
+             WHERE id IN (SELECT edge_id FROM curated_edge_evidence_spans WHERE source_ref=?1)
+                OR from_node_id IN ({NODES_CITING_SOURCE})
+                OR to_node_id IN ({NODES_CITING_SOURCE})
+             ORDER BY id"
+        ),
+        id,
+    )?;
+    let memberships = ids_for(
+        db,
+        &format!(
+            "SELECT id FROM topic_memberships
+             WHERE (member_kind='source' AND member_id=?1)
+                OR evidence_source_ref=?1
+                OR (member_kind='curated_node' AND member_id IN ({NODES_CITING_SOURCE}))
+                OR (member_kind='memory_claim' AND member_id IN ({CLAIMS_CITING_SOURCE}))
+             ORDER BY id"
+        ),
+        id,
+    )?;
+    let mut bytes = format!(
+        "mp-r1-curated-impact/v1\0{impact_sha256}\0{}\0{}\0{}",
+        nodes.len(),
+        edges.len(),
+        memberships.len()
+    )
+    .into_bytes();
+    for group in [&nodes, &edges, &memberships] {
+        for record in group {
+            bytes.push(0);
+            bytes.extend_from_slice(record.as_bytes());
+        }
+        bytes.push(1);
+    }
+    let count = |group: &[String]| u64::try_from(group.len()).map_err(|_| StateError::Corrupt);
+    Ok((
+        CuratedForgetImpact {
+            nodes: count(&nodes)?,
+            edges: count(&edges)?,
+            topic_memberships: count(&memberships)?,
+        },
+        sha(&bytes),
+    ))
+}
+
+/// Includes relation endpoints and historical event evidence, not just the
+/// present claim state. Any evidence clock change invalidates the preview.
+fn impact(db: &Connection, id: &str, actor_id: &str) -> Result<(usize, usize, String)> {
+    let mut stmt = db.prepare(&format!("{CLAIMS_CITING_SOURCE} ORDER BY claim_id"))?;
     let ids = stmt
         .query_map([id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -356,9 +483,8 @@ impl StateStore {
         if source_redaction::source_is_redacted(&tx, source_id)? {
             return Err(StateError::MemoryDenied);
         }
-        let (claims, shared, impact_sha256) = impact(&tx, source_id, &actor)?;
-        let import_impact = import_hook.map(|hook| hook(source_id)).transpose()?;
-        let impact_sha256 = bind_import_impact(impact_sha256, import_impact);
+        let full = full_impact(&tx, source_id, &actor, import_hook)?;
+        let impact_sha256 = full.sha256.clone();
         let mut token = [0u8; 32];
         getrandom::fill(&mut token).map_err(|_| StateError::Corrupt)?;
         let one_time_token = hex(&token);
@@ -388,12 +514,13 @@ impl StateStore {
             source_id: source_id.to_owned(),
             one_time_token,
             preview_sha256: impact_sha256,
-            affected_claims: claims,
-            shared_claims: shared,
+            affected_claims: full.claims,
+            shared_claims: full.shared_claims,
             expires_at_ms,
             physical_inventory_complete: false,
             retained_backup_review_required: true,
-            import_impact,
+            import_impact: full.import,
+            curated_impact: full.curated,
         })
     }
 
@@ -477,10 +604,9 @@ impl StateStore {
         {
             return Err(StateError::MemoryDenied);
         }
-        let (_, _, actual) = impact(&tx, source_id, &actor)?;
-        // Re-counted under the same exclusive privacy lock as the commit.
-        let import_impact = import_hook.map(|hook| hook(source_id)).transpose()?;
-        let actual = bind_import_impact(actual, import_impact);
+        // Re-counted (claims, import, curated) under the same exclusive
+        // privacy lock as the commit, by the exact code the preview used.
+        let actual = full_impact(&tx, source_id, &actor, import_hook)?.sha256;
         if actual != intent.impact_sha256 || actual != preview_sha256 {
             return Err(StateError::MemoryDenied);
         }

@@ -308,7 +308,7 @@ impl VaultCaptureStore {
 
     /// All desktop readers/writers must use vault-derived keys. A legacy
     /// StateStore/IndexStore open on a vault path is never an allowed fallback.
-    fn derived_sqlcipher_key(&self, domain: &[u8]) -> Result<[u8; 32]> {
+    pub(crate) fn derived_sqlcipher_key(&self, domain: &[u8]) -> Result<[u8; 32]> {
         self.gate
             .validate_lease(self.lease)
             .map_err(|_| IndexError::Revoked)?;

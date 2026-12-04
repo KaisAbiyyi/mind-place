@@ -87,7 +87,8 @@ pub use model_writes::{
 };
 pub use private_scopes::PrivateScope;
 pub use source_forget::{
-    ImportForgetImpact, ImportImpactHook, SourceForgetPreview, SourceForgetProgress,
+    CuratedForgetImpact, ImportForgetImpact, ImportImpactHook, SourceForgetPreview,
+    SourceForgetProgress,
 };
 pub use source_redaction::SourceRedactionReceipt;
 pub use topics::{
@@ -178,6 +179,21 @@ impl StateError {
 pub struct StateStore {
     path: PathBuf,
     cipher_key: Option<std::sync::Arc<CipherKey>>,
+}
+
+/// Schema position of an existing encrypted state database (MP-R1-WP03-F1).
+/// Reading it never migrates, creates or repairs anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct EncryptedSchemaStatus {
+    pub current_version: i64,
+    pub target_version: i64,
+}
+impl EncryptedSchemaStatus {
+    /// True when `StateStore::open_encrypted` would stop with
+    /// `MP_STATE_MIGRATION_REQUIRED`.
+    pub fn migration_required(&self) -> bool {
+        self.current_version < self.target_version
+    }
 }
 
 /// Holds the encrypted vault's shared writer lease for the entire SQLite
@@ -373,6 +389,59 @@ impl StateStore {
         drop(db);
         FileExt::unlock(&lock)?;
         Ok(Self { path, cipher_key })
+    }
+
+    /// Read-only: where an existing encrypted state database sits relative to
+    /// `SCHEMA_VERSION`. `Ok(None)` means no database exists yet (a fresh vault
+    /// creates it on first open and needs no migration). The database is
+    /// validated exactly as an ordinary open validates it (identity, key,
+    /// recorded migration checksums), and a future or unversioned database is
+    /// an error, never "migratable".
+    #[cfg(feature = "sqlcipher-preview")]
+    pub fn encrypted_schema_status(
+        path: impl AsRef<Path>,
+        raw_key: [u8; 32],
+        gate: &mind_place_security::SecurityGate,
+        lease: mind_place_security::UnlockLease,
+    ) -> Result<Option<EncryptedSchemaStatus>> {
+        if rusqlite::version_number() < MIN_SQLITE_NUMBER {
+            return Err(StateError::SqliteTooOld);
+        }
+        let path = path.as_ref();
+        let parent = path.parent().ok_or(StateError::UnsafePath)?;
+        safe_path(parent)?;
+        safe_path(path)?;
+        let key = CipherKey::new(raw_key, gate, lease);
+        let _writer_guard = if parent.join("vault-v1.json").exists() {
+            Some(VaultWriterFence::writer(parent).map_err(|_| StateError::Corrupt)?)
+        } else {
+            None
+        };
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StateError::Io(error)),
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        key.unlock(&db)?;
+        identity(&db)?;
+        let version = user_version(&db)?;
+        if version > SCHEMA_VERSION {
+            return Err(StateError::FutureSchema(version));
+        }
+        if version == 0 {
+            // An existing encrypted database with no recorded schema is not a
+            // migration candidate; `open_encrypted` refuses it as corrupt too.
+            return Err(StateError::Corrupt);
+        }
+        validate_version(&db, version)?;
+        Ok(Some(EncryptedSchemaStatus {
+            current_version: version,
+            target_version: SCHEMA_VERSION,
+        }))
     }
 
     /// Explicitly migrates an existing SQLCipher-encrypted state database forward
