@@ -1044,6 +1044,7 @@ async fn unlock_security(
         let ready = state.authority_ready.clone();
         let native_capture = state.native_capture.clone();
         let archive_root = state.archive_root.clone();
+        let active_hosted_id = hosted_tunnel::active_client_id(&state);
         let commit_gate = state.document_authority_gate.clone();
         let shutdown_requested = state.shutdown_requested.clone();
         return tauri::async_runtime::spawn_blocking(move || {
@@ -1096,6 +1097,16 @@ async fn unlock_security(
                     return Err(error);
                 }
             };
+            let data_dir = archive_root.parent().unwrap_or(&archive_root);
+            if let Err(error) = hosted_tunnel::revoke_orphaned_credentials_for_vault(
+                &adapter,
+                &vault_root,
+                data_dir,
+                active_hosted_id.as_deref(),
+            ) {
+                security.lock_if_lease(lease);
+                return Err(error);
+            }
             // Serialize startup, no-clobber publication and installation with
             // the same gate used by owner shutdown and filesystem grants.
             if let Err(error) = publish_owner_capture(
@@ -1121,6 +1132,12 @@ async fn unlock_security(
     let request_epoch = security.status().epoch;
     let owner_unlock_gate = state.owner_unlock_gate.clone();
     let state_path = state.state_path.clone();
+    let active_hosted_id = hosted_tunnel::active_client_id(&state);
+    let data_dir = state
+        .archive_root
+        .parent()
+        .unwrap_or(&state.archive_root)
+        .to_path_buf();
     let authority_ready = state.authority_ready.clone();
     let shutdown_requested = state.shutdown_requested.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1138,11 +1155,24 @@ async fn unlock_security(
             security.lock_if_lease(lease);
             return Err("MP_APP_SHUTTING_DOWN".to_owned());
         }
-        if let Err(error) = StateStore::open(&state_path) {
+        let store = match StateStore::open(&state_path) {
+            Ok(store) => store,
+            Err(error) => {
+                if !authority_ready.load(Ordering::Acquire) {
+                    security.lock_if_lease(lease);
+                }
+                return Err(format!("{}:{}", error.code(), error));
+            }
+        };
+        if let Err(error) = hosted_tunnel::revoke_orphaned_credentials_in_store(
+            &store,
+            &data_dir,
+            active_hosted_id.as_deref(),
+        ) {
             if !authority_ready.load(Ordering::Acquire) {
                 security.lock_if_lease(lease);
             }
-            return Err(format!("{}:{}", error.code(), error));
+            return Err(error);
         }
         authority_ready.store(true, Ordering::Release);
         Ok(status)
@@ -1633,10 +1663,15 @@ fn configure_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
 }
 
 fn main() {
+    if let Some(code) = hosted_tunnel::maybe_run_supervisor_from_args() {
+        std::process::exit(code);
+    }
     configure_plugins(tauri::Builder::default())
         .setup(|app| {
             let root = mind_place_archive::data_root()?;
-            let security_path = root.parent().unwrap_or(&root).join("security-v1.json");
+            let data_dir = root.parent().unwrap_or(&root);
+            hosted_tunnel::sweep_orphaned_helpers_at_startup(data_dir);
+            let security_path = data_dir.join("security-v1.json");
             let mut state_path = root.parent().unwrap_or(&root).join("state.sqlite3");
             let mut index_path = root.parent().unwrap_or(&root).join("index.sqlite3");
             let security = SecurityGate::open(security_path)?;

@@ -134,6 +134,7 @@ pub(super) async fn unlock_vault_with_recovery(
     let ready = state.authority_ready.clone();
     let native_capture = state.native_capture.clone();
     let archive_root = state.archive_root.clone();
+    let active_hosted_id = super::hosted_tunnel::active_client_id(&state);
     let commit_gate = state.document_authority_gate.clone();
     let shutdown_requested = state.shutdown_requested.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -172,6 +173,16 @@ pub(super) async fn unlock_vault_with_recovery(
         })();
         match opened {
             Ok(adapter) => {
+                let data_dir = archive_root.parent().unwrap_or(&archive_root);
+                if let Err(error) = super::hosted_tunnel::revoke_orphaned_credentials_for_vault(
+                    &adapter,
+                    &root,
+                    data_dir,
+                    active_hosted_id.as_deref(),
+                ) {
+                    security.lock_if_lease(lease);
+                    return Err(error);
+                }
                 // Same shutdown/publication fence as ordinary password unlock.
                 if let Err(error) = super::publish_owner_capture(
                     archive_root,
