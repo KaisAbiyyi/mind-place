@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 mod browser_registration;
+mod cloud_gateway;
 mod constellation_commands;
 mod document_refresh;
 mod forget_commands;
@@ -66,6 +67,11 @@ struct AppState {
     document_refresh: Arc<DocumentRefreshRegistry>,
     mcp: Arc<Mutex<Option<LocalMcpServer>>>,
     hosted: Arc<Mutex<Option<hosted_tunnel::HostedTunnel>>>,
+    // MP-R1-WP08 cloud-tier gateway session (listener + contained Funnel).
+    gateway: Arc<Mutex<Option<cloud_gateway::GatewaySession>>>,
+    // One authorization core per public name; keeps owner-only breakers.
+    gateway_oauth: Arc<Mutex<Option<Arc<mind_place_integration::oauth::OAuthCore>>>>,
+    gateway_sessions: Arc<std::sync::atomic::AtomicU64>,
     // Cancel flag of the owner import running in this process (MP-IMPORT-APP-01).
     running_import: import_commands::RunningImport,
     // One-dialog-at-a-time gate for native import picker G6.
@@ -1200,12 +1206,15 @@ fn retire_owner_handles(state: &AppState) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
-    let _ = hosted_tunnel::stop_and_revoke(state);
-    state
+    // Listener first, then the gateway (same order as local MCP stop, T11).
+    let local = state
         .mcp
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
+    cloud_gateway::stop(state);
+    let _ = hosted_tunnel::stop_and_revoke(state);
+    drop(local);
 }
 
 fn teardown_owner_session(state: &AppState) -> SecurityStatus {
@@ -1727,6 +1736,9 @@ fn main() {
                 document_refresh: Arc::new(DocumentRefreshRegistry::default()),
                 mcp: Arc::new(Mutex::new(None)),
                 hosted: Arc::new(Mutex::new(None)),
+                gateway: Arc::new(Mutex::new(None)),
+                gateway_oauth: Arc::new(Mutex::new(None)),
+                gateway_sessions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 running_import: Arc::new(Mutex::new(None)),
                 picking_dialog: import_commands::PickingDialog::default(),
                 forget_intents: forget_commands::ForgetIntents::default(),
@@ -1771,6 +1783,17 @@ fn main() {
             hosted_tunnel::get_hosted_tunnel_status,
             hosted_tunnel::start_hosted_tunnel,
             hosted_tunnel::stop_hosted_tunnel,
+            cloud_gateway::get_cloud_gateway_status,
+            cloud_gateway::check_cloud_gateway_setup,
+            cloud_gateway::start_cloud_gateway,
+            cloud_gateway::stop_cloud_gateway,
+            cloud_gateway::register_cloud_client,
+            cloud_gateway::list_cloud_clients,
+            cloud_gateway::revoke_cloud_client,
+            cloud_gateway::reset_cloud_client_pause,
+            cloud_gateway::list_cloud_sign_ins,
+            cloud_gateway::approve_cloud_sign_in,
+            cloud_gateway::deny_cloud_sign_in,
             initialize_security,
             vault_commands::begin_vault_setup,
             vault_commands::resume_vault_setup,
@@ -1997,6 +2020,9 @@ mod shutdown_race_regression_tests {
                 document_refresh: Arc::new(DocumentRefreshRegistry::default()),
                 mcp: Arc::new(Mutex::new(None)),
                 hosted: Arc::new(Mutex::new(None)),
+                gateway: Arc::new(Mutex::new(None)),
+                gateway_oauth: Arc::new(Mutex::new(None)),
+                gateway_sessions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 running_import: Arc::new(Mutex::new(None)),
                 picking_dialog: import_commands::PickingDialog::default(),
                 forget_intents: forget_commands::ForgetIntents::default(),

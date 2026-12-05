@@ -112,7 +112,7 @@ fn open_with_bounded_wait<T>(
 /// No document-authority or Lock gate is held while waiting or while the
 /// operation runs, so Lock stays available; the lease is revalidated after the
 /// operation and once more on the async side before the result is returned.
-async fn with_owner_authority<T: Send + 'static>(
+pub(super) async fn with_owner_authority<T: Send + 'static>(
     state: &AppState,
     lease: UnlockLease,
     operation: impl FnOnce(&StateStore, &SecurityGate) -> Result<T, String> + Send + 'static,
@@ -138,8 +138,14 @@ async fn with_owner_authority<T: Send + 'static>(
 #[tauri::command]
 pub(super) fn stop_local_mcp(state: State<'_, AppState>) -> Result<McpStatus, String> {
     let lease = begin_unlocked(&state)?;
+    // MP-ADR-018 T11: local MCP stop closes the cloud-tier gateway too. Take
+    // the listener first, then stop the gateway: a gateway start that is
+    // still in flight then either sees no listener and refuses, or has
+    // already installed its session and is stopped here.
+    let local = state.mcp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    super::cloud_gateway::stop(&state);
     let tunnel_stop = super::hosted_tunnel::stop_and_revoke(&state);
-    state.mcp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(local);
     finish_unlocked(&state, lease)?;
     tunnel_stop?;
     Ok(McpStatus {

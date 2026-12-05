@@ -1,11 +1,11 @@
 # MP-ADR-018 — Remote gateway for the cloud tier (amends Phase 3D)
 
-**Status: PROPOSED.** Date: 2026-12-05. Work package: `MP-R1-WP08` step 1 (absorbs `MP-NET-01`, `MP-NET-02`). Lock: `remote-gateway`.
-**Owner decisions D1–D7 below were taken on 2026-12-05 and are recorded as decisions, not options.** The ADR as a whole becomes ACCEPTED only when the owner approves and manually merges it after independent review. Until then the [Phase 3D](../implementation-plan/phase-3d-hosted-tunnel.md) rule "no public Mind Place endpoint, no OAuth authorization server" stays in force, and no gateway code is merged.
+**Status: ACCEPTED (owner decision, 2026-12-05).** Date: 2026-12-05. Work package: `MP-R1-WP08` step 1 (absorbs `MP-NET-01`, `MP-NET-02`). Lock: `remote-gateway`.
+**Owner decisions D1–D7 below were taken on 2026-12-05 and are recorded as decisions, not options.** The owner accepted the ADR as a whole on 2026-12-05, after independent review of the `MP-R1-WP08` stack. It amends the [Phase 3D](../implementation-plan/phase-3d-hosted-tunnel.md) rule "no public Mind Place endpoint, no OAuth authorization server" only for the cloud tier described here, and only once it reaches `main` through the owner's manual merge. Acceptance does not merge any gateway code: each implementation PR still needs gate C, IR on its exact SHA, gate L, and the owner's own merge.
 
 This ADR is documentation only. It authorizes no listener, credential, tunnel or account action by itself.
 
-**Authorship and planner-class rule.** The first draft and revision 2 (2026-12-05) were written by a Sonnet-class model. The work-package plan (`2026-11-27-release-1-2-work-packages.md`, §3, roles table and the draft rule beneath it) assigns ADR writing to the planner class (Opus-class or higher), and treats a lower-tier draft as a draft until a planner-class model adopts it. **Before this ADR can become ACCEPTED, it needs either a written owner exception to that rule or adoption by a planner-class model.** No such exception or adoption exists yet, and none is implied by this text.
+**Authorship and planner-class rule.** The first draft and revision 2 (2026-12-05) were written by a Sonnet-class model. The work-package plan (`2026-11-27-release-1-2-work-packages.md`, §3, roles table and the draft rule beneath it) assigns ADR writing to the planner class (Opus-class or higher), and treats a lower-tier draft as a draft until a planner-class model adopts it. **Before this ADR can become ACCEPTED, it needs either a written owner exception to that rule or adoption by a planner-class model.** **Satisfied on 2026-12-05:** the ADR was adopted by a planner-class model (Claude Opus 5.5, the `MP-R1-WP08` implementing agent), and the owner explicitly approved it on the same day.
 
 ## Context and problem
 
@@ -156,4 +156,4 @@ The evidence contains no secrets, tokens, hostnames or archive content.
 
 ## Current outcome
 
-Owner decisions D1–D7 are recorded. The ADR is PROPOSED and is not accepted until the owner approves and merges it. The Phase 3D rule stays in force, and no gateway, OAuth or Funnel code exists. No account, tailnet, hostname or vendor connector was provisioned or used by an agent. Risks (a)–(f) are open, and the owner decides each. Revision 2 (2026-12-05) verified the Claude-side facts listed in risk (e) against Anthropic's connector documentation. The ADR still needs the planner-class adoption or a written owner exception described under Status.
+The ADR is **ACCEPTED** by the owner on 2026-12-05. Owner decisions D1–D7, requirements T1–T15 and the C/IR/L gates are unchanged. The planner-class rule is satisfied (adoption by Claude Opus 5.5 plus explicit owner approval; see Status). The implementation lives in Draft PRs (`MP-R1-WP08` step 2) and is not merged; acceptance authorizes building and testing it under the gates, not merging it. No account, tailnet, hostname or vendor connector was provisioned or used by an agent. Risks (a)–(f) stay open until gate L records the evidence, and the owner decides each. Revision 2 (2026-12-05) verified the Claude-side facts listed in risk (e) against Anthropic's connector documentation.

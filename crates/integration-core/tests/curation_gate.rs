@@ -214,6 +214,7 @@ fn plan_shards_and_enforces_scope_boundary_and_flat_schemas() {
     let plan_reply = mcp::dispatch(
         &core,
         &h.state,
+        mcp::Tier::Local,
         issued.credential(),
         json!({
             "jsonrpc": "2.0",
@@ -258,6 +259,7 @@ fn plan_shards_and_enforces_scope_boundary_and_flat_schemas() {
     let missing_topic = mcp::dispatch(
         &core,
         &h.state,
+        mcp::Tier::Local,
         issued.credential(),
         json!({
             "jsonrpc": "2.0",
@@ -354,6 +356,7 @@ fn plan_shards_and_enforces_scope_boundary_and_flat_schemas() {
     let index_reply = mcp::dispatch(
         &core,
         &h.state,
+        mcp::Tier::Local,
         issued.credential(),
         json!({
             "jsonrpc": "2.0",
@@ -1099,6 +1102,7 @@ fn vault_redacted_source_is_excluded_from_plan_index_and_rejected_at_ingest() {
     let plan_after = mcp::dispatch(
         &core,
         &state,
+        mcp::Tier::Local,
         reader.credential(),
         json!({
             "jsonrpc": "2.0",
@@ -1394,6 +1398,7 @@ fn listed_tools(h: &LegacyHarness, credential: &str) -> Vec<Vec<String>> {
                 mcp::dispatch(
                     &core,
                     &h.state,
+                    mcp::Tier::Local,
                     credential,
                     json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{
                     "_meta":{
@@ -1408,6 +1413,7 @@ fn listed_tools(h: &LegacyHarness, credential: &str) -> Vec<Vec<String>> {
                 mcp::dispatch(
                     &core,
                     &h.state,
+                    mcp::Tier::Local,
                     credential,
                     json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
                     mcp::CLAUDE_LEGACY,

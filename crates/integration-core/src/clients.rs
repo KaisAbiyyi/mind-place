@@ -9,6 +9,14 @@ use zeroize::Zeroizing;
 
 pub const CREDENTIAL_PREFIX: &str = "mpc_v1_";
 pub const HOSTED_TUNNEL_CLIENT_NAME: &str = "Mind Place hosted tunnel (ephemeral read-only)";
+/// MP-R1-WP08: reserved state-id prefix of a registered cloud-tier client
+/// (see `oauth::registry`). The local tier refuses these ids, the cloud tier
+/// requires them, and `ClientAuthority::issue` can never produce one.
+pub const CLOUD_CLIENT_ID_PREFIX: &str = "client:v1:cloud:";
+
+pub fn is_cloud_client_id(id: &str) -> bool {
+    id.starts_with(CLOUD_CLIENT_ID_PREFIX)
+}
 
 /// Reserved for the short-lived hosted tunnel credential so ordinary client
 /// inventory management or startup orphan sweeps cannot collide with user clients.
@@ -85,6 +93,11 @@ impl<'a> ClientAuthority<'a> {
         Ok(IssuedClient { client, credential })
     }
     pub fn rotate(&self, id: &str) -> Result<IssuedClient> {
+        // A cloud registration never holds an `mpc_v1_` credential: rotating
+        // one in would hand a cloud client a local-tier bearer.
+        if is_cloud_client_id(id) {
+            return Err(mind_place_state::StateError::InvalidValue.into());
+        }
         let lease = self.security.require_unlocked()?;
         let credential = new_credential()?;
         let hash = credential_hash(&credential)?;
@@ -162,7 +175,9 @@ impl<'a> ClientAuthority<'a> {
             .state
             .client(id)?
             .ok_or(mind_place_state::StateError::InvalidValue)?;
-        if is_reserved_hosted_tunnel_name(&client.display_name) {
+        // MP-ADR-018 D5: the cloud tier is read-only, so a cloud registration
+        // never receives curation write authority either.
+        if is_reserved_hosted_tunnel_name(&client.display_name) || is_cloud_client_id(id) {
             return Err(mind_place_state::StateError::InvalidValue.into());
         }
         let changed = self.state.grant_client_curation_topic(id, topic_id)?;
@@ -182,11 +197,21 @@ impl<'a> ClientAuthority<'a> {
         Ok(topics)
     }
     pub fn authorize(&self, token: &str, capability: ClientCapability) -> Result<String> {
+        self.authorize_hash(&credential_hash(token)?, capability)
+    }
+
+    /// As `authorize`, for a caller that already holds the stored credential
+    /// hash (the cloud tier resolves it from a gateway access token; it never
+    /// holds an `mpc_v1_` bearer).
+    pub(crate) fn authorize_hash(
+        &self,
+        hash: &str,
+        capability: ClientCapability,
+    ) -> Result<String> {
         let lease = self.security.require_unlocked()?;
-        let hash = credential_hash(token)?;
         let client = self
             .state
-            .authorize_client_hash(&hash, capability)?
+            .authorize_client_hash(hash, capability)?
             .ok_or(IntegrationError::AccessDenied)?;
         self.security.validate_lease(lease)?;
         Ok(client)
@@ -273,15 +298,45 @@ impl IntegrationCore<'_> {
         batch: &ToolBatch,
         observe: &mut dyn FnMut(),
     ) -> Result<ToolBatchResponse> {
+        // The fence and lease are taken before the credential is even parsed,
+        // exactly as before the hash-based split.
+        let _privacy = self.disclosure_fence()?;
+        self.security.require_unlocked()?;
+        let hash = credential_hash(credential)?;
+        self.execute_client_batch_hash_observed(state, &hash, batch, observe)
+    }
+
+    /// MP-R1-WP08: the same credential-gated read, keyed by the stored
+    /// credential hash. The cloud tier reaches it from a gateway access
+    /// token, so it never handles an `mpc_v1_` bearer. Every authority rule
+    /// (read grants, live recheck, policy revision, redaction, audit) is the
+    /// one above; only the way the hash is obtained differs.
+    pub(crate) fn execute_client_batch_hash(
+        &self,
+        state: &StateStore,
+        hash: &str,
+        batch: &ToolBatch,
+    ) -> Result<ToolBatchResponse> {
+        self.execute_client_batch_hash_observed(state, hash, batch, &mut || {})
+    }
+
+    fn execute_client_batch_hash_observed(
+        &self,
+        state: &StateStore,
+        hash: &str,
+        batch: &ToolBatch,
+        observe: &mut dyn FnMut(),
+    ) -> Result<ToolBatchResponse> {
         let observe = std::cell::RefCell::new(observe);
         // MP-9C: one shared privacy disclosure fence spans the argument
         // pre-check, every tool call, the post-result authority check and the
         // returned response. A redaction commit (exclusive) therefore either
         // completes before this batch's first visibility decision or waits
-        // until its response exists. Acquired before any state connection.
+        // until its response exists. Acquired before any state connection
+        // (re-entrant when the caller already holds it).
         let _privacy = self.disclosure_fence()?;
         self.security.require_unlocked()?;
-        let hash = credential_hash(credential)?;
+        let hash = hash.to_owned();
         // One consistent snapshot of the credential, its policy revision and
         // its read grants. A credential with no grants reads nothing (default
         // deny) but is otherwise a normal, authenticated client.

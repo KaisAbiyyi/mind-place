@@ -156,6 +156,7 @@ impl Harness {
         let reply = mcp::dispatch(
             &core,
             &self.state,
+            mcp::Tier::Local,
             cred,
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
                 "_meta":{
