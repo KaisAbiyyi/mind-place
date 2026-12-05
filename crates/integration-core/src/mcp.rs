@@ -95,12 +95,126 @@ pub fn write_catalog() -> Vec<Value> {
         .collect()
 }
 
-fn catalog_for(include_write: bool) -> Vec<Value> {
+/// The listener a request arrived on. Every dispatch names it explicitly:
+/// the catalog and the write decision come from the tier, never from a
+/// credential's grants alone (MP-ADR-018 D5, T12).
+#[derive(Clone, Copy)]
+pub enum Tier<'a> {
+    /// Loopback listener with an `mpc_v1_` bearer. Behaviour is exactly the
+    /// pre-tier behaviour.
+    Local,
+    /// Remote gateway (cloud tier). `tools/list` is always the read catalog,
+    /// write tools are refused before any authority lookup, and `mpc_v1_`
+    /// local bearers are refused. The authenticator turns a gateway access
+    /// token into the principal it was issued for.
+    Cloud(&'a dyn CloudAuthenticator),
+}
+
+impl std::fmt::Debug for Tier<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Local => "Tier::Local",
+            Self::Cloud(_) => "Tier::Cloud",
+        })
+    }
+}
+
+/// Resolves a bearer presented at the cloud listener. Implementations must
+/// return `None` for anything that is not a live gateway access token bound
+/// to the current unlock epoch; they never accept an `mpc_v1_` credential.
+pub trait CloudAuthenticator {
+    fn resolve(&self, bearer: &str) -> Option<CloudPrincipal>;
+}
+
+/// What a cloud access token stands for: the stored credential hash of the
+/// client record that backs the registered cloud client. Holding it grants
+/// nothing by itself; every use re-checks live authority against state.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CloudPrincipal {
+    credential_sha256: String,
+}
+impl CloudPrincipal {
+    pub fn new(credential_sha256: impl Into<String>) -> Self {
+        Self {
+            credential_sha256: credential_sha256.into(),
+        }
+    }
+}
+impl std::fmt::Debug for CloudPrincipal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CloudPrincipal(..)")
+    }
+}
+
+/// The caller after authentication. Never derived from request params.
+enum Authenticated<'a> {
+    Local { bearer: &'a str },
+    Cloud { hash: String },
+}
+
+fn authenticate<'a>(
+    core: &IntegrationCore<'_>,
+    state: &StateStore,
+    tier: Tier<'_>,
+    bearer: &'a str,
+) -> Option<(String, Authenticated<'a>)> {
+    let authority = crate::ClientAuthority::new(state, core.security);
+    match tier {
+        Tier::Local => authority
+            .authorize(bearer, ClientCapability::Read)
+            .ok()
+            .map(|client| (client, Authenticated::Local { bearer })),
+        Tier::Cloud(authenticator) => {
+            // T12: a local-tier credential is never accepted on the cloud tier.
+            if bearer.starts_with(crate::CREDENTIAL_PREFIX) {
+                return None;
+            }
+            let principal = authenticator.resolve(bearer)?;
+            authority
+                .authorize_hash(&principal.credential_sha256, ClientCapability::Read)
+                .ok()
+                .map(|client| {
+                    (
+                        client,
+                        Authenticated::Cloud {
+                            hash: principal.credential_sha256,
+                        },
+                    )
+                })
+        }
+    }
+}
+
+fn still_authorized(
+    core: &IntegrationCore<'_>,
+    state: &StateStore,
+    caller: &Authenticated<'_>,
+) -> bool {
+    let authority = crate::ClientAuthority::new(state, core.security);
+    match caller {
+        Authenticated::Local { bearer } => authority.authorize(bearer, ClientCapability::Read),
+        Authenticated::Cloud { hash } => authority.authorize_hash(hash, ClientCapability::Read),
+    }
+    .is_ok()
+}
+
+/// The tool catalog for a tier. On the cloud tier the write catalog is never
+/// added and the curation grant is not even consulted.
+fn catalog_for(tier: Tier<'_>, has_curation_grant: impl FnOnce() -> bool) -> Vec<Value> {
     let mut tools = catalog();
-    if include_write {
-        tools.extend(write_catalog());
+    match tier {
+        Tier::Local => {
+            if has_curation_grant() {
+                tools.extend(write_catalog());
+            }
+        }
+        Tier::Cloud(_) => {}
     }
     tools
+}
+
+fn cloud_write_refused(id: Value) -> McpReply {
+    McpReply::error(403, id, -32001, "Write not permitted")
 }
 
 fn write_error(id: Value, error: crate::IntegrationError) -> McpReply {
@@ -126,9 +240,13 @@ fn valid_id(id: &Value) -> bool {
 /// After strict HTTP Host/Origin/content-type/size and bearer extraction.
 /// Every method authenticates before protocol discovery or tool enumeration.
 /// Header mirrors for modern MCP must agree with the JSON request verbatim.
+/// `tier` is mandatory: the loopback transport passes `Tier::Local`, the
+/// remote gateway passes `Tier::Cloud`.
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch(
     core: &IntegrationCore<'_>,
     state: &StateStore,
+    tier: Tier<'_>,
     bearer: &str,
     message: Value,
     protocol: &str,
@@ -190,13 +308,25 @@ pub fn dispatch(
         return McpReply::error(400, id, -32602, "Invalid params");
     }
 
+    // MP-ADR-018 T12/D5: on the cloud tier a write tool is refused before any
+    // authority lookup (no credential resolution, no grant query, no audit
+    // row), so no grant can ever open it there.
+    if matches!(tier, Tier::Cloud(_))
+        && method == "tools/call"
+        && params
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(WriteToolName::parse)
+            .is_some()
+    {
+        return cloud_write_refused(id);
+    }
+
     // Authentication is mandatory even for initialize, discovery, ping and
     // tools/list. No client ever identifies itself via untrusted request params.
-    let client_id = match crate::ClientAuthority::new(state, core.security)
-        .authorize(bearer, ClientCapability::Read)
-    {
-        Ok(client_id) => client_id,
-        Err(_) => return McpReply::error(401, id, -32001, "Unauthorized"),
+    let (client_id, caller) = match authenticate(core, state, tier, bearer) {
+        Some(authenticated) => authenticated,
+        None => return McpReply::error(401, id, -32001, "Unauthorized"),
     };
 
     if id.is_null() {
@@ -231,14 +361,16 @@ pub fn dispatch(
             if params.get("cursor").is_some() {
                 return McpReply::error(400, id, -32602, "Invalid params");
             }
-            // Write tools are advertised only to a credential that holds an
-            // owner-issued curation grant; everyone else sees the read-only
-            // catalog exactly as before.
-            let include_write = state.client_has_curation_grant(&client_id).unwrap_or(false);
+            // Local tier: write tools are advertised only to a credential that
+            // holds an owner-issued curation grant; everyone else sees the
+            // read-only catalog exactly as before. Cloud tier: read only.
+            let tools = catalog_for(tier, || {
+                state.client_has_curation_grant(&client_id).unwrap_or(false)
+            });
             if modern {
-                json!({"resultType":"complete","tools":catalog_for(include_write),"ttlMs":0,"cacheScope":"private","_meta":meta()})
+                json!({"resultType":"complete","tools":tools,"ttlMs":0,"cacheScope":"private","_meta":meta()})
             } else {
-                json!({"tools":catalog_for(include_write)})
+                json!({"tools":tools})
             }
         }
         "tools/call" => {
@@ -250,6 +382,12 @@ pub fn dispatch(
             let (label, origin, payload) = if let Some(write_tool) =
                 tool_name.and_then(WriteToolName::parse)
             {
+                let bearer = match caller {
+                    Authenticated::Local { bearer } => bearer,
+                    // Already refused above; kept explicit so the write path
+                    // can never be reached with a cloud principal.
+                    Authenticated::Cloud { .. } => return cloud_write_refused(id),
+                };
                 match core.execute_client_curation_write(state, bearer, write_tool, &arguments) {
                     Ok(receipt) => (
                         write_tool.as_str(),
@@ -267,16 +405,21 @@ pub fn dispatch(
                     Some("topic_index") => ToolName::TopicIndex,
                     _ => return McpReply::error(404, id, -32602, "Unknown tool"),
                 };
-                let response = match core.execute_client_batch(
-                    state,
-                    bearer,
-                    &ToolBatch {
-                        calls: vec![ToolCall {
-                            name: tool,
-                            arguments,
-                        }],
-                    },
-                ) {
+                let batch = ToolBatch {
+                    calls: vec![ToolCall {
+                        name: tool,
+                        arguments,
+                    }],
+                };
+                let executed = match &caller {
+                    Authenticated::Local { bearer } => {
+                        core.execute_client_batch(state, bearer, &batch)
+                    }
+                    Authenticated::Cloud { hash } => {
+                        core.execute_client_batch_hash(state, hash, &batch)
+                    }
+                };
+                let response = match executed {
                     Ok(reply) => reply,
                     Err(
                         crate::IntegrationError::AccessDenied | crate::IntegrationError::Locked,
@@ -291,10 +434,11 @@ pub fn dispatch(
                     }
                     Err(_) => return McpReply::error(500, id, -32603, "Internal error"),
                 };
-                if tool == ToolName::CurationPlan {
+                if tool == ToolName::CurationPlan && matches!(caller, Authenticated::Local { .. }) {
                     // Issuing a plan to a credential that holds a curation
                     // grant for its topic is what lets that credential (and
-                    // only it) submit records for the run.
+                    // only it) submit records for the run. The cloud tier has
+                    // no write path, so it never registers a plan.
                     crate::register_issued_plan(state, &client_id, &response.results[0].result);
                 }
                 let origin = match tool {
@@ -321,10 +465,7 @@ pub fn dispatch(
     };
     // A read permit can be withdrawn while preparing a discovery/list result,
     // so recheck the live authority before disclosure.
-    if crate::ClientAuthority::new(state, core.security)
-        .authorize(bearer, ClientCapability::Read)
-        .is_err()
-    {
+    if !still_authorized(core, state, &caller) {
         return McpReply::error(403, id, -32001, "Access revoked");
     }
     McpReply::ok(id, result)

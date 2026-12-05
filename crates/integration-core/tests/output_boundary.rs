@@ -129,6 +129,7 @@ impl Fixture {
         dispatch(
             &self.core(),
             &self.state,
+            mcp::Tier::Local,
             &self.token,
             json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":params}),
             version,

@@ -93,6 +93,7 @@ impl Fixture {
         dispatch(
             &self.core(),
             &self.state,
+            mcp::Tier::Local,
             &self.token,
             json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
             MODERN,
@@ -143,6 +144,7 @@ fn legacy_handshake_and_modern_header_guards() {
     let hello = dispatch(
         &f.core(),
         &f.state,
+        mcp::Tier::Local,
         &f.token,
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":LEGACY,"capabilities":{},"clientInfo":{"name":"codex","version":"1"}}}),
         LEGACY,
@@ -156,6 +158,7 @@ fn legacy_handshake_and_modern_header_guards() {
     let mismatched = dispatch(
         &f.core(),
         &f.state,
+        mcp::Tier::Local,
         &f.token,
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
   "params":{"_meta":meta(),"name":"memory_search","arguments":{"queries":["amber"]}}}),
@@ -167,6 +170,7 @@ fn legacy_handshake_and_modern_header_guards() {
     let forbidden = dispatch(
         &f.core(),
         &f.state,
+        mcp::Tier::Local,
         "no-token",
         json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":meta()}}),
         MODERN,
@@ -189,6 +193,7 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
         let hello = dispatch(
             &f.core(),
             &f.state,
+            mcp::Tier::Local,
             &f.token,
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                 "protocolVersion":version,"capabilities":{},
@@ -203,6 +208,7 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
         let listed = dispatch(
             &f.core(),
             &f.state,
+            mcp::Tier::Local,
             &f.token,
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
             version,
@@ -222,6 +228,7 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
         let search = dispatch(
             &f.core(),
             &f.state,
+            mcp::Tier::Local,
             &f.token,
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
                 "name":"memory_search","arguments":{"queries":["amber eclipse"]}
@@ -244,6 +251,7 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
             let fetch = dispatch(
                 &f.core(),
                 &f.state,
+                mcp::Tier::Local,
                 &f.token,
                 json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
                     "name":"memory_fetch","arguments":{
@@ -276,6 +284,7 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
         let context = dispatch(
             &f.core(),
             &f.state,
+            mcp::Tier::Local,
             &f.token,
             json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{
                 "name":"context_build","arguments":{"queries":["amber eclipse"]}
@@ -290,6 +299,7 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
         let initialized = dispatch(
             &f.core(),
             &f.state,
+            mcp::Tier::Local,
             &f.token,
             json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}),
             version,
@@ -303,6 +313,7 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
     let unsupported = dispatch(
         &f.core(),
         &f.state,
+        mcp::Tier::Local,
         &f.token,
         json!({"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}),
         "2025-01-01",
@@ -315,6 +326,7 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
     let unauthenticated = dispatch(
         &f.core(),
         &f.state,
+        mcp::Tier::Local,
         "not-a-token",
         json!({"jsonrpc":"2.0","id":10,"method":"initialize",
             "params":{"protocolVersion":mcp::CLAUDE_LEGACY,"capabilities":{}}}),

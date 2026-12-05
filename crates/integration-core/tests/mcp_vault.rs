@@ -77,6 +77,7 @@ fn vaulted_mcp_read_is_keyed_authorized_and_revoked_on_lock() {
     let reply = mcp::dispatch(
         &core,
         &authority,
+        mcp::Tier::Local,
         credential,
         request.clone(),
         mcp::MODERN,
@@ -94,6 +95,7 @@ fn vaulted_mcp_read_is_keyed_authorized_and_revoked_on_lock() {
     let unauthorized = mcp::dispatch(
         &core,
         &authority,
+        mcp::Tier::Local,
         "mpc_v1_invalid",
         request.clone(),
         mcp::MODERN,
@@ -107,6 +109,7 @@ fn vaulted_mcp_read_is_keyed_authorized_and_revoked_on_lock() {
     let revoked = mcp::dispatch(
         &core,
         &authority,
+        mcp::Tier::Local,
         credential,
         request.clone(),
         mcp::MODERN,
@@ -118,6 +121,7 @@ fn vaulted_mcp_read_is_keyed_authorized_and_revoked_on_lock() {
     let locked = mcp::dispatch(
         &core,
         &authority,
+        mcp::Tier::Local,
         credential,
         request,
         mcp::MODERN,

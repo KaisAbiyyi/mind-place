@@ -487,6 +487,7 @@ async fn dispatch_parsed_request(
                 mcp::dispatch(
                     &core,
                     &state,
+                    mcp::Tier::Local,
                     &authorization,
                     parsed,
                     &version,
@@ -514,6 +515,7 @@ async fn dispatch_parsed_request(
                 mcp::dispatch(
                     &core,
                     &state,
+                    mcp::Tier::Local,
                     &authorization,
                     parsed,
                     &version,
