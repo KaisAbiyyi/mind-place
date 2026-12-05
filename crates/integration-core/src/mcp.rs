@@ -160,9 +160,12 @@ fn authenticate<'a>(
 ) -> Option<(String, Authenticated<'a>)> {
     let authority = crate::ClientAuthority::new(state, core.security);
     match tier {
+        // A cloud registration is never a local-tier client, even if a
+        // credential were somehow attached to it.
         Tier::Local => authority
             .authorize(bearer, ClientCapability::Read)
             .ok()
+            .filter(|client| !crate::clients::is_cloud_client_id(client))
             .map(|client| (client, Authenticated::Local { bearer })),
         Tier::Cloud(authenticator) => {
             // T12: a local-tier credential is never accepted on the cloud tier.
@@ -170,9 +173,11 @@ fn authenticate<'a>(
                 return None;
             }
             let principal = authenticator.resolve(bearer)?;
+            // Only a registered cloud client may act on the cloud tier.
             authority
                 .authorize_hash(&principal.credential_sha256, ClientCapability::Read)
                 .ok()
+                .filter(|client| crate::clients::is_cloud_client_id(client))
                 .map(|client| {
                     (
                         client,
@@ -192,10 +197,13 @@ fn still_authorized(
 ) -> bool {
     let authority = crate::ClientAuthority::new(state, core.security);
     match caller {
-        Authenticated::Local { bearer } => authority.authorize(bearer, ClientCapability::Read),
-        Authenticated::Cloud { hash } => authority.authorize_hash(hash, ClientCapability::Read),
+        Authenticated::Local { bearer } => authority
+            .authorize(bearer, ClientCapability::Read)
+            .is_ok_and(|client| !crate::clients::is_cloud_client_id(&client)),
+        Authenticated::Cloud { hash } => authority
+            .authorize_hash(hash, ClientCapability::Read)
+            .is_ok_and(|client| crate::clients::is_cloud_client_id(&client)),
     }
-    .is_ok()
 }
 
 /// The tool catalog for a tier. On the cloud tier the write catalog is never

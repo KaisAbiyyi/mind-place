@@ -17,6 +17,7 @@ pub mod clients;
 pub mod curation_gate;
 pub mod curation_write;
 pub mod mcp;
+pub mod oauth;
 pub mod output_boundary;
 pub mod transport;
 pub use clients::{ClientAuthority, IssuedClient, CREDENTIAL_PREFIX};

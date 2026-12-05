@@ -9,6 +9,14 @@ use zeroize::Zeroizing;
 
 pub const CREDENTIAL_PREFIX: &str = "mpc_v1_";
 pub const HOSTED_TUNNEL_CLIENT_NAME: &str = "Mind Place hosted tunnel (ephemeral read-only)";
+/// MP-R1-WP08: reserved state-id prefix of a registered cloud-tier client
+/// (see `oauth::registry`). The local tier refuses these ids, the cloud tier
+/// requires them, and `ClientAuthority::issue` can never produce one.
+pub const CLOUD_CLIENT_ID_PREFIX: &str = "client:v1:cloud:";
+
+pub fn is_cloud_client_id(id: &str) -> bool {
+    id.starts_with(CLOUD_CLIENT_ID_PREFIX)
+}
 
 /// Reserved for the short-lived hosted tunnel credential so ordinary client
 /// inventory management or startup orphan sweeps cannot collide with user clients.
@@ -85,6 +93,11 @@ impl<'a> ClientAuthority<'a> {
         Ok(IssuedClient { client, credential })
     }
     pub fn rotate(&self, id: &str) -> Result<IssuedClient> {
+        // A cloud registration never holds an `mpc_v1_` credential: rotating
+        // one in would hand a cloud client a local-tier bearer.
+        if is_cloud_client_id(id) {
+            return Err(mind_place_state::StateError::InvalidValue.into());
+        }
         let lease = self.security.require_unlocked()?;
         let credential = new_credential()?;
         let hash = credential_hash(&credential)?;
@@ -162,7 +175,9 @@ impl<'a> ClientAuthority<'a> {
             .state
             .client(id)?
             .ok_or(mind_place_state::StateError::InvalidValue)?;
-        if is_reserved_hosted_tunnel_name(&client.display_name) {
+        // MP-ADR-018 D5: the cloud tier is read-only, so a cloud registration
+        // never receives curation write authority either.
+        if is_reserved_hosted_tunnel_name(&client.display_name) || is_cloud_client_id(id) {
             return Err(mind_place_state::StateError::InvalidValue.into());
         }
         let changed = self.state.grant_client_curation_topic(id, topic_id)?;

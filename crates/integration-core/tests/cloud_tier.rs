@@ -1,13 +1,17 @@
 //! MP-R1-WP08 step 2a: the explicit tier on `mcp::dispatch` (MP-ADR-018 D5,
-//! T12). Synthetic data only, deterministic, no timing. The cloud tier here is
-//! driven by a test authenticator; the real gateway token store arrives in a
-//! later step. Tool counts are never hard-coded: expectations are derived from
-//! `mcp::catalog()` and `write_tool_catalog()`.
+//! T12). Synthetic data only, deterministic, no timing. Since step 2b the
+//! cloud tier is driven by real registrations and gateway access tokens from
+//! the socketless OAuth core. Tool counts are never hard-coded: expectations
+//! are derived from `mcp::catalog()` and `write_tool_catalog()`.
 use mind_place_archive::{ArchiveStore, Capture, Message};
 use mind_place_index::{conversation_source_id, IndexStore};
 use mind_place_integration::{
-    mcp::{self, CloudAuthenticator, CloudPrincipal, Tier},
-    write_tool_catalog, ClientAuthority, IntegrationCore, IssuedClient,
+    mcp::{self, Tier},
+    oauth::{
+        pkce_s256, AuthorizeRequest, ClientClass, ClientMode, ConsentOutcome, GatewayHost, Limits,
+        ManualClock, OAuthCore, RegisteredClient, TokenRequest,
+    },
+    register_issued_plan, write_tool_catalog, ClientAuthority, IntegrationCore, IssuedClient,
 };
 use mind_place_security::SecurityGate;
 use mind_place_state::{
@@ -15,27 +19,15 @@ use mind_place_state::{
     TopicMemberRole,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use zeroize::Zeroizing;
 
 const CONV: &str = "33333333-3333-4333-8333-333333333333";
 const TOPIC: &str = "topic:v1:alpha";
 const MSG: &str = "Cloud tier message about gateway rate limiting and refresh rotation.";
-
-/// Maps `cloud:<mpc credential>` to the backing client's credential hash, the
-/// way the gateway token store maps an access token to its client. It would
-/// also happily map a raw `mpc_v1_` bearer, so the dispatch-level refusal of
-/// local credentials on the cloud tier is what the tests observe.
-struct TestAuthenticator;
-impl CloudAuthenticator for TestAuthenticator {
-    fn resolve(&self, bearer: &str) -> Option<CloudPrincipal> {
-        let credential = bearer.strip_prefix("cloud:").unwrap_or(bearer);
-        Some(CloudPrincipal::new(format!(
-            "{:x}",
-            Sha256::digest(credential.as_bytes())
-        )))
-    }
-}
+const CLAUDE_CB: &str = "https://claude.ai/api/mcp/auth_callback";
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
 struct Harness {
     _dir: tempfile::TempDir,
@@ -43,7 +35,14 @@ struct Harness {
     state: StateStore,
     index: IndexStore,
     security: SecurityGate,
+    oauth: OAuthCore,
     source: String,
+}
+
+/// A registered cloud client and a live access token for it.
+struct CloudClient {
+    registered: RegisteredClient,
+    access: String,
 }
 
 impl Harness {
@@ -105,12 +104,18 @@ impl Harness {
                 confidence: None,
             })
             .unwrap();
+        let oauth = OAuthCore::new(
+            GatewayHost::parse("machine.example-tailnet.ts.net").unwrap(),
+            Arc::new(ManualClock::default()),
+            Limits::default(),
+        );
         Self {
             _dir: dir,
             archive,
             state,
             index,
             security,
+            oauth,
             source,
         }
     }
@@ -123,9 +128,9 @@ impl Harness {
         ClientAuthority::new(&self.state, &self.security)
     }
 
-    /// A read client granted the one source and the owner's per-topic
-    /// curation grant: the strongest grant set a client can hold.
-    fn curator(&self) -> IssuedClient {
+    /// A local read client granted the source and the per-topic curation
+    /// grant: the strongest grant set a local client can hold.
+    fn local_curator(&self) -> IssuedClient {
         let issued = self
             .owner()
             .issue("Curator", &[ClientCapability::Read])
@@ -138,6 +143,82 @@ impl Harness {
             .grant_curation_topic(&issued.client.id, TOPIC)
             .unwrap());
         issued
+    }
+
+    /// A registered cloud client with a read grant and a live access token.
+    /// With `slipped_curation_grant`, a curation grant is written straight
+    /// into state (the owner API refuses it for cloud clients), to prove the
+    /// tier, not the grant, decides.
+    fn cloud_client(&self, slipped_curation_grant: bool) -> CloudClient {
+        let registered = self
+            .oauth
+            .register_client(
+                &self.state,
+                &self.security,
+                "Claude",
+                ClientClass::Claude,
+                ClientMode::Confidential,
+            )
+            .unwrap();
+        let id = registered.record.id.clone();
+        self.owner()
+            .grant_read_sources(&id, std::slice::from_ref(&self.source))
+            .unwrap();
+        if slipped_curation_grant {
+            assert!(self.owner().grant_curation_topic(&id, TOPIC).is_err());
+            assert!(self.state.grant_client_curation_topic(&id, TOPIC).unwrap());
+            assert!(self.state.client_has_curation_grant(&id).unwrap());
+        }
+        let handle = self
+            .oauth
+            .authorize(
+                &self.state,
+                &self.security,
+                &AuthorizeRequest {
+                    response_type: Some("code".into()),
+                    client_id: Some(registered.client_id().into()),
+                    redirect_uri: Some(CLAUDE_CB.into()),
+                    code_challenge: pkce_s256(VERIFIER),
+                    code_challenge_method: Some("S256".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        self.oauth
+            .approve(&self.state, &self.security, &handle.id)
+            .unwrap();
+        let ConsentOutcome::Redirect(url) = handle.outcome.borrow().clone() else {
+            panic!("approval must redirect");
+        };
+        let code = url
+            .split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
+        let tokens = self
+            .oauth
+            .token(
+                &self.state,
+                &self.security,
+                &TokenRequest {
+                    grant_type: Some("authorization_code".into()),
+                    code: Some(Zeroizing::new(code.into())),
+                    redirect_uri: Some(CLAUDE_CB.into()),
+                    code_verifier: Some(Zeroizing::new(VERIFIER.into())),
+                    refresh_token: None,
+                    resource: None,
+                    client_id: Some(registered.client_id().into()),
+                    client_secret: registered.client_secret().map(|s| Zeroizing::new(s.into())),
+                    basic: None,
+                },
+            )
+            .unwrap();
+        CloudClient {
+            access: tokens.access_token().to_owned(),
+            registered,
+        }
     }
 
     fn call(
@@ -183,8 +264,12 @@ impl Harness {
         }
     }
 
-    fn tool_names(&self, tier: Tier<'_>, bearer: &str, modern: bool) -> BTreeSet<String> {
-        let reply = self.call(tier, bearer, modern, "tools/list", json!({}));
+    fn cloud(&self, bearer: &str, modern: bool, method: &str, params: Value) -> mcp::McpReply {
+        let auth = self.oauth.authenticator(&self.security);
+        self.call(Tier::Cloud(&auth), bearer, modern, method, params)
+    }
+
+    fn tool_names(&self, reply: mcp::McpReply) -> BTreeSet<String> {
         assert_eq!(reply.status, 200, "{:?}", reply.body);
         names(&reply.body.unwrap()["result"]["tools"])
     }
@@ -214,36 +299,40 @@ fn write_names() -> BTreeSet<String> {
         .collect()
 }
 
-fn cloud_bearer(client: &IssuedClient) -> String {
-    format!("cloud:{}", client.credential())
-}
-
 #[test]
 fn cloud_tier_lists_only_the_read_catalog_even_with_a_curation_grant() {
     let h = Harness::new();
-    let curator = h.curator();
-    let auth = TestAuthenticator;
+    let curator = h.local_curator();
+    let cloud = h.cloud_client(true);
     assert!(!write_names().is_empty());
     assert!(read_names().is_disjoint(&write_names()));
     for modern in [true, false] {
         // Local tier: unchanged, the grant opens the write catalog.
-        let local = h.tool_names(Tier::Local, curator.credential(), modern);
+        let local = h.tool_names(h.call(
+            Tier::Local,
+            curator.credential(),
+            modern,
+            "tools/list",
+            json!({}),
+        ));
         let expected_local: BTreeSet<_> = read_names().union(&write_names()).cloned().collect();
         assert_eq!(local, expected_local, "local tier must be unchanged");
-        // Cloud tier: same client, same grant, read catalog only.
-        let cloud = h.tool_names(Tier::Cloud(&auth), &cloud_bearer(&curator), modern);
-        assert_eq!(cloud, read_names());
-        assert!(cloud.is_disjoint(&write_names()));
+        // Cloud tier: a client that holds a curation grant sees read only.
+        let listed = h.tool_names(h.cloud(&cloud.access, modern, "tools/list", json!({})));
+        assert_eq!(listed, read_names());
+        assert!(listed.is_disjoint(&write_names()));
     }
 }
 
 #[test]
 fn cloud_tier_refuses_write_tools_before_any_authority_lookup_and_changes_nothing() {
     let h = Harness::new();
-    let curator = h.curator();
-    let auth = TestAuthenticator;
+    let curator = h.local_curator();
+    let cloud = h.cloud_client(true);
+    let cloud_id = cloud.registered.record.id.clone();
 
-    // A real run, planned on the local tier, so a write would otherwise land.
+    // A real plan, registered as a write run for the cloud client, so a write
+    // would otherwise have somewhere to land.
     let plan = h.call(
         Tier::Local,
         curator.credential(),
@@ -253,23 +342,22 @@ fn cloud_tier_refuses_write_tools_before_any_authority_lookup_and_changes_nothin
     );
     assert_eq!(plan.status, 200, "{:?}", plan.body);
     let plan = plan.body.unwrap()["result"]["structuredContent"].clone();
+    let mut plan_body = plan.clone();
+    plan_body.as_object_mut().unwrap().remove("_mp_boundary");
+    assert!(register_issued_plan(&h.state, &cloud_id, &plan_body));
     let run_id = plan["run_id"].as_str().unwrap().to_owned();
     let shard_id = plan["shards"][0]["shard_id"].as_str().unwrap().to_owned();
     let submit = json!({"run_id": run_id, "shard_id": shard_id, "records": []});
 
-    let audit_before = h.audit_len(&curator.client.id);
+    let audit_before = h.audit_len(&cloud_id);
+    let unknown = format!("mpg_at_v1_{}", "0".repeat(64));
     for modern in [true, false] {
         for tool in write_names() {
-            for bearer in [
-                cloud_bearer(&curator),
-                // Unknown and malformed bearers get the same refusal: the
-                // decision is taken before the bearer is even resolved.
-                "cloud:not-a-credential".to_owned(),
-                String::new(),
-            ] {
-                let reply = h.call(
-                    Tier::Cloud(&auth),
-                    &bearer,
+            // Unknown and empty bearers get the same refusal: the decision is
+            // taken before the bearer is even resolved.
+            for bearer in [cloud.access.as_str(), unknown.as_str(), ""] {
+                let reply = h.cloud(
+                    bearer,
                     modern,
                     "tools/call",
                     json!({"name": tool, "arguments": submit}),
@@ -282,68 +370,55 @@ fn cloud_tier_refuses_write_tools_before_any_authority_lookup_and_changes_nothin
         }
     }
     // No authority lookup happened: not a single audit row was written.
-    assert_eq!(h.audit_len(&curator.client.id), audit_before);
-    // Nothing was staged: the run still has no generation and no records.
-    let snapshot = h
-        .state
-        .staged_run_snapshot(&curator.client.id, &run_id)
-        .unwrap();
+    assert_eq!(h.audit_len(&cloud_id), audit_before);
+    // Nothing was staged, and the run itself is untouched.
+    let snapshot = h.state.staged_run_snapshot(&cloud_id, &run_id).unwrap();
     assert!(snapshot.generation.is_none());
     assert!(snapshot.records.is_empty());
-    // The local tier for the same client is unaffected: the run is still
-    // registered for writes there.
     assert!(h
         .state
-        .load_curation_run(&curator.client.id, &run_id)
+        .load_curation_run(&cloud_id, &run_id)
         .unwrap()
         .is_some());
 }
 
 #[test]
-fn cloud_tier_refuses_local_credentials_and_unknown_or_revoked_principals() {
+fn tiers_never_accept_each_others_credentials() {
     let h = Harness::new();
-    let curator = h.curator();
-    let auth = TestAuthenticator;
+    let curator = h.local_curator();
+    let cloud = h.cloud_client(false);
     for modern in [true, false] {
-        // The test authenticator WOULD resolve a raw mpc_v1_ credential; the
-        // tier refuses it first (T12).
-        let local_bearer = h.call(
-            Tier::Cloud(&auth),
-            curator.credential(),
-            modern,
-            "tools/list",
-            json!({}),
-        );
-        assert_eq!(local_bearer.status, 401);
-        let unknown = h.call(
-            Tier::Cloud(&auth),
-            "cloud:unknown",
+        // T12: an mpc_v1_ credential is refused on the cloud tier...
+        let local_on_cloud = h.cloud(curator.credential(), modern, "tools/list", json!({}));
+        assert_eq!(local_on_cloud.status, 401);
+        // ...and a gateway access token is refused on the local tier.
+        let cloud_on_local = h.call(Tier::Local, &cloud.access, modern, "tools/list", json!({}));
+        assert_eq!(cloud_on_local.status, 401);
+        let unknown = h.cloud(
+            &format!("mpg_at_v1_{}", "0".repeat(64)),
             modern,
             "tools/list",
             json!({}),
         );
         assert_eq!(unknown.status, 401);
     }
-    h.owner().revoke(&curator.client.id).unwrap();
-    let revoked = h.call(
-        Tier::Cloud(&auth),
-        &cloud_bearer(&curator),
-        true,
-        "tools/list",
-        json!({}),
+    // Revocation through the ordinary owner API (bypassing the gateway's own
+    // purge) is effective at once, because dispatch re-checks live authority.
+    h.owner().revoke(&cloud.registered.record.id).unwrap();
+    assert_eq!(
+        h.cloud(&cloud.access, true, "tools/list", json!({})).status,
+        401
     );
-    assert_eq!(revoked.status, 401);
 }
 
 #[test]
 fn cloud_tier_reads_through_the_untrusted_data_envelope_and_never_enables_writes() {
     let h = Harness::new();
-    let curator = h.curator();
-    let auth = TestAuthenticator;
+    let cloud = h.cloud_client(true);
+    let cloud_id = cloud.registered.record.id.clone();
     for modern in [true, false] {
-        let search = h.call(
-            Tier::Cloud(&auth),
-            &cloud_bearer(&curator),
+        let search = h.cloud(
+            &cloud.access,
             modern,
             "tools/call",
             json!({"name":"memory_search","arguments":{"queries":["rate limiting"]}}),
@@ -362,10 +437,9 @@ fn cloud_tier_reads_through_the_untrusted_data_envelope_and_never_enables_writes
     }
 
     // A plan issued over the cloud tier is a read; it must not register the
-    // run for writes, so the cloud tier can never open a write run.
-    let plan = h.call(
-        Tier::Cloud(&auth),
-        &cloud_bearer(&curator),
+    // run for writes, even for a client that holds a curation grant.
+    let plan = h.cloud(
+        &cloud.access,
         true,
         "tools/call",
         json!({"name":"curation_plan","arguments":{"topic":"alpha","include_covered":false}}),
@@ -375,7 +449,7 @@ fn cloud_tier_reads_through_the_untrusted_data_envelope_and_never_enables_writes
     let run_id = plan["run_id"].as_str().unwrap().to_owned();
     assert!(h
         .state
-        .load_curation_run(&curator.client.id, &run_id)
+        .load_curation_run(&cloud_id, &run_id)
         .unwrap()
         .is_none());
 }

@@ -1,0 +1,771 @@
+//! MP-R1-WP08 step 2b: the socketless cloud-tier OAuth core (MP-ADR-018).
+//! Gate C cases C2–C7 and C14 at the core level, plus T11 and T13.
+//! Deterministic: an injected `ManualClock`, no sleeps, no sockets, synthetic
+//! clients only.
+use mind_place_integration::oauth::{
+    pkce_s256, AuthorizeError, AuthorizeRequest, Budget, ClientClass, ClientMode, ConsentOutcome,
+    GatewayHost, LimitDecision, LimitKey, Limits, ManualClock, OAuthCore, RegisteredClient,
+    TokenError, TokenRequest, TokenResponse, Window, ACCESS_TOKEN_TTL_MS, AUTH_CODE_TTL_MS,
+    REFRESH_TOKEN_TTL_MS,
+};
+use mind_place_integration::ClientAuthority;
+use mind_place_security::SecurityGate;
+use mind_place_state::{ClientCapability, StateStore};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+const HOST: &str = "machine.example-tailnet.ts.net";
+const CLAUDE_CB: &str = "https://claude.ai/api/mcp/auth_callback";
+const GEMINI_CB: &str = "https://oauth-redirect.googleusercontent.com/r/app-id-example-com";
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    state: StateStore,
+    security: SecurityGate,
+    clock: Arc<ManualClock>,
+    core: OAuthCore,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with_limits(Limits::default())
+    }
+
+    fn with_limits(limits: Limits) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(dir.path().join("state.sqlite3")).unwrap();
+        let security = SecurityGate::open(dir.path().join("security.json")).unwrap();
+        security.initialize(b"synthetic-wp8-oauth").unwrap();
+        let clock = Arc::new(ManualClock::default());
+        let core = OAuthCore::new(GatewayHost::parse(HOST).unwrap(), clock.clone(), limits);
+        Self {
+            _dir: dir,
+            state,
+            security,
+            clock,
+            core,
+        }
+    }
+
+    fn register(&self, class: ClientClass, mode: ClientMode) -> RegisteredClient {
+        self.core
+            .register_client(&self.state, &self.security, "Synthetic client", class, mode)
+            .unwrap()
+    }
+
+    fn authorize_req(&self, client: &RegisteredClient, redirect: &str) -> AuthorizeRequest {
+        AuthorizeRequest {
+            response_type: Some("code".into()),
+            client_id: Some(client.client_id().into()),
+            redirect_uri: Some(redirect.into()),
+            code_challenge: pkce_s256(VERIFIER),
+            code_challenge_method: Some("S256".into()),
+            state: Some("opaque state/1".into()),
+            scope: None,
+            resource: None,
+        }
+    }
+
+    /// authorize -> owner approves -> code from the redirect.
+    fn code_for(&self, client: &RegisteredClient, request: &AuthorizeRequest) -> String {
+        let handle = self
+            .core
+            .authorize(&self.state, &self.security, request)
+            .unwrap();
+        self.core
+            .approve(&self.state, &self.security, &handle.id)
+            .unwrap();
+        let ConsentOutcome::Redirect(url) = handle.outcome.borrow().clone() else {
+            panic!("approval must redirect");
+        };
+        let redirect = request.redirect_uri.as_deref().unwrap();
+        assert!(
+            url.starts_with(&format!("{redirect}?code=mpg_ac_v1_")),
+            "{url}"
+        );
+        assert!(url.contains("&state=opaque%20state%2F1"));
+        assert!(url.contains("&iss=https%3A%2F%2Fmachine.example-tailnet.ts.net"));
+        let _ = client;
+        url.split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn exchange(
+        &self,
+        client: &RegisteredClient,
+        code: &str,
+        verifier: &str,
+        redirect: &str,
+    ) -> Result<TokenResponse, TokenError> {
+        self.core.token(
+            &self.state,
+            &self.security,
+            &code_request(client, code, verifier, redirect),
+        )
+    }
+
+    fn connect(&self, client: &RegisteredClient, redirect: &str) -> TokenResponse {
+        let code = self.code_for(client, &self.authorize_req(client, redirect));
+        self.exchange(client, &code, VERIFIER, redirect).unwrap()
+    }
+
+    fn refresh(&self, client: &RegisteredClient, token: &str) -> Result<TokenResponse, TokenError> {
+        let mut request = auth_for(client);
+        request.grant_type = Some("refresh_token".into());
+        request.refresh_token = Some(Zeroizing::new(token.into()));
+        self.core.token(&self.state, &self.security, &request)
+    }
+
+    fn valid(&self, access: &str) -> bool {
+        self.core
+            .validate_access_token(&self.security, access)
+            .is_some()
+    }
+}
+
+/// Client authentication exactly as registered: `client_secret_post` for a
+/// confidential client, `none` for a public one.
+fn auth_for(client: &RegisteredClient) -> TokenRequest {
+    TokenRequest {
+        grant_type: None,
+        code: None,
+        redirect_uri: None,
+        code_verifier: None,
+        refresh_token: None,
+        resource: None,
+        client_id: Some(client.client_id().into()),
+        client_secret: client.client_secret().map(|s| Zeroizing::new(s.into())),
+        basic: None,
+    }
+}
+
+fn code_request(
+    client: &RegisteredClient,
+    code: &str,
+    verifier: &str,
+    redirect: &str,
+) -> TokenRequest {
+    let mut request = auth_for(client);
+    request.grant_type = Some("authorization_code".into());
+    request.code = Some(Zeroizing::new(code.into()));
+    request.code_verifier = Some(Zeroizing::new(verifier.into()));
+    request.redirect_uri = Some(redirect.into());
+    request
+}
+
+#[test]
+fn registration_shows_credentials_once_and_stores_only_hashes() {
+    let h = Harness::new();
+    let conf = h.register(ClientClass::Claude, ClientMode::Confidential);
+    assert!(conf.client_id().starts_with("mpg_v1_cs_"));
+    assert!(conf.client_secret().unwrap().starts_with("mpg_cs_v1_"));
+    let public = h.register(ClientClass::GeminiApp, ClientMode::Public);
+    assert!(public.client_id().starts_with("mpg_v1_gp_"));
+    assert!(public.client_secret().is_none());
+
+    let listed = h.core.list_clients(&h.state, &h.security).unwrap();
+    assert_eq!(listed.len(), 2);
+    let text = serde_json::to_string(&listed).unwrap();
+    assert!(!text.contains(conf.client_id()));
+    assert!(!text.contains(conf.client_secret().unwrap()));
+    assert!(!text.contains(public.client_id()));
+    // A cloud registration is not curation-grantable and cannot be given an
+    // mpc_v1_ credential (D5, T12).
+    let owner = ClientAuthority::new(&h.state, &h.security);
+    assert!(owner
+        .grant_curation_topic(&conf.record.id, "topic:v1:alpha")
+        .is_err());
+    assert!(owner.rotate(&conf.record.id).is_err());
+    // Registration needs an unlocked lease.
+    h.security.lock();
+    assert!(h
+        .core
+        .register_client(
+            &h.state,
+            &h.security,
+            "x",
+            ClientClass::Claude,
+            ClientMode::Confidential
+        )
+        .is_err());
+}
+
+#[test]
+fn metadata_is_exact_and_lists_none_only_while_a_public_client_exists() {
+    let h = Harness::new();
+    let prm = h.core.protected_resource_metadata();
+    assert_eq!(prm["resource"], format!("https://{HOST}/mcp"));
+    assert_eq!(
+        prm["authorization_servers"],
+        serde_json::json!([format!("https://{HOST}")])
+    );
+    let methods = |h: &Harness| {
+        h.core.authorization_server_metadata(&h.state).unwrap()
+            ["token_endpoint_auth_methods_supported"]
+            .clone()
+    };
+    let asm = h.core.authorization_server_metadata(&h.state).unwrap();
+    assert_eq!(asm["issuer"], format!("https://{HOST}"));
+    assert_eq!(
+        asm["code_challenge_methods_supported"],
+        serde_json::json!(["S256"])
+    );
+    assert_eq!(asm["response_types_supported"], serde_json::json!(["code"]));
+    assert!(asm.get("registration_endpoint").is_none());
+    assert_eq!(
+        methods(&h),
+        serde_json::json!(["client_secret_basic", "client_secret_post"])
+    );
+    h.register(ClientClass::Claude, ClientMode::Confidential);
+    assert_eq!(
+        methods(&h),
+        serde_json::json!(["client_secret_basic", "client_secret_post"])
+    );
+    let public = h.register(ClientClass::Claude, ClientMode::Public);
+    assert_eq!(
+        methods(&h),
+        serde_json::json!(["client_secret_basic", "client_secret_post", "none"])
+    );
+    h.core
+        .revoke_client(&h.state, &h.security, &public.record.id)
+        .unwrap();
+    assert_eq!(
+        methods(&h),
+        serde_json::json!(["client_secret_basic", "client_secret_post"])
+    );
+}
+
+#[test]
+fn c2_pkce_plain_missing_or_wrong_verifier_issues_nothing() {
+    let h = Harness::new();
+    let client = h.register(ClientClass::Claude, ClientMode::Confidential);
+    for (method, challenge) in [
+        (Some("plain"), pkce_s256(VERIFIER)),
+        (None, pkce_s256(VERIFIER)),
+        (Some("S256"), None),
+        (Some("S256"), Some("too-short".to_owned())),
+    ] {
+        let mut request = h.authorize_req(&client, CLAUDE_CB);
+        request.code_challenge_method = method.map(str::to_owned);
+        request.code_challenge = challenge;
+        match h.core.authorize(&h.state, &h.security, &request) {
+            Err(AuthorizeError::Redirect(url)) => {
+                assert!(
+                    url.starts_with(&format!("{CLAUDE_CB}?error=invalid_request")),
+                    "{url}"
+                );
+                assert!(!url.contains("code="));
+            }
+            other => panic!("expected an error redirect, got {:?}", other.err()),
+        }
+    }
+    assert_eq!(h.core.live_counts(), (0, 0, 0, 0));
+    // Wrong verifier at /token: refused, code burned, no tokens.
+    let code = h.code_for(&client, &h.authorize_req(&client, CLAUDE_CB));
+    let wrong = "a".repeat(43);
+    assert_eq!(
+        h.exchange(&client, &code, &wrong, CLAUDE_CB).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    assert_eq!(
+        h.exchange(&client, &code, VERIFIER, CLAUDE_CB).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    assert_eq!(h.core.live_counts(), (0, 0, 0, 0));
+}
+
+#[test]
+fn c3_redirect_not_on_the_class_allow_list_never_redirects() {
+    let h = Harness::new();
+    let claude = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let gemini = h.register(ClientClass::GeminiApp, ClientMode::Confidential);
+    let cases = [
+        (&claude, GEMINI_CB),
+        (&claude, "https://claude.ai/api/mcp/auth_callback/x"),
+        (&claude, "https://claude.ai/api/mcp/auth_callback?x=1"),
+        (&gemini, CLAUDE_CB),
+        (&gemini, "https://oauth-redirect.googleusercontent.com/r"),
+        (&gemini, "https://oauth-redirect.googleusercontent.com/rapp"),
+        (&gemini, "https://evil.test/r/app"),
+        (
+            &gemini,
+            "https://oauth-redirect.googleusercontent.com/r/app?x=1",
+        ),
+        (
+            &gemini,
+            "https://oauth-redirect.googleusercontent.com/r/app#x",
+        ),
+        (
+            &gemini,
+            "https://oauth-redirect.googleusercontent.com/r/a%2Fb",
+        ),
+        (
+            &gemini,
+            "https://oauth-redirect.googleusercontent.com/r/../a/x",
+        ),
+    ];
+    for (client, redirect) in cases {
+        let request = h.authorize_req(client, redirect);
+        assert_eq!(
+            h.core.authorize(&h.state, &h.security, &request).err(),
+            Some(AuthorizeError::NoRedirect("invalid_redirect_uri")),
+            "{redirect}"
+        );
+    }
+    let mut missing = h.authorize_req(&claude, CLAUDE_CB);
+    missing.redirect_uri = None;
+    assert_eq!(
+        h.core.authorize(&h.state, &h.security, &missing).err(),
+        Some(AuthorizeError::NoRedirect("invalid_redirect_uri"))
+    );
+    let mut unknown = h.authorize_req(&claude, CLAUDE_CB);
+    unknown.client_id = Some(format!("mpg_v1_cs_{}", "0".repeat(32)));
+    assert_eq!(
+        h.core.authorize(&h.state, &h.security, &unknown).err(),
+        Some(AuthorizeError::NoRedirect("invalid_client"))
+    );
+    assert_eq!(h.core.live_counts().0, 0);
+    // The allowed forms work.
+    h.connect(&gemini, GEMINI_CB);
+    h.connect(&claude, CLAUDE_CB);
+}
+
+#[test]
+fn c4_replayed_code_is_refused_and_revokes_the_first_tokens() {
+    let h = Harness::new();
+    let client = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let code = h.code_for(&client, &h.authorize_req(&client, CLAUDE_CB));
+    let first = h.exchange(&client, &code, VERIFIER, CLAUDE_CB).unwrap();
+    assert!(h.valid(first.access_token()));
+    assert_eq!(
+        h.exchange(&client, &code, VERIFIER, CLAUDE_CB).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    assert!(!h.valid(first.access_token()));
+    assert_eq!(
+        h.refresh(&client, first.refresh_token()).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    // An expired code is refused too.
+    let late = h.code_for(&client, &h.authorize_req(&client, CLAUDE_CB));
+    h.clock.advance(AUTH_CODE_TTL_MS);
+    assert_eq!(
+        h.exchange(&client, &late, VERIFIER, CLAUDE_CB).err(),
+        Some(TokenError::InvalidGrant)
+    );
+}
+
+#[test]
+fn c5_expiry_revocation_and_refresh_policy_per_class() {
+    let h = Harness::new();
+    // Expired access token.
+    let claude = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let tokens = h.connect(&claude, CLAUDE_CB);
+    assert_eq!(tokens.expires_in_secs, ACCESS_TOKEN_TTL_MS / 1000);
+    assert!(ACCESS_TOKEN_TTL_MS <= 15 * 60_000 && ACCESS_TOKEN_TTL_MS > 5 * 60_000);
+    h.clock.advance(ACCESS_TOKEN_TTL_MS - 1);
+    assert!(h.valid(tokens.access_token()));
+    h.clock.advance(1);
+    assert!(!h.valid(tokens.access_token()));
+
+    // Claude: rotation, reuse revokes the family with invalid_grant.
+    let tokens = h.connect(&claude, CLAUDE_CB);
+    let next = h.refresh(&claude, tokens.refresh_token()).unwrap();
+    assert!(next.rotated);
+    assert_ne!(next.refresh_token(), tokens.refresh_token());
+    assert!(h.valid(next.access_token()));
+    assert_eq!(
+        h.refresh(&claude, tokens.refresh_token()).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    assert!(!h.valid(next.access_token()));
+    assert!(!h.valid(tokens.access_token()));
+    assert_eq!(
+        h.refresh(&claude, next.refresh_token()).err(),
+        Some(TokenError::InvalidGrant)
+    );
+
+    // Gemini confidential: no rotation, same token, expiry extended.
+    let gemini = h.register(ClientClass::GeminiApp, ClientMode::Confidential);
+    let tokens = h.connect(&gemini, GEMINI_CB);
+    h.clock.advance(REFRESH_TOKEN_TTL_MS - 1);
+    let again = h.refresh(&gemini, tokens.refresh_token()).unwrap();
+    assert!(!again.rotated);
+    assert_eq!(again.refresh_token(), tokens.refresh_token());
+    h.clock.advance(REFRESH_TOKEN_TTL_MS - 1);
+    let still = h.refresh(&gemini, tokens.refresh_token()).unwrap();
+    assert_eq!(still.refresh_token(), tokens.refresh_token());
+    h.clock.advance(REFRESH_TOKEN_TTL_MS);
+    assert_eq!(
+        h.refresh(&gemini, tokens.refresh_token()).err(),
+        Some(TokenError::InvalidGrant)
+    );
+
+    // Revoked registration: every token dies at once.
+    let tokens = h.connect(&claude, CLAUDE_CB);
+    h.core
+        .revoke_client(&h.state, &h.security, &claude.record.id)
+        .unwrap();
+    assert!(!h.valid(tokens.access_token()));
+    assert_eq!(
+        h.refresh(&claude, tokens.refresh_token()).err(),
+        Some(TokenError::InvalidClient)
+    );
+}
+
+#[test]
+fn c6_cross_client_and_resource_binding() {
+    let h = Harness::new();
+    let a = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let b = h.register(ClientClass::Claude, ClientMode::Confidential);
+    // B presents A's code: refused, and the code is burned.
+    let code = h.code_for(&a, &h.authorize_req(&a, CLAUDE_CB));
+    assert_eq!(
+        h.exchange(&b, &code, VERIFIER, CLAUDE_CB).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    assert_eq!(
+        h.exchange(&a, &code, VERIFIER, CLAUDE_CB).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    // B presents A's refresh token.
+    let tokens = h.connect(&a, CLAUDE_CB);
+    assert_eq!(
+        h.refresh(&b, tokens.refresh_token()).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    assert!(h.refresh(&a, tokens.refresh_token()).is_ok());
+
+    // resource: missing (above) accepted; equal accepted; different refused.
+    let canonical = format!("https://{HOST}/mcp");
+    let mut equal = h.authorize_req(&a, CLAUDE_CB);
+    equal.resource = Some(canonical.clone());
+    let code = h.code_for(&a, &equal);
+    let mut request = code_request(&a, &code, VERIFIER, CLAUDE_CB);
+    request.resource = Some(canonical.clone());
+    assert!(h.core.token(&h.state, &h.security, &request).is_ok());
+    for other in [
+        format!("https://{HOST}/mcp/"),
+        format!("https://{HOST}"),
+        "https://other.example-tailnet.ts.net/mcp".to_owned(),
+    ] {
+        let mut different = h.authorize_req(&a, CLAUDE_CB);
+        different.resource = Some(other.clone());
+        match h.core.authorize(&h.state, &h.security, &different) {
+            Err(AuthorizeError::Redirect(url)) => assert!(url.contains("error=invalid_target")),
+            other => panic!("{:?}", other.err()),
+        }
+        let code = h.code_for(&a, &h.authorize_req(&a, CLAUDE_CB));
+        let mut request = code_request(&a, &code, VERIFIER, CLAUDE_CB);
+        request.resource = Some(other.clone());
+        assert_eq!(
+            h.core.token(&h.state, &h.security, &request).err(),
+            Some(TokenError::InvalidTarget)
+        );
+        let mut refresh = auth_for(&a);
+        refresh.grant_type = Some("refresh_token".into());
+        refresh.refresh_token = Some(Zeroizing::new(tokens.refresh_token().into()));
+        refresh.resource = Some(other);
+        assert_eq!(
+            h.core.token(&h.state, &h.security, &refresh).err(),
+            Some(TokenError::InvalidTarget)
+        );
+    }
+    // A token minted by a gateway for another resource (host) is unknown here.
+    let other_gateway = OAuthCore::new(
+        GatewayHost::parse("other.example-tailnet.ts.net").unwrap(),
+        h.clock.clone(),
+        Limits::default(),
+    );
+    let foreign_code = {
+        let handle = other_gateway
+            .authorize(&h.state, &h.security, &h.authorize_req(&a, CLAUDE_CB))
+            .unwrap();
+        other_gateway
+            .approve(&h.state, &h.security, &handle.id)
+            .unwrap();
+        let ConsentOutcome::Redirect(url) = handle.outcome.borrow().clone() else {
+            panic!()
+        };
+        url.split("code=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let foreign = other_gateway
+        .token(
+            &h.state,
+            &h.security,
+            &code_request(&a, &foreign_code, VERIFIER, CLAUDE_CB),
+        )
+        .unwrap();
+    assert!(!h.valid(foreign.access_token()));
+    assert_eq!(
+        h.exchange(&a, &foreign_code, VERIFIER, CLAUDE_CB).err(),
+        Some(TokenError::InvalidGrant)
+    );
+}
+
+#[test]
+fn c7_rate_limits_and_breaker_are_per_client() {
+    let tight = Window {
+        max_requests: 3,
+        window_ms: 60_000,
+    };
+    let limits = Limits {
+        token: tight,
+        egress_bytes: 1_000,
+        ..Limits::default()
+    };
+    let h = Harness::with_limits(limits);
+    let a = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let b = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let ta = h.connect(&a, CLAUDE_CB); // 1 token request for A
+    let tb = h.connect(&b, CLAUDE_CB); // 1 for B
+    let mut current = ta.refresh_token().to_owned();
+    for _ in 0..2 {
+        current = h.refresh(&a, &current).unwrap().refresh_token().to_owned();
+    }
+    assert_eq!(h.refresh(&a, &current).err(), Some(TokenError::RateLimited));
+    // B is unaffected.
+    assert!(h.refresh(&b, tb.refresh_token()).is_ok());
+    // The window passes.
+    h.clock.advance(60_000);
+    assert!(h.refresh(&a, &current).is_ok());
+
+    // Egress breaker trips for A only and stays tripped until the owner resets it.
+    assert_eq!(
+        h.core.record_egress(&a.record.id, 600),
+        LimitDecision::Allowed
+    );
+    assert_eq!(
+        h.core.record_egress(&a.record.id, 600),
+        LimitDecision::BreakerOpen
+    );
+    assert!(h.core.breaker_open(&a.record.id));
+    assert_eq!(
+        h.core
+            .check_limit(LimitKey::Client(a.record.id.clone()), Budget::Mcp),
+        LimitDecision::BreakerOpen
+    );
+    assert_eq!(
+        h.core
+            .check_limit(LimitKey::Client(b.record.id.clone()), Budget::Mcp),
+        LimitDecision::Allowed
+    );
+    h.core.revoke_all();
+    assert!(
+        h.core.breaker_open(&a.record.id),
+        "lock does not reset a breaker"
+    );
+    assert!(h.core.reset_breaker(&h.security, &a.record.id).unwrap());
+    assert!(!h.core.breaker_open(&a.record.id));
+}
+
+#[test]
+fn c14_client_authentication_per_registration_mode() {
+    let h = Harness::new();
+    let conf = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let public = h.register(ClientClass::Claude, ClientMode::Public);
+    let wrong_secret = format!("mpg_cs_v1_{}", "0".repeat(64));
+
+    let code = h.code_for(&conf, &h.authorize_req(&conf, CLAUDE_CB));
+    let base = || code_request(&conf, &code, VERIFIER, CLAUDE_CB);
+    // No secret: a confidential client never downgrades to `none`.
+    let mut none = base();
+    none.client_secret = None;
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &none).err(),
+        Some(TokenError::InvalidClient)
+    );
+    // Wrong secret (post and basic).
+    let mut wrong = base();
+    wrong.client_secret = Some(Zeroizing::new(wrong_secret.clone()));
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &wrong).err(),
+        Some(TokenError::InvalidClient)
+    );
+    let mut wrong_basic = base();
+    wrong_basic.client_secret = None;
+    wrong_basic.basic = Some((
+        conf.client_id().into(),
+        Zeroizing::new(wrong_secret.clone()),
+    ));
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &wrong_basic).err(),
+        Some(TokenError::InvalidClient)
+    );
+    // Two methods at once, or mismatched ids.
+    let mut both = base();
+    both.basic = Some((
+        conf.client_id().into(),
+        Zeroizing::new(conf.client_secret().unwrap().into()),
+    ));
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &both).err(),
+        Some(TokenError::InvalidRequest)
+    );
+    let mut mismatch = base();
+    mismatch.client_secret = None;
+    mismatch.client_id = Some(public.client_id().into());
+    mismatch.basic = Some((
+        conf.client_id().into(),
+        Zeroizing::new(conf.client_secret().unwrap().into()),
+    ));
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &mismatch).err(),
+        Some(TokenError::InvalidRequest)
+    );
+    // The failed attempts did not consume the code: client authentication
+    // happens before the code is looked up. Basic works.
+    let mut basic = base();
+    basic.client_secret = None;
+    basic.client_id = None;
+    basic.basic = Some((
+        conf.client_id().into(),
+        Zeroizing::new(conf.client_secret().unwrap().into()),
+    ));
+    assert!(h.core.token(&h.state, &h.security, &basic).is_ok());
+
+    // Public mode: no secret + valid PKCE works; a secret is refused.
+    let code = h.code_for(&public, &h.authorize_req(&public, CLAUDE_CB));
+    let mut with_secret = code_request(&public, &code, VERIFIER, CLAUDE_CB);
+    with_secret.client_secret = Some(Zeroizing::new(wrong_secret));
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &with_secret).err(),
+        Some(TokenError::InvalidClient)
+    );
+    let tokens = h.exchange(&public, &code, VERIFIER, CLAUDE_CB).unwrap();
+    // Public clients always rotate, in both classes.
+    let next = h.refresh(&public, tokens.refresh_token()).unwrap();
+    assert!(next.rotated);
+    assert_eq!(
+        h.refresh(&public, tokens.refresh_token()).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    assert!(!h.valid(next.access_token()));
+    let gemini_public = h.register(ClientClass::GeminiApp, ClientMode::Public);
+    let tokens = h.connect(&gemini_public, GEMINI_CB);
+    let next = h.refresh(&gemini_public, tokens.refresh_token()).unwrap();
+    assert!(next.rotated);
+    assert_eq!(
+        h.refresh(&gemini_public, tokens.refresh_token()).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    // Unsupported grant and an unknown client.
+    let mut grant = auth_for(&conf);
+    grant.grant_type = Some("password".into());
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &grant).err(),
+        Some(TokenError::UnsupportedGrantType)
+    );
+    let mut unknown = auth_for(&conf);
+    unknown.grant_type = Some("refresh_token".into());
+    unknown.client_id = Some(format!("mpg_v1_cs_{}", "0".repeat(32)));
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &unknown).err(),
+        Some(TokenError::InvalidClient)
+    );
+}
+
+#[test]
+fn t13_consent_is_local_bound_and_deniable() {
+    let h = Harness::new();
+    let client = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let handle = h
+        .core
+        .authorize(&h.state, &h.security, &h.authorize_req(&client, CLAUDE_CB))
+        .unwrap();
+    assert_eq!(*handle.outcome.borrow(), ConsentOutcome::Waiting);
+    let views = h.core.pending_requests(&h.security).unwrap();
+    assert_eq!(views.len(), 1);
+    let shown = serde_json::to_string(&views).unwrap();
+    assert!(!shown.contains("claude.ai") && !shown.contains("code_challenge"));
+    assert!(!shown.contains(client.client_id()));
+    h.core.deny(&h.security, &handle.id).unwrap();
+    let ConsentOutcome::Redirect(url) = handle.outcome.borrow().clone() else {
+        panic!()
+    };
+    assert!(url.starts_with(&format!("{CLAUDE_CB}?error=access_denied")));
+    assert!(h.core.approve(&h.state, &h.security, &handle.id).is_err());
+
+    // A pending request expires; approval after revocation fails.
+    let late = h
+        .core
+        .authorize(&h.state, &h.security, &h.authorize_req(&client, CLAUDE_CB))
+        .unwrap();
+    h.clock.advance(5 * 60_000);
+    assert!(h.core.pending_requests(&h.security).unwrap().is_empty());
+    assert_eq!(*late.outcome.borrow(), ConsentOutcome::Closed);
+    let revoked = h
+        .core
+        .authorize(&h.state, &h.security, &h.authorize_req(&client, CLAUDE_CB))
+        .unwrap();
+    ClientAuthority::new(&h.state, &h.security)
+        .set_enabled(&client.record.id, false)
+        .unwrap();
+    assert!(h.core.approve(&h.state, &h.security, &revoked.id).is_err());
+    assert_eq!(*revoked.outcome.borrow(), ConsentOutcome::Closed);
+    // A disabled client cannot start a request or use its tokens' refresh.
+    assert_eq!(
+        h.core
+            .authorize(&h.state, &h.security, &h.authorize_req(&client, CLAUDE_CB))
+            .err(),
+        Some(AuthorizeError::NoRedirect("invalid_client"))
+    );
+}
+
+#[test]
+fn t11_lock_and_revoke_all_invalidate_everything() {
+    let h = Harness::new();
+    let client = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let tokens = h.connect(&client, CLAUDE_CB);
+    let code = h.code_for(&client, &h.authorize_req(&client, CLAUDE_CB));
+    let waiting = h
+        .core
+        .authorize(&h.state, &h.security, &h.authorize_req(&client, CLAUDE_CB))
+        .unwrap();
+    // Lock alone (epoch change) kills every token and code, even before the
+    // lifecycle calls revoke_all.
+    h.security.lock();
+    assert!(!h.valid(tokens.access_token()));
+    assert_eq!(
+        h.core
+            .authorize(&h.state, &h.security, &h.authorize_req(&client, CLAUDE_CB))
+            .err(),
+        Some(AuthorizeError::Locked)
+    );
+    assert_eq!(
+        h.exchange(&client, &code, VERIFIER, CLAUDE_CB).err(),
+        Some(TokenError::Locked)
+    );
+    h.security.unlock(b"synthetic-wp8-oauth").unwrap();
+    assert!(!h.valid(tokens.access_token()));
+    assert_eq!(
+        h.refresh(&client, tokens.refresh_token()).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    assert_eq!(
+        h.exchange(&client, &code, VERIFIER, CLAUDE_CB).err(),
+        Some(TokenError::InvalidGrant)
+    );
+    assert!(h.core.approve(&h.state, &h.security, &waiting.id).is_err());
+    // After unlock the owner reconnects; revoke_all clears that too.
+    let fresh = h.connect(&client, CLAUDE_CB);
+    assert!(h.valid(fresh.access_token()));
+    h.core.revoke_all();
+    assert_eq!(h.core.live_counts(), (0, 0, 0, 0));
+    assert!(!h.valid(fresh.access_token()));
+    // Registrations persist across lock (T11).
+    assert_eq!(h.core.list_clients(&h.state, &h.security).unwrap().len(), 1);
+    let _ = ClientCapability::Read;
+}
