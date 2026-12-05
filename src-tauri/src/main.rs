@@ -1206,13 +1206,15 @@ fn retire_owner_handles(state: &AppState) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
-    cloud_gateway::stop(state);
-    let _ = hosted_tunnel::stop_and_revoke(state);
-    state
+    // Listener first, then the gateway (same order as local MCP stop, T11).
+    let local = state
         .mcp
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
+    cloud_gateway::stop(state);
+    let _ = hosted_tunnel::stop_and_revoke(state);
+    drop(local);
 }
 
 fn teardown_owner_session(state: &AppState) -> SecurityStatus {

@@ -63,6 +63,12 @@ fn fake_cli(mode: &str) -> i32 {
             println!("{{}}");
             0
         }
+        // A Tailscale version that only takes the target-less `off` form.
+        ("targetless_off", "funnel --yes --https=443 http://127.0.0.1:43732 off") => 2,
+        ("targetless_off", "funnel --yes --https=443 off") => 0,
+        // A Tailscale version that refuses both forms.
+        ("no_off", _) => 2,
+        // Documented form (kb/1311): `off` after the original flags and target.
         (_, "funnel --yes --https=443 http://127.0.0.1:43732 off") => 0,
         _ => 2,
     }
@@ -94,6 +100,16 @@ fn reads_host_from_validated_cli(root: &Path) -> Result<(), String> {
     check(
         remove_our_funnel(&cli, CLOUD_GATEWAY_PORT).is_ok(),
         "off accepted",
+    )?;
+    with_mode("targetless_off");
+    check(
+        remove_our_funnel(&cli, CLOUD_GATEWAY_PORT).is_ok(),
+        "target-less off used as the fallback",
+    )?;
+    with_mode("no_off");
+    check(
+        remove_our_funnel(&cli, CLOUD_GATEWAY_PORT) == Err(FunnelProblem::CliFailed),
+        "both off forms refused is reported",
     )
 }
 

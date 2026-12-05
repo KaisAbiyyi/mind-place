@@ -1465,9 +1465,63 @@ pub(crate) struct ContainedFunnel {
     marker_dir: PathBuf,
     cli: PathBuf,
     local_port: u16,
+    /// False once `stop_for_cleanup` hands the marker to a `FunnelCleanup`.
+    clear_marker_on_drop: bool,
+}
+
+/// What is left after the Funnel process is stopped: our Funnel entry and the
+/// runtime marker. `run` removes the entry first and only then the marker, so
+/// if the app exits in between, the next start's sweep still finds the marker
+/// and removes the entry.
+pub(crate) struct FunnelCleanup {
+    /// `None` when no marker was handed over (a launch that failed).
+    marker: Option<(PathBuf, u32)>,
+    cli: PathBuf,
+    local_port: u16,
+}
+
+impl FunnelCleanup {
+    /// Only our Funnel entry, for a launch that failed after the process may
+    /// already have added it. The CLI path is revalidated here.
+    pub(crate) fn entry_only(local_port: u16) -> Option<Self> {
+        trusted_tailscale_cli().ok().map(|cli| Self {
+            marker: None,
+            cli,
+            local_port,
+        })
+    }
+
+    pub(crate) fn run(self) {
+        let _ = funnel::remove_our_funnel(&self.cli, self.local_port);
+        if let Some((dir, supervisor_pid)) = &self.marker {
+            clear_funnel_marker_if_ours(dir, *supervisor_pid);
+        }
+    }
+}
+
+/// Removes the Funnel marker only if it still describes this supervisor, so a
+/// newer session's marker is never removed.
+fn clear_funnel_marker_if_ours(marker_dir: &Path, supervisor_pid: u32) {
+    let marker = marker_dir.join(FUNNEL_MARKER_FILE);
+    let ours = read_bounded_regular_json::<RuntimeMarker>(&marker)
+        .is_none_or(|m| m.supervisor_pid == supervisor_pid);
+    if ours {
+        remove_regular_file_if_present(&marker);
+    }
 }
 
 impl ContainedFunnel {
+    /// Stops the process now and keeps the marker for the returned cleanup.
+    pub(crate) fn stop_for_cleanup(mut self) -> FunnelCleanup {
+        self.clear_marker_on_drop = false;
+        let cleanup = FunnelCleanup {
+            marker: Some((self.marker_dir.clone(), self.supervisor.id())),
+            cli: self.cli.clone(),
+            local_port: self.local_port,
+        };
+        drop(self);
+        cleanup
+    }
     pub(crate) fn running(&mut self) -> bool {
         matches!(self.supervisor.try_wait(), Ok(None))
     }
@@ -1491,11 +1545,8 @@ impl Drop for ContainedFunnel {
         }
         let _ = self.supervisor.kill();
         let _ = self.supervisor.wait();
-        let marker = self.marker_dir.join(FUNNEL_MARKER_FILE);
-        let ours = read_bounded_regular_json::<RuntimeMarker>(&marker)
-            .is_none_or(|m| m.supervisor_pid == self.supervisor.id());
-        if ours {
-            remove_regular_file_if_present(&marker);
+        if self.clear_marker_on_drop {
+            clear_funnel_marker_if_ours(&self.marker_dir, self.supervisor.id());
         }
     }
 }
@@ -1537,6 +1588,7 @@ pub(crate) fn launch_funnel(data_dir: &Path, local_port: u16) -> Result<Containe
         marker_dir: data_dir.to_path_buf(),
         cli,
         local_port,
+        clear_marker_on_drop: true,
     };
     write_atomic_json(data_dir, FUNNEL_MARKER_FILE, &marker)?;
     Ok(funnel)
@@ -2286,6 +2338,32 @@ mod tests {
             .iter()
             .all(|a| !a.contains("ts.net") && !a.contains("mpg_")));
         assert_ne!(handshake.local_port, mind_place_integration::mcp::MCP_PORT);
+    }
+
+    /// Review fix (#248 P1.3): a stopped session's cleanup removes the
+    /// Funnel marker only if it still describes that session's supervisor,
+    /// so a newer session's marker survives a late cleanup.
+    #[test]
+    fn mp_r1_wp08_funnel_cleanup_never_removes_a_newer_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = |supervisor_pid: u32| super::RuntimeMarker {
+            version: 1,
+            parent_pid: std::process::id(),
+            parent_create_time: 0,
+            supervisor_pid,
+            supervisor_create_time: 0,
+            supervisor_exe: String::new(),
+            helper_pid: None,
+            helper_create_time: None,
+            helper_exe: String::new(),
+            client_id: String::new(),
+        };
+        let path = dir.path().join(super::FUNNEL_MARKER_FILE);
+        super::write_atomic_json(dir.path(), super::FUNNEL_MARKER_FILE, &marker(222)).unwrap();
+        super::clear_funnel_marker_if_ours(dir.path(), 111);
+        assert!(path.exists(), "a newer session's marker is kept");
+        super::clear_funnel_marker_if_ours(dir.path(), 222);
+        assert!(!path.exists(), "our own marker is removed");
     }
 
     #[test]

@@ -556,6 +556,13 @@ pub struct LocalMcpServer {
 /// shares the local listener's turn so the two never race on opening them.
 #[derive(Clone, Default)]
 pub struct StoreTurn(pub(crate) Arc<tokio::sync::Mutex<()>>);
+
+impl StoreTurn {
+    /// True when both handles are the turn of the same local listener.
+    pub fn same(&self, other: &StoreTurn) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 impl LocalMcpServer {
     pub async fn start(
         archive: ArchiveStore,

@@ -8,7 +8,7 @@
 //! listener stops both halves and revokes every gateway token, code and
 //! pending sign-in. Starting again needs fresh consent. Registrations persist.
 use super::{begin_unlocked, finish_unlocked, legacy_archive, owner_vault, AppState};
-use crate::hosted_tunnel::{self, ContainedFunnel};
+use crate::hosted_tunnel::{self, ContainedFunnel, FunnelCleanup};
 use mind_place_integration::cloud_transport::{
     CloudGatewayConfig, CloudGatewayServer, OwnerConsent, CLOUD_GATEWAY_PORT,
 };
@@ -17,14 +17,63 @@ use mind_place_integration::oauth::{
     self, registry, ClientClass, ClientMode, ConnectionFacts, GatewayHost, Limits, OAuthCore,
     PendingRequestView, SystemClock,
 };
+use mind_place_integration::transport::StoreTurn;
 use mind_place_integration::ClientAuthority;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tauri::State;
 
 const WATCH_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a start waits for a previous session's Funnel cleanup (two
+/// bounded CLI calls) before giving up.
+const CLEANUP_WAIT: Duration = Duration::from_secs(25);
+
+/// Funnel cleanups still running in the background. A new start waits for
+/// them, so a late `off` from an old session never removes the new entry.
+static CLEANUPS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Runs a session's Funnel cleanup off the calling thread (Lock and exit
+/// paths must not block on the network) and counts it until it ends.
+fn spawn_cleanup(cleanup: FunnelCleanup) {
+    *CLEANUPS.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    std::thread::spawn(move || {
+        cleanup.run();
+        let mut pending = CLEANUPS.0.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = pending.saturating_sub(1);
+        CLEANUPS.1.notify_all();
+    });
+}
+
+/// Waits (bounded) until no cleanup is running. Blocking: call it off the
+/// async runtime.
+fn wait_for_cleanups() -> bool {
+    let pending = CLEANUPS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (pending, _) = CLEANUPS
+        .1
+        .wait_timeout_while(pending, CLEANUP_WAIT, |count| *count > 0)
+        .unwrap_or_else(|e| e.into_inner());
+    *pending == 0
+}
+
+/// Stops a listener and a Funnel process that never became a session.
+fn discard(server: CloudGatewayServer, funnel: ContainedFunnel) {
+    let cleanup = funnel.stop_for_cleanup();
+    server.stop();
+    spawn_cleanup(cleanup);
+}
+
+/// T11: the local listener this session was started with is still the one
+/// running. Takes only the `mcp` lock.
+fn local_mcp_matches(state: &AppState, turn: &StoreTurn) -> bool {
+    state
+        .mcp
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|server| server.is_active() && server.store_turn().same(turn))
+}
 
 /// One running gateway session: the cloud listener and the Funnel process.
 pub(crate) struct GatewaySession {
@@ -32,6 +81,8 @@ pub(crate) struct GatewaySession {
     funnel: ContainedFunnel,
     host: GatewayHost,
     session_id: u64,
+    /// The local MCP listener's turn this session shares (T11).
+    turn: StoreTurn,
 }
 
 #[derive(Serialize)]
@@ -143,33 +194,35 @@ fn stop_session(state: &AppState, expected: Option<u64>) {
         return;
     };
     let GatewaySession { server, funnel, .. } = session;
-    let cli = funnel.cli().to_path_buf();
-    let port = funnel.local_port();
-    drop(funnel);
+    // Funnel first (no new public traffic), keeping its marker until our
+    // entry is removed, then the listener, then every token.
+    let cleanup = funnel.stop_for_cleanup();
     server.stop();
     if let Some(core) = current_oauth(state) {
         core.revoke_all();
     }
-    // The foreground Funnel entry ends with its process; remove it explicitly
-    // as well, off the calling thread (the CLI call is bounded).
-    std::thread::spawn(move || {
-        let _ = funnel::remove_our_funnel(&cli, port);
-    });
+    // Whether a killed foreground Funnel removes its own entry is not
+    // documented, so remove it explicitly, off the calling thread.
+    spawn_cleanup(cleanup);
 }
 
 /// Stops the session when either half dies, without any UI polling.
 fn watch_session(state: AppState, session_id: u64) {
     std::thread::spawn(move || loop {
         std::thread::sleep(WATCH_INTERVAL);
-        let dead = {
+        // Clone the turn under the gateway lock, then check `mcp` without it
+        // (never hold both here: the start path takes `mcp` then `gateway`).
+        let (dead, turn) = {
             let mut slot = state.gateway.lock().unwrap_or_else(|e| e.into_inner());
             match slot.as_mut() {
-                Some(session) if session.session_id == session_id => {
-                    !session.server.is_active() || !session.funnel.running()
-                }
+                Some(session) if session.session_id == session_id => (
+                    !session.server.is_active() || !session.funnel.running(),
+                    session.turn.clone(),
+                ),
                 _ => break,
             }
         };
+        let dead = dead || !local_mcp_matches(&state, &turn);
         if dead || state.security.status().locked {
             stop_session(&state, Some(session_id));
             break;
@@ -266,6 +319,11 @@ pub(super) async fn start_cloud_gateway(
         .ok_or_else(|| "MP_GATEWAY_LOCAL:Start local MCP first".to_owned())?;
 
     let host = tauri::async_runtime::spawn_blocking(|| -> Result<GatewayHost, FunnelProblem> {
+        // A previous session's `off` must finish before we check the port
+        // and add our entry.
+        if !wait_for_cleanups() {
+            return Err(FunnelProblem::CliTimedOut);
+        }
         let cli = hosted_tunnel::trusted_tailscale_cli()?;
         let host = funnel::read_gateway_host(&cli)?;
         match funnel::read_port_state(&cli, CLOUD_GATEWAY_PORT)? {
@@ -292,7 +350,7 @@ pub(super) async fn start_cloud_gateway(
             state.security.clone(),
             oauth.clone(),
             consent,
-            turn,
+            turn.clone(),
             CloudGatewayConfig::default(),
         )
         .await
@@ -304,7 +362,7 @@ pub(super) async fn start_cloud_gateway(
             state.security.clone(),
             oauth.clone(),
             consent,
-            turn,
+            turn.clone(),
             CloudGatewayConfig::default(),
         )
         .await
@@ -320,26 +378,45 @@ pub(super) async fn start_cloud_gateway(
         Ok(Ok(funnel)) => funnel,
         Ok(Err(error)) => {
             server.stop();
+            // The process may have added our entry before the launch failed.
+            if let Some(cleanup) = FunnelCleanup::entry_only(CLOUD_GATEWAY_PORT) {
+                spawn_cleanup(cleanup);
+            }
             return Err(error);
         }
         Err(_) => {
             server.stop();
+            if let Some(cleanup) = FunnelCleanup::entry_only(CLOUD_GATEWAY_PORT) {
+                spawn_cleanup(cleanup);
+            }
             return Err("MP_FUNNEL_SPAWN:Could not start Tailscale Funnel".into());
         }
     };
     if let Err(error) = finish_unlocked(&state, lease) {
-        drop(funnel);
-        server.stop();
+        discard(server, funnel);
         return Err(error);
     }
     let session_id = state.gateway_sessions.fetch_add(1, Ordering::AcqRel) + 1;
     let address = host.resource();
     {
+        // T11: install the session only while the same local listener still
+        // runs, holding `mcp` across the install (order: `mcp`, then
+        // `gateway`). Local MCP stop takes the listener first and stops the
+        // gateway after, so it either sees this session or makes us refuse.
+        let mcp = state.mcp.lock().unwrap_or_else(|e| e.into_inner());
+        let same_local = mcp
+            .as_ref()
+            .is_some_and(|local| local.is_active() && local.store_turn().same(&turn));
+        if !same_local {
+            drop(mcp);
+            discard(server, funnel);
+            return Err("MP_GATEWAY_LOCAL:Start local MCP first".into());
+        }
         let mut slot = state.gateway.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             drop(slot);
-            drop(funnel);
-            server.stop();
+            drop(mcp);
+            discard(server, funnel);
             return Err("MP_GATEWAY_ACTIVE:Remote access is already on".into());
         }
         *slot = Some(GatewaySession {
@@ -347,6 +424,7 @@ pub(super) async fn start_cloud_gateway(
             funnel,
             host,
             session_id,
+            turn,
         });
     }
     watch_session(state.inner().clone(), session_id);

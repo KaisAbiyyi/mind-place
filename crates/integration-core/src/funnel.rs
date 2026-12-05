@@ -157,10 +157,28 @@ pub fn funnel_args(local_port: u16) -> Vec<String> {
 }
 
 /// Removes exactly the Funnel entry `funnel_args` created.
+///
+/// Tailscale's Funnel page (kb/1311, read 2026-12-05) gives the syntax as
+/// `tailscale funnel --https=<port> <target> [off]` and says "you can add
+/// `off` to the end of the command you used to turn it on". So `off` goes
+/// after the target, with the original flags. The same page says that in
+/// `off` commands the target is optional but all original flags are
+/// required: `funnel_off_args_without_target` is that second form, used only
+/// as a fallback.
 pub fn funnel_off_args(local_port: u16) -> Vec<String> {
     let mut args = funnel_args(local_port);
     args.push("off".into());
     args
+}
+
+/// The documented target-less `off` form: original flags, no target.
+pub fn funnel_off_args_without_target() -> Vec<String> {
+    vec![
+        "funnel".into(),
+        "--yes".into(),
+        format!("--https={FUNNEL_PUBLIC_PORT}"),
+        "off".into(),
+    ]
 }
 
 // ---------------------------------------------------------------- parsing
@@ -399,8 +417,22 @@ pub fn read_port_state(cli: &Path, local_port: u16) -> Result<PortState, FunnelP
 /// Best effort: remove our Funnel entry. Used after the foreground process
 /// ends and by the startup orphan sweep.
 pub fn remove_our_funnel(cli: &Path, local_port: u16) -> Result<(), FunnelProblem> {
+    // The documented form first; if this Tailscale version rejects it, the
+    // documented target-less form. Neither touches another port's entry.
     let output = run_cli(cli, &funnel_off_args(local_port), CLI_TIMEOUT, 64 * 1024)?;
-    output.success.then_some(()).ok_or(FunnelProblem::CliFailed)
+    if output.success {
+        return Ok(());
+    }
+    let fallback = run_cli(
+        cli,
+        &funnel_off_args_without_target(),
+        CLI_TIMEOUT,
+        64 * 1024,
+    )?;
+    fallback
+        .success
+        .then_some(())
+        .ok_or(FunnelProblem::CliFailed)
 }
 
 #[cfg(test)]
