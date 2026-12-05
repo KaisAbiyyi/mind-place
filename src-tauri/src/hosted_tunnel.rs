@@ -13,6 +13,7 @@
 use super::{begin_unlocked, finish_unlocked, AppState};
 use mind_place_index::vault_archive::VaultCaptureStore;
 use mind_place_index::IndexError;
+use mind_place_integration::funnel::{self, FunnelProblem};
 use mind_place_integration::ClientAuthority;
 use mind_place_security::{SecurityGate, UnlockLease};
 use mind_place_state::{StateError, StateStore};
@@ -475,6 +476,28 @@ fn launch_supervised_with_target(
     assign_job: bool,
     heartbeat_timeout_ms: u64,
 ) -> Result<LaunchedSupervisedHelper, String> {
+    let parent_pid = std::process::id();
+    let parent_create_time = os::process_create_time(parent_pid).unwrap_or(0);
+    let handshake = SupervisorHandshakeRef {
+        parent_pid,
+        parent_create_time,
+        tunnel_id: id,
+        api_key,
+        credential,
+        heartbeat_timeout_ms,
+    };
+    launch_supervised_payload(supervisor_bin, supervisor_args, &handshake, assign_job)
+}
+
+/// Spawns `supervisor_bin` inside a kill-on-close Job Object, sends one JSON
+/// handshake line over stdin (never argv), waits for `READY:<pid>:<ct>` and
+/// starts the parent heartbeat. Shared by every contained helper.
+fn launch_supervised_payload<T: Serialize>(
+    supervisor_bin: &Path,
+    supervisor_args: &[&str],
+    handshake: &T,
+    assign_job: bool,
+) -> Result<LaunchedSupervisedHelper, String> {
     let job = if assign_job {
         Some(
             os::WinJobObject::create_kill_on_close()
@@ -507,18 +530,8 @@ fn launch_supervised_with_target(
         .take()
         .ok_or_else(|| "MP_TUNNEL_SPAWN:Missing supervisor stdout".to_owned())?;
 
-    let parent_pid = std::process::id();
-    let parent_create_time = os::process_create_time(parent_pid).unwrap_or(0);
-    let handshake = SupervisorHandshakeRef {
-        parent_pid,
-        parent_create_time,
-        tunnel_id: id,
-        api_key,
-        credential,
-        heartbeat_timeout_ms,
-    };
     let mut payload = Zeroizing::new(
-        serde_json::to_string(&handshake)
+        serde_json::to_string(handshake)
             .map_err(|_| "MP_TUNNEL_SPAWN:Cannot encode helper handshake".to_owned())?,
     );
     payload.push('\n');
@@ -605,7 +618,7 @@ where
     S: FnOnce(&Path, &str, &str, &str) -> Result<(Child, G), String>,
 {
     let mut stdout = std::io::stdout();
-    let (raw_line, mut stdin_reader) =
+    let (raw_line, stdin_reader) =
         match read_line_with_timeout(std::io::stdin(), HANDSHAKE_TIMEOUT, 16 * 1024) {
             Ok(pair) => pair,
             Err(err) => {
@@ -665,7 +678,7 @@ where
     let child_res = spawn_child(config.path(), &hs.tunnel_id, &hs.api_key, &hs.credential);
     drop(hs);
 
-    let (mut child, _binary_guard) = match child_res {
+    let (child, _binary_guard) = match child_res {
         Ok(pair) => pair,
         Err(err) => {
             write_supervisor_error(&mut stdout, &err);
@@ -673,6 +686,32 @@ where
         }
     };
 
+    let exit_code = supervise_child(
+        child,
+        stdout,
+        stdin_reader,
+        parent_pid,
+        parent_create_time,
+        heartbeat_timeout_ms,
+    );
+    drop(_binary_guard);
+    drop(config);
+    exit_code
+}
+
+/// MP-SEC-10 supervision shared by every helper this module contains (the
+/// hosted tunnel-client and the MP-R1-WP08 Tailscale Funnel process): report
+/// READY, then kill and reap the child on pipe EOF, a stale heartbeat or
+/// parent exit. Runs inside the supervisor process, itself inside the
+/// kill-on-close Job Object.
+fn supervise_child<R: Read + Send + 'static>(
+    mut child: Child,
+    mut stdout: std::io::Stdout,
+    mut stdin_reader: R,
+    parent_pid: u32,
+    parent_create_time: u64,
+    heartbeat_timeout_ms: u64,
+) -> i32 {
     let child_pid = child.id();
     let child_create_time = os::process_create_time(child_pid).unwrap_or(0);
     if writeln!(stdout, "READY:{child_pid}:{child_create_time}").is_err() || stdout.flush().is_err()
@@ -731,9 +770,6 @@ where
         }
         std::thread::sleep(HEARTBEAT_TICK);
     }
-
-    drop(_binary_guard);
-    drop(config);
     exit_code
 }
 
@@ -742,7 +778,14 @@ where
 pub(crate) fn maybe_run_supervisor_from_args() -> Option<i32> {
     let mut args = std::env::args_os();
     let _exe = args.next();
-    if args.next().as_deref() != Some(OsStr::new(SUPERVISOR_FLAG)) || args.next().is_some() {
+    let flag = args.next();
+    if args.next().is_some() {
+        return None;
+    }
+    if flag.as_deref() == Some(OsStr::new(FUNNEL_SUPERVISOR_FLAG)) {
+        return Some(run_funnel_supervisor());
+    }
+    if flag.as_deref() != Some(OsStr::new(SUPERVISOR_FLAG)) {
         return None;
     }
     let code = run_supervisor_loop(|config_path, tunnel_id, api_key, credential| {
@@ -840,8 +883,15 @@ fn remove_from_pending_revokes(data_dir: &Path, removed: &[&str]) {
 /// Sweeps orphaned Mind Place runtime markers and their processes without opening
 /// the encrypted database. Safe to run while locked at startup.
 fn sweep_runtime_marker_at_startup(data_dir: &Path) -> StartupSweepReport {
+    sweep_marker_file(data_dir, RUNTIME_MARKER_FILE)
+}
+
+/// Shared marker sweep: terminates the recorded supervisor and helper only
+/// when PID, creation time and image path all match, and queues a revocation
+/// only when the marker names a credential (the Funnel marker never does).
+fn sweep_marker_file(data_dir: &Path, marker_file: &str) -> StartupSweepReport {
     let mut report = StartupSweepReport::default();
-    let marker_path = data_dir.join(RUNTIME_MARKER_FILE);
+    let marker_path = data_dir.join(marker_file);
     let Ok(meta) = fs::symlink_metadata(&marker_path) else {
         return report;
     };
@@ -896,6 +946,7 @@ fn sweep_runtime_marker_at_startup(data_dir: &Path) -> StartupSweepReport {
 pub(crate) fn sweep_orphaned_helpers_at_startup(data_dir: &Path) -> StartupSweepReport {
     let mut report = sweep_runtime_marker_at_startup(data_dir);
     report.terminated_processes += os::sweep_unmarked_mind_place_tunnel_helpers();
+    report.terminated_processes += sweep_funnel_marker_at_startup(data_dir);
     report
 }
 
@@ -1269,6 +1320,259 @@ pub(super) fn stop_hosted_tunnel(state: State<'_, AppState>) -> Result<HostedTun
     stop_and_revoke(&state)?;
     finish_unlocked(&state, lease)?;
     Ok(stopped())
+}
+
+// ---------------------------------------------------------------------------
+// MP-R1-WP08 (MP-ADR-018 T14): the Tailscale Funnel process for the cloud-tier
+// gateway runs under exactly the containment above: the same supervisor
+// binary (`mind-place.exe --cloud-funnel-supervisor`), the same kill-on-close
+// Job Object, the same stdin heartbeat and the same marker-based orphan
+// sweep. The handshake carries no secret. The CLI is the owner-installed
+// Tailscale client at its fixed install path, validated by
+// `mind_place_integration::funnel::validate_cli`: no PATH search, no download,
+// no shell. There is no unmarked sweep for `tailscale.exe`: the owner's own
+// Tailscale processes are never touched.
+
+const FUNNEL_SUPERVISOR_FLAG: &str = "--cloud-funnel-supervisor";
+const FUNNEL_MARKER_FILE: &str = "cloud-funnel-runtime.json";
+
+#[derive(Serialize, Deserialize)]
+struct FunnelHandshake {
+    parent_pid: u32,
+    parent_create_time: u64,
+    heartbeat_timeout_ms: u64,
+    local_port: u16,
+}
+
+/// Program-files root that holds the owner's Tailscale install. Windows x64
+/// is the qualified target; elsewhere the gateway reports "not installed".
+pub(crate) fn tailscale_install_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        ["ProgramW6432", "ProgramFiles"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .find(|path| path.is_absolute())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub(crate) fn trusted_tailscale_cli() -> Result<PathBuf, FunnelProblem> {
+    let root = tailscale_install_root().ok_or(FunnelProblem::NotInstalled)?;
+    funnel::validate_cli(&root)
+}
+
+/// Read-only handle that denies writers while the process runs.
+fn open_shared_read(path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ only.
+    }
+    options
+        .open(path)
+        .map_err(|_| "MP_FUNNEL_UNTRUSTED_INSTALL:Cannot open Tailscale".to_owned())
+}
+
+fn run_funnel_supervisor() -> i32 {
+    let mut stdout = std::io::stdout();
+    let (raw_line, stdin_reader) =
+        match read_line_with_timeout(std::io::stdin(), HANDSHAKE_TIMEOUT, 4 * 1024) {
+            Ok(pair) => pair,
+            Err(err) => {
+                write_supervisor_error(&mut stdout, &err);
+                return 1;
+            }
+        };
+    let Ok(hs) = serde_json::from_str::<FunnelHandshake>(&raw_line) else {
+        write_supervisor_error(&mut stdout, "MP_FUNNEL_SPAWN:Invalid supervisor handshake");
+        return 1;
+    };
+    if hs.parent_pid == 0
+        || hs.local_port == 0
+        || hs.local_port == mind_place_integration::mcp::MCP_PORT
+        || !(200..=10_000).contains(&hs.heartbeat_timeout_ms)
+    {
+        write_supervisor_error(&mut stdout, "MP_FUNNEL_SPAWN:Invalid Funnel configuration");
+        return 1;
+    }
+    if !os::is_parent_alive(hs.parent_pid, hs.parent_create_time) {
+        write_supervisor_error(&mut stdout, "MP_FUNNEL_SPAWN:Parent exited before launch");
+        return 1;
+    }
+    let cli = match trusted_tailscale_cli() {
+        Ok(cli) => cli,
+        Err(problem) => {
+            write_supervisor_error(&mut stdout, &format!("{}:Tailscale unavailable", problem));
+            return 1;
+        }
+    };
+    let guard = match open_shared_read(&cli) {
+        Ok(guard) => guard,
+        Err(err) => {
+            write_supervisor_error(&mut stdout, &err);
+            return 1;
+        }
+    };
+    let mut command = Command::new(&cli);
+    command
+        .args(funnel::funnel_args(hs.local_port))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            write_supervisor_error(
+                &mut stdout,
+                "MP_FUNNEL_SPAWN:Could not start Tailscale Funnel",
+            );
+            return 1;
+        }
+    };
+    let code = supervise_child(
+        child,
+        stdout,
+        stdin_reader,
+        hs.parent_pid,
+        hs.parent_create_time,
+        hs.heartbeat_timeout_ms,
+    );
+    // A foreground Funnel entry should end with its process; remove it
+    // explicitly as well (best effort, bounded).
+    let _ = funnel::remove_our_funnel(&cli, hs.local_port);
+    drop(guard);
+    code
+}
+
+/// The running, contained Funnel process. Drop stops it.
+pub(crate) struct ContainedFunnel {
+    supervisor: Child,
+    job: Option<os::WinJobObject>,
+    heartbeat_stop: Arc<AtomicBool>,
+    heartbeat_thread: Option<std::thread::JoinHandle<()>>,
+    marker_dir: PathBuf,
+    cli: PathBuf,
+    local_port: u16,
+}
+
+impl ContainedFunnel {
+    pub(crate) fn running(&mut self) -> bool {
+        matches!(self.supervisor.try_wait(), Ok(None))
+    }
+    pub(crate) fn cli(&self) -> &Path {
+        &self.cli
+    }
+    pub(crate) fn local_port(&self) -> u16 {
+        self.local_port
+    }
+}
+
+impl Drop for ContainedFunnel {
+    fn drop(&mut self) {
+        self.heartbeat_stop.store(true, Ordering::Release);
+        if let Some(thread) = self.heartbeat_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(job) = self.job.take() {
+            job.terminate(1);
+            drop(job);
+        }
+        let _ = self.supervisor.kill();
+        let _ = self.supervisor.wait();
+        let marker = self.marker_dir.join(FUNNEL_MARKER_FILE);
+        let ours = read_bounded_regular_json::<RuntimeMarker>(&marker)
+            .is_none_or(|m| m.supervisor_pid == self.supervisor.id());
+        if ours {
+            remove_regular_file_if_present(&marker);
+        }
+    }
+}
+
+/// Starts `tailscale funnel` (foreground) for `local_port` under the shared
+/// containment and records the runtime marker for the orphan sweep.
+pub(crate) fn launch_funnel(data_dir: &Path, local_port: u16) -> Result<ContainedFunnel, String> {
+    let cli =
+        trusted_tailscale_cli().map_err(|problem| format!("{problem}:Tailscale unavailable"))?;
+    let supervisor_exe =
+        std::env::current_exe().map_err(|_| "MP_FUNNEL_SPAWN:Cannot locate app".to_owned())?;
+    let parent_pid = std::process::id();
+    let parent_create_time = os::process_create_time(parent_pid).unwrap_or(0);
+    let handshake = FunnelHandshake {
+        parent_pid,
+        parent_create_time,
+        heartbeat_timeout_ms: HEARTBEAT_TIMEOUT_MS,
+        local_port,
+    };
+    let launched =
+        launch_supervised_payload(&supervisor_exe, &[FUNNEL_SUPERVISOR_FLAG], &handshake, true)?;
+    let marker = RuntimeMarker {
+        version: 1,
+        parent_pid,
+        parent_create_time,
+        supervisor_pid: launched.supervisor_pid,
+        supervisor_create_time: launched.supervisor_create_time,
+        supervisor_exe: supervisor_exe.display().to_string(),
+        helper_pid: launched.helper_pid,
+        helper_create_time: launched.helper_create_time,
+        helper_exe: cli.display().to_string(),
+        client_id: String::new(),
+    };
+    let funnel = ContainedFunnel {
+        supervisor: launched.supervisor,
+        job: launched.job,
+        heartbeat_stop: launched.heartbeat_stop,
+        heartbeat_thread: Some(launched.heartbeat_thread),
+        marker_dir: data_dir.to_path_buf(),
+        cli,
+        local_port,
+    };
+    write_atomic_json(data_dir, FUNNEL_MARKER_FILE, &marker)?;
+    Ok(funnel)
+}
+
+/// Startup: an orphaned Funnel marker (its parent is gone) means the process
+/// may still serve. Terminate it (verified PID, creation time, image path)
+/// and remove our Funnel entry in the background.
+fn sweep_funnel_marker_at_startup(data_dir: &Path) -> usize {
+    sweep_funnel_marker_with(data_dir, || {
+        std::thread::spawn(|| {
+            if let Ok(cli) = trusted_tailscale_cli() {
+                let _ = funnel::remove_our_funnel(
+                    &cli,
+                    mind_place_integration::cloud_transport::CLOUD_GATEWAY_PORT,
+                );
+            }
+        });
+    })
+}
+
+fn sweep_funnel_marker_with(data_dir: &Path, remove_entry: impl FnOnce()) -> usize {
+    let path = data_dir.join(FUNNEL_MARKER_FILE);
+    if fs::symlink_metadata(&path).is_err() {
+        return 0;
+    }
+    let Some(marker) = read_bounded_regular_json::<RuntimeMarker>(&path) else {
+        remove_regular_file_if_present(&path);
+        return 0;
+    };
+    let report = sweep_marker_file(data_dir, FUNNEL_MARKER_FILE);
+    // Marker gone = it was orphaned (not a live sibling's): remove our entry.
+    if fs::symlink_metadata(&path).is_err() && !marker.helper_exe.is_empty() {
+        remove_entry();
+    }
+    report.terminated_processes
 }
 
 #[cfg(windows)]
@@ -1780,6 +2084,9 @@ mod tests {
             document_refresh: std::sync::Arc::new(crate::DocumentRefreshRegistry::default()),
             mcp: std::sync::Arc::new(std::sync::Mutex::new(None)),
             hosted: std::sync::Arc::new(std::sync::Mutex::new(hosted)),
+            gateway: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            gateway_oauth: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            gateway_sessions: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             running_import: std::sync::Arc::new(std::sync::Mutex::new(None)),
             picking_dialog: crate::import_commands::PickingDialog::default(),
             forget_intents: crate::forget_commands::ForgetIntents::default(),
@@ -1951,6 +2258,110 @@ mod tests {
         for _ in 0..300 {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+    }
+
+    #[test]
+    fn mp_r1_wp08_funnel_handshake_carries_no_secret_or_hostname() {
+        let handshake = super::FunnelHandshake {
+            parent_pid: 1,
+            parent_create_time: 2,
+            heartbeat_timeout_ms: super::HEARTBEAT_TIMEOUT_MS,
+            local_port: mind_place_integration::cloud_transport::CLOUD_GATEWAY_PORT,
+        };
+        let value = serde_json::to_value(&handshake).unwrap();
+        let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "heartbeat_timeout_ms",
+                "local_port",
+                "parent_create_time",
+                "parent_pid"
+            ]
+        );
+        let args = mind_place_integration::funnel::funnel_args(handshake.local_port);
+        assert!(!args.iter().any(|a| a == "--bg"));
+        assert!(args
+            .iter()
+            .all(|a| !a.contains("ts.net") && !a.contains("mpg_")));
+        assert_ne!(handshake.local_port, mind_place_integration::mcp::MCP_PORT);
+    }
+
+    #[test]
+    fn mp_r1_wp08_funnel_orphan_sweep_terminates_helper_and_queues_no_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut orphan = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "hosted_tunnel::tests::mp_sec_10_sleeping_mock_helper",
+                "--ignored",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let orphan_pid = orphan.id();
+        let orphan_ct = super::os::process_create_time(orphan_pid).unwrap_or(0);
+        let mut dead_parent = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "hosted_tunnel::tests::phase_3e_exited_mock_helper",
+                "--ignored",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let dead_parent_pid = dead_parent.id();
+        let dead_parent_ct = super::os::process_create_time(dead_parent_pid).unwrap_or(0);
+        assert!(dead_parent.wait().unwrap().success());
+        super::write_atomic_json(
+            dir.path(),
+            super::FUNNEL_MARKER_FILE,
+            &super::RuntimeMarker {
+                version: 1,
+                parent_pid: dead_parent_pid,
+                parent_create_time: dead_parent_ct,
+                supervisor_pid: 0,
+                supervisor_create_time: 0,
+                supervisor_exe: String::new(),
+                helper_pid: Some(orphan_pid),
+                helper_create_time: (orphan_ct != 0).then_some(orphan_ct),
+                helper_exe: exe.display().to_string(),
+                client_id: String::new(),
+            },
+        )
+        .unwrap();
+        let mut removed = false;
+        let terminated = super::sweep_funnel_marker_with(dir.path(), || removed = true);
+        assert_eq!(terminated, 1);
+        assert!(removed, "our Funnel entry is removed after an orphan sweep");
+        assert!(!dir.path().join(super::FUNNEL_MARKER_FILE).exists());
+        assert!(!dir.path().join(super::PENDING_REVOKES_FILE).exists());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            if orphan.try_wait().unwrap().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !exited {
+            let _ = orphan.kill();
+        }
+        assert!(exited, "orphaned Funnel helper must be terminated");
+        // No marker: nothing to do, nothing removed.
+        let mut called = false;
+        assert_eq!(
+            super::sweep_funnel_marker_with(dir.path(), || called = true),
+            0
+        );
+        assert!(!called);
     }
 
     #[test]
