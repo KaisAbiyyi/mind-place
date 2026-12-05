@@ -1,3 +1,4 @@
+import { listMcpClientSources } from "../../mcp-read-grants.js";
 import type { ClipboardWriter, Invoke } from "../../reader.js";
 import type { Ui2I18nController, Ui2TranslationKey } from "../i18n/index.js";
 import {
@@ -14,8 +15,10 @@ import {
   createUi2Tag,
   createUi2TechnicalDetails,
   renderUi2TechnicalCode,
+  type Ui2DialogHandle,
   type Ui2InlineConfirmHandle,
 } from "../ui-kit/primitives.js";
+import { openChooseChatsDialog } from "./choose-chats-dialog.js";
 import type { ConnectionsSection } from "./section.js";
 
 type AppClass = "claude" | "gemini_app";
@@ -141,6 +144,9 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
   let lastPoll = "";
   let confirmations = new Map<string, { question: string; control: Ui2InlineConfirmHandle }>();
   let previousConfirmations = confirmations;
+  // Chats each remote app may read (default deny: none until the owner chooses).
+  const counts = new Map<string, number | null>();
+  let openDialog: Ui2DialogHandle | undefined;
 
   // Focus survives re-renders (the poll re-renders while someone may be typing).
   const mark = <T extends HTMLElement>(element: T, key: string): T => {
@@ -199,6 +205,12 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
     p.className = "ui2-field-label";
     p.textContent = text;
     return p;
+  }
+
+  /** Same wrapping row layout as the local app list (narrow widths stack the actions). */
+  function asAppRow(row: HTMLElement): HTMLElement {
+    row.classList.add("ui2-conn-app");
+    return row;
   }
 
   function className(value: AppClass): string {
@@ -296,12 +308,12 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
             ),
             mark(deny.element, `deny:${keyFor(signIn.id)}`),
           );
-          return createUi2ListRow(doc, {
+          return asAppRow(createUi2ListRow(doc, {
             title: signIn.client_name,
             meta: className(signIn.class),
             tag: { label: i18n.t("conn.remote.waitingTag"), tone: "warn" },
             trailing: actions,
-          });
+          }));
         }),
       ),
     );
@@ -446,6 +458,17 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
           confirmations.set(key, { question, control: revoke });
           const actions = doc.createElement("div");
           actions.className = "ui2-row-flex";
+          actions.append(
+            mark(
+              createUi2Button(doc, {
+                label: i18n.t("conn.chooseChats"),
+                variant: "secondary",
+                size: "sm",
+                onClick: (event) => openChoose(app, event.currentTarget as HTMLElement),
+              }),
+              `choose:${keyFor(app.id)}`,
+            ),
+          );
           if (app.paused) {
             actions.append(
               mark(
@@ -460,17 +483,48 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
             );
           }
           actions.append(mark(revoke.element, `revoke:${keyFor(app.id)}`));
-          return createUi2ListRow(doc, {
+          return asAppRow(createUi2ListRow(doc, {
             title: app.display_name,
             meta: i18n.t(app.mode === "public" ? "conn.remote.metaPublic" : "conn.remote.meta", {
               app: className(app.class),
             }),
-            ...(app.paused ? { tag: { label: i18n.t("conn.remote.paused"), tone: "warn" as const } } : {}),
+            ...(tagFor(app) ? { tag: tagFor(app)! } : {}),
             trailing: actions,
-          });
+          }));
         }),
       ),
     );
+  }
+
+  /** One tag per row: Paused wins; otherwise how many chats the app may read. */
+  function tagFor(app: RemoteApp): { label: string; tone?: "warn" } | undefined {
+    if (app.paused) return { label: i18n.t("conn.remote.paused"), tone: "warn" };
+    const count = counts.get(app.id);
+    if (count === undefined || count === null) return undefined;
+    return count === 0
+      ? { label: i18n.t("conn.allowedNone"), tone: "warn" }
+      : { label: i18n.t("conn.allowed", { chats: i18n.tPlural("count.chats", count) }) };
+  }
+
+  function openChoose(app: RemoteApp, opener: HTMLElement): void {
+    openDialog?.close();
+    openDialog = openChooseChatsDialog({
+      doc,
+      i18n,
+      invoke,
+      client: { id: app.id, displayName: app.display_name },
+      opener,
+      onSaved: () => void refreshCount(app.id),
+    });
+  }
+
+  async function refreshCount(id: string): Promise<void> {
+    try {
+      counts.set(id, (await listMcpClientSources(invoke, id)).length);
+    } catch {
+      counts.set(id, null);
+    }
+    if (alive) render();
   }
 
   function renderFacts(body: HTMLElement): void {
@@ -646,6 +700,9 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       if (!alive) return;
       apps = Array.isArray(result) ? result : [];
       listState = "ready";
+      for (const app of apps) {
+        if (app.state !== "revoked" && !counts.has(app.id)) void refreshCount(app.id);
+      }
     } catch {
       if (!alive) return;
       listState = "error";
@@ -720,6 +777,7 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
     try {
       await invoke("revoke_cloud_client", { clientId: app.id });
       if (issued?.id === app.id) issued = null;
+      counts.delete(app.id);
       message = null;
     } catch {
       message = i18n.t("conn.revokeError");
@@ -777,6 +835,9 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       consent = false;
       signIns = [];
       apps = [];
+      openDialog?.close();
+      openDialog = undefined;
+      counts.clear();
       opaque.clear();
       confirmations.clear();
       root.replaceChildren();

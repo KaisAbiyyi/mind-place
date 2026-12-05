@@ -37,6 +37,7 @@ function rig(options: RigOptions = {}) {
   let running = options.running ?? false;
   const apps: App[] = (options.apps ?? []).map((app) => ({ ...app }));
   let waiting = [...(options.waiting ?? [])];
+  const grants: Record<string, string[]> = { "client:v1:cloud:aaaa": [`src:v1:${"1".repeat(64)}`, `src:v1:${"2".repeat(64)}`] };
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
   const invoke: Invoke = async <T>(command: string, args: Record<string, unknown> = {}) => {
     calls.push({ command, args });
@@ -68,6 +69,8 @@ function rig(options: RigOptions = {}) {
       case "reset_cloud_client_pause":
         apps.find((app) => app.id === args.clientId)!.paused = false;
         return undefined as T;
+      case "list_local_mcp_client_sources":
+        return (grants[String(args.clientId)] ?? []) as T;
       case "list_cloud_sign_ins":
         return waiting.map((item) => ({ ...item, client_id: APP_ID, waiting_ms: 1000 })) as T;
       case "approve_cloud_sign_in":
@@ -183,6 +186,8 @@ test("a Gemini app without a secret is registered in public mode and shows no se
   assert.deepEqual(reg.args, { displayName: "Gemini", class: "gemini_app", mode: "public" });
   assert.ok(!r.section.element.innerHTML.includes(SECRET));
   assert.match(r.section.element.textContent ?? "", /Gemini · Read only · No secret/);
+  assert.match(r.section.element.textContent ?? "", /Cannot read any chats yet/, "a new remote app reads nothing until chats are chosen");
+  assert.ok(r.button("Choose chats"), "remote apps get the same Choose chats dialog");
   r.section.destroy();
 });
 
@@ -239,6 +244,7 @@ test("a paused app shows Paused and Resume; facts appear only under technical de
   await r.settle();
   assert.deepEqual(r.calls.find((c) => c.command === "reset_cloud_client_pause")!.args, { clientId: "client:v1:cloud:aaaa" });
   assert.doesNotMatch(r.section.element.textContent ?? "", /Paused/);
+  assert.match(r.section.element.textContent ?? "", /Can read 2 chats/, "after Resume the row shows its read grants");
   r.button("Revoke access")!.click();
   const confirm = [...r.doc.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].find((b) => b.textContent === "Revoke access")!;
   confirm.click();
