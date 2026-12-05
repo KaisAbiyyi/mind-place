@@ -371,6 +371,39 @@ pub struct PendingHandle {
     pub outcome: watch::Receiver<ConsentOutcome>,
 }
 
+/// How a client authenticated at `/token` (risk f evidence).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenAuthMethod {
+    ClientSecretBasic,
+    ClientSecretPost,
+    None,
+}
+
+/// What the gateway saw of one client's latest sign-in, for the owner's L
+/// gate evidence (MP-ADR-018 risks b, d, f and T3). In memory only, never
+/// persisted, and it holds no secret: the redirect URI is public by protocol.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ConnectionFacts {
+    /// Redirect URI of the latest valid `/authorize` request (risk d).
+    pub redirect_uri: Option<String>,
+    /// Whether that `/authorize` request carried `resource` (T3).
+    pub authorize_sent_resource: Option<bool>,
+    /// The owner approved it.
+    pub approved: bool,
+    /// The client came back to `/token` and authenticated (risk b).
+    pub token_called: bool,
+    /// How it authenticated there (risk f).
+    pub token_auth_method: Option<TokenAuthMethod>,
+    /// Whether that `/token` request carried `resource` (T3).
+    pub token_sent_resource: Option<bool>,
+    /// A refresh succeeded at least once.
+    pub refreshed: bool,
+}
+
+/// Bound on remembered clients (registrations are few; this caps memory).
+const MAX_FACTS: usize = 64;
+
 /// A live, validated access token.
 #[derive(Clone, Debug)]
 pub struct AccessGrant {
@@ -487,6 +520,31 @@ struct AuthedClient {
     credential_hash: String,
 }
 
+// ---------------------------------------------------------------- registry API
+
+/// Owner-only: register a client while no gateway runs (registrations are
+/// persistent; the id and secret are returned once).
+pub fn register_cloud_client(
+    state: &StateStore,
+    security: &SecurityGate,
+    display_name: &str,
+    class: ClientClass,
+    mode: ClientMode,
+) -> Result<RegisteredClient> {
+    registry::register(state, security, display_name, class, mode)
+}
+
+/// Owner-only: registered cloud clients (any state), no credential material.
+pub fn list_cloud_clients(
+    state: &StateStore,
+    security: &SecurityGate,
+) -> Result<Vec<CloudClientRecord>> {
+    let lease = security.require_unlocked()?;
+    let clients = registry::list(state)?;
+    security.validate_lease(lease)?;
+    Ok(clients)
+}
+
 // ---------------------------------------------------------------- core
 
 /// The authorization server for one gateway session. Create it when the
@@ -497,6 +555,7 @@ pub struct OAuthCore {
     clock: Arc<dyn Clock>,
     inner: Mutex<Inner>,
     limiter: Mutex<limits::Limiter>,
+    facts: Mutex<HashMap<String, ConnectionFacts>>,
 }
 
 impl OAuthCore {
@@ -506,7 +565,37 @@ impl OAuthCore {
             clock,
             inner: Mutex::new(Inner::default()),
             limiter: Mutex::new(limits::Limiter::new(limits)),
+            facts: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn note(&self, client_state_id: &str, update: impl FnOnce(&mut ConnectionFacts)) {
+        if let Ok(mut facts) = self.facts.lock() {
+            if !facts.contains_key(client_state_id) && facts.len() >= MAX_FACTS {
+                return;
+            }
+            update(facts.entry(client_state_id.to_owned()).or_default());
+        }
+    }
+
+    /// Owner-only: the latest sign-in facts per client state id. They survive
+    /// `revoke_all` (so the owner can read them after a lock) and are dropped
+    /// when the client is revoked.
+    pub fn connection_facts(
+        &self,
+        security: &SecurityGate,
+    ) -> Result<Vec<(String, ConnectionFacts)>> {
+        let lease = security.require_unlocked()?;
+        let mut list: Vec<_> = self
+            .facts
+            .lock()
+            .map_err(|_| IntegrationError::Locked)?
+            .iter()
+            .map(|(id, f)| (id.clone(), f.clone()))
+            .collect();
+        security.validate_lease(lease)?;
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(list)
     }
 
     pub fn host(&self) -> &GatewayHost {
@@ -581,7 +670,7 @@ impl OAuthCore {
         class: ClientClass,
         mode: ClientMode,
     ) -> Result<RegisteredClient> {
-        registry::register(state, security, display_name, class, mode)
+        register_cloud_client(state, security, display_name, class, mode)
     }
 
     /// Owner-only: registered cloud clients (any state), no credential material.
@@ -590,10 +679,7 @@ impl OAuthCore {
         state: &StateStore,
         security: &SecurityGate,
     ) -> Result<Vec<CloudClientRecord>> {
-        let lease = security.require_unlocked()?;
-        let clients = registry::list(state)?;
-        security.validate_lease(lease)?;
-        Ok(clients)
+        list_cloud_clients(state, security)
     }
 
     /// Owner-only: terminally revoke a registration and every token, code and
@@ -609,6 +695,9 @@ impl OAuthCore {
         }
         // Purge first so no token outlives the registration, even briefly.
         self.inner()?.revoke_client(client_state_id);
+        if let Ok(mut facts) = self.facts.lock() {
+            facts.remove(client_state_id);
+        }
         crate::ClientAuthority::new(state, security).revoke(client_state_id)?;
         self.inner()?.revoke_client(client_state_id);
         Ok(())
@@ -783,6 +872,14 @@ impl OAuthCore {
         }
         let id = random_id().map_err(|_| AuthorizeError::Busy)?;
         let (sender, outcome) = watch::channel(ConsentOutcome::Waiting);
+        let sent_resource = request.resource.is_some();
+        self.note(&parsed.state_id, |f| {
+            *f = ConnectionFacts {
+                redirect_uri: Some(redirect_uri.to_owned()),
+                authorize_sent_resource: Some(sent_resource),
+                ..ConnectionFacts::default()
+            };
+        });
         inner.pending.insert(
             id.clone(),
             Pending {
@@ -877,6 +974,7 @@ impl OAuthCore {
         }
         drop(inner);
         security.validate_lease(lease)?;
+        self.note(&pending.client_state_id, |f| f.approved = true);
         let _ = pending.sender.send(ConsentOutcome::Redirect(url));
         Ok(())
     }
@@ -1035,6 +1133,21 @@ impl OAuthCore {
             return Err(TokenError::RateLimited);
         }
         let client = self.authenticate_client(state, security, request)?;
+        if request.grant_type.as_deref() == Some("authorization_code") {
+            let method = if request.basic.is_some() {
+                TokenAuthMethod::ClientSecretBasic
+            } else if request.client_secret.is_some() {
+                TokenAuthMethod::ClientSecretPost
+            } else {
+                TokenAuthMethod::None
+            };
+            let sent_resource = request.resource.is_some();
+            self.note(&client.state_id, |f| {
+                f.token_called = true;
+                f.token_auth_method = Some(method);
+                f.token_sent_resource = Some(sent_resource);
+            });
+        }
         // T3: missing resource = canonical; a different value is refused.
         if request
             .resource
@@ -1135,6 +1248,9 @@ impl OAuthCore {
         if security.validate_lease(lease).is_err() {
             self.revoke_all();
             return Err(TokenError::Locked);
+        }
+        if request.grant_type.as_deref() == Some("refresh_token") {
+            self.note(&client.state_id, |f| f.refreshed = true);
         }
         Ok(response)
     }

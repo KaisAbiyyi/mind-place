@@ -3,10 +3,10 @@
 //! Deterministic: an injected `ManualClock`, no sleeps, no sockets, synthetic
 //! clients only.
 use mind_place_integration::oauth::{
-    pkce_s256, AuthorizeError, AuthorizeRequest, Budget, ClientClass, ClientMode, ConsentOutcome,
-    GatewayHost, LimitDecision, LimitKey, Limits, ManualClock, OAuthCore, RegisteredClient,
-    TokenError, TokenRequest, TokenResponse, Window, ACCESS_TOKEN_TTL_MS, AUTH_CODE_TTL_MS,
-    REFRESH_TOKEN_TTL_MS,
+    pkce_s256, AuthorizeError, AuthorizeRequest, Budget, ClientClass, ClientMode, ConnectionFacts,
+    ConsentOutcome, GatewayHost, LimitDecision, LimitKey, Limits, ManualClock, OAuthCore,
+    RegisteredClient, TokenAuthMethod, TokenError, TokenRequest, TokenResponse, Window,
+    ACCESS_TOKEN_TTL_MS, AUTH_CODE_TTL_MS, REFRESH_TOKEN_TTL_MS,
 };
 use mind_place_integration::ClientAuthority;
 use mind_place_security::SecurityGate;
@@ -768,4 +768,74 @@ fn t11_lock_and_revoke_all_invalidate_everything() {
     // Registrations persist across lock (T11).
     assert_eq!(h.core.list_clients(&h.state, &h.security).unwrap().len(), 1);
     let _ = ClientCapability::Read;
+}
+
+/// L-gate evidence (risks b, d, f; T3): what the gateway saw of a sign-in.
+/// No secret is recorded; facts survive a lock and die with the client.
+#[test]
+fn connection_facts_record_redirect_auth_method_and_resource() {
+    let h = Harness::new();
+    let claude = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let gemini = h.register(ClientClass::GeminiApp, ClientMode::Public);
+    let facts = |id: &str| {
+        h.core
+            .connection_facts(&h.security)
+            .unwrap()
+            .into_iter()
+            .find(|(client, _)| client == id)
+            .map(|(_, f)| f)
+    };
+    assert_eq!(facts(&claude.record.id), None);
+
+    // Claude: no resource at /authorize, secret in the body, resource at /token.
+    let code = h.code_for(&claude, &h.authorize_req(&claude, CLAUDE_CB));
+    let after_approve = facts(&claude.record.id).unwrap();
+    assert_eq!(after_approve.redirect_uri.as_deref(), Some(CLAUDE_CB));
+    assert_eq!(after_approve.authorize_sent_resource, Some(false));
+    assert!(after_approve.approved && !after_approve.token_called);
+    let mut exchange = code_request(&claude, &code, VERIFIER, CLAUDE_CB);
+    exchange.resource = Some(format!("https://{HOST}/mcp"));
+    let tokens = h.core.token(&h.state, &h.security, &exchange).unwrap();
+    let after_token = facts(&claude.record.id).unwrap();
+    assert!(after_token.token_called);
+    assert_eq!(
+        after_token.token_auth_method,
+        Some(TokenAuthMethod::ClientSecretPost)
+    );
+    assert_eq!(after_token.token_sent_resource, Some(true));
+    assert!(!after_token.refreshed);
+    h.refresh(&claude, tokens.refresh_token()).unwrap();
+    assert!(facts(&claude.record.id).unwrap().refreshed);
+
+    // Gemini public: authorize with resource, the client never comes back
+    // to /token (risk b) -> token_called stays false.
+    let mut request = h.authorize_req(&gemini, GEMINI_CB);
+    request.resource = Some(format!("https://{HOST}/mcp"));
+    let _code = h.code_for(&gemini, &request);
+    let waiting = facts(&gemini.record.id).unwrap();
+    assert_eq!(waiting.authorize_sent_resource, Some(true));
+    assert_eq!(waiting.redirect_uri.as_deref(), Some(GEMINI_CB));
+    assert!(waiting.approved && !waiting.token_called);
+
+    // Facts hold no credential material.
+    let dump = format!("{:?}", h.core.connection_facts(&h.security).unwrap());
+    for secret in [
+        claude.client_secret().unwrap(),
+        tokens.access_token(),
+        tokens.refresh_token(),
+        VERIFIER,
+        code.as_str(),
+    ] {
+        assert!(!dump.contains(secret));
+    }
+    assert!(!dump.contains(claude.client_id()));
+
+    // A lock keeps them (the owner reads them for the evidence), revoke drops them.
+    h.core.revoke_all();
+    assert!(facts(&claude.record.id).is_some());
+    h.core
+        .revoke_client(&h.state, &h.security, &claude.record.id)
+        .unwrap();
+    assert_eq!(facts(&claude.record.id), None);
+    let _ = ConnectionFacts::default();
 }
