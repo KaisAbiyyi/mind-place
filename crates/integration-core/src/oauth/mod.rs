@@ -881,6 +881,16 @@ impl OAuthCore {
         Ok(())
     }
 
+    /// The waiting browser gave up (listener deadline): drop the request so
+    /// the owner never approves a sign-in nobody is waiting for.
+    pub fn abandon(&self, id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(pending) = inner.pending.remove(id) {
+                let _ = pending.sender.send(ConsentOutcome::Closed);
+            }
+        }
+    }
+
     /// Owner-only: deny. The browser is redirected with `access_denied`.
     pub fn deny(&self, security: &SecurityGate, id: &str) -> Result<()> {
         let lease = security.require_unlocked()?;

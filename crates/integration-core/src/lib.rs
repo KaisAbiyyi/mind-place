@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 pub mod clients;
+pub mod cloud_transport;
 pub mod curation_gate;
 pub mod curation_write;
 pub mod mcp;

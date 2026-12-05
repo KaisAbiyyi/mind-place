@@ -33,9 +33,9 @@ const MAX_CONNECTIONS: usize = 8;
 // until they actually finish, rather than spawning unlimited work on retries.
 const MAX_DISPATCH_TASKS: usize = 4;
 
-type WireResponse = Response<Full<Bytes>>;
+pub(crate) type WireResponse = Response<Full<Bytes>>;
 
-fn wire(status: u16, value: Option<serde_json::Value>) -> WireResponse {
+pub(crate) fn wire(status: u16, value: Option<serde_json::Value>) -> WireResponse {
     let bytes = value
         .and_then(|body| serde_json::to_vec(&body).ok())
         .unwrap_or_default();
@@ -61,7 +61,7 @@ fn wire(status: u16, value: Option<serde_json::Value>) -> WireResponse {
         .expect("static HTTP headers")
 }
 
-fn error(status: u16) -> WireResponse {
+pub(crate) fn error(status: u16) -> WireResponse {
     wire(status, None)
 }
 
@@ -276,13 +276,13 @@ fn accepts_mcp_media_types(value: &str) -> bool {
         && matches!(event_quality, Some(quality) if quality > 0)
 }
 
-fn acquire_dispatch_permit(
+pub(crate) fn acquire_dispatch_permit(
     slots: &Arc<Semaphore>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, WireResponse> {
     slots.clone().try_acquire_owned().map_err(|_| error(503))
 }
 
-fn exactly_one<'a>(
+pub(crate) fn exactly_one<'a>(
     headers: &'a hyper::HeaderMap,
     name: hyper::header::HeaderName,
 ) -> Option<&'a str> {
@@ -292,7 +292,7 @@ fn exactly_one<'a>(
 }
 
 #[derive(Clone)]
-enum ServerSource {
+pub(crate) enum ServerSource {
     Legacy {
         archive: ArchiveStore,
         state_path: PathBuf,
@@ -549,7 +549,13 @@ pub struct LocalMcpServer {
     active: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
+    serial: StoreTurn,
 }
+
+/// One request at a time touches the stores. The cloud gateway (MP-R1-WP08)
+/// shares the local listener's turn so the two never race on opening them.
+#[derive(Clone, Default)]
+pub struct StoreTurn(pub(crate) Arc<tokio::sync::Mutex<()>>);
 impl LocalMcpServer {
     pub async fn start(
         archive: ArchiveStore,
@@ -588,12 +594,13 @@ impl LocalMcpServer {
         let active = Arc::new(AtomicBool::new(true));
         let shutdown = Arc::new(Notify::new());
         let gate = security.clone();
+        let serial = StoreTurn::default();
         let context = ServerContext {
             source,
             security,
             active: active.clone(),
             dispatch_slots: Arc::new(Semaphore::new(MAX_DISPATCH_TASKS)),
-            serial: Arc::new(tokio::sync::Mutex::new(())),
+            serial: serial.0.clone(),
         };
         let keep_active = active.clone();
         let stop = shutdown.clone();
@@ -636,7 +643,18 @@ impl LocalMcpServer {
             active,
             shutdown,
             task,
+            serial,
         })
+    }
+
+    /// The store turn this listener uses (see [StoreTurn]).
+    pub fn store_turn(&self) -> StoreTurn {
+        self.serial.clone()
+    }
+
+    /// True until stop (or a lock observed at accept) ends the listener.
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     pub fn endpoint(&self) -> &'static str {
