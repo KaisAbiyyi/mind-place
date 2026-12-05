@@ -168,9 +168,11 @@ Kerjakan berurutan. **Catat fakta teknis (C) sebelum mencabut akses (E)**, karen
   - alamat kembali (*redirect URI*);
   - menyebut Mind Place saat meminta (`resource` di `/authorize`): Ya / Tidak / Belum terlihat;
   - kembali mengambil kuncinya (`/token` dipanggil): Ya / Tidak;
+  - permintaan kuncinya ditolak: Ya / Tidak (Ya berarti aplikasi sudah sampai `/token` tetapi rahasia atau caranya ditolak; itu risiko (f), bukan risiko (b));
   - cara membuktikan dirinya: `client_secret_basic` / `client_secret_post` / `none`;
   - menyebut Mind Place saat mengambil kunci (`resource` di `/token`): Ya / Tidak / Belum terlihat;
   - memperbarui proses masuk (refresh): Ya / Belum terlihat.
+- [ ] Fakta ini diperbarui sendiri tiap beberapa detik selama akses jarak jauh aktif. Bagian yang sedang kamu buka tetap terbuka.
 
 ### D. Panggilan baca
 
@@ -199,7 +201,7 @@ Sama seperti Langkah 6, dengan perbedaan berikut:
 
 - [ ] Di "Tambah aplikasi web", pilih **Gemini**.
 - [ ] Di pengaturan konektor MCP aplikasi Gemini, pilih opsi **Pre-registered** (client ID dan secret statis), lalu isi alamat server, ID aplikasi, dan rahasia. Kalau aplikasi Gemini **hanya** menawarkan pendaftaran otomatis (DCR) dan tidak bisa memakai client ID statis, hentikan sel ini dan catat `PROVIDER_BLOCKED` dengan bukti berupa nama opsi yang tersedia, tanpa data akun (risiko (a)). Fallback DCR hanya dibangun jika owner menyetujuinya setelah uji ini.
-- [ ] **Risiko (b): penting.** Setelah kamu menekan **Izinkan**, buka fakta teknis. Kalau "kembali mengambil kuncinya" tetap **Tidak**, berarti aplikasi Gemini berhenti setelah callback dan tidak pernah memanggil `/token`. Catat `PROVIDER_BLOCKED` dengan bukti ini. **Jangan** mencari jalan pintas.
+- [ ] **Risiko (b): penting.** Setelah kamu menekan **Izinkan**, buka fakta teknis. Kalau "kembali mengambil kuncinya" tetap **Tidak**, berarti aplikasi Gemini berhenti setelah callback dan tidak pernah memanggil `/token`. Catat `PROVIDER_BLOCKED` dengan bukti ini. **Jangan** mencari jalan pintas. Kalau `/token` **Ya** tetapi "permintaan kuncinya ditolak" juga **Ya**, itu bukan risiko (b) melainkan risiko (f) (rahasia atau cara ditolak).
 - [ ] **Risiko (d):** catat alamat kembali yang dipakai Gemini persis seperti tampil. Setelah itu implementasi akan mengusulkan penyempitan aturan `/r/*` ke alamat tersebut. Keputusannya ada di owner.
 - [ ] Gemini tidak memutar *refresh token* untuk klien rahasia (T8). "Memperbarui proses masuk" boleh `Belum terlihat` dalam uji singkat.
 
@@ -214,7 +216,7 @@ Sama seperti Langkah 6, dengan perbedaan berikut:
 & "$env:ProgramFiles\Tailscale\tailscale.exe" funnel status
 ```
 
-- [ ] Hasil yang diharapkan: tidak ada entri Funnel untuk `443` yang mengarah ke `127.0.0.1:43732`. Kalau masih ada, jalankan lagi `npm run dev` dan buka app. Saat mulai, app menyapu entri yang tertinggal. Lalu cek lagi. Catat apakah entri hilang **sendiri** atau **setelah app dibuka lagi**. Dokumentasi Tailscale tidak menyatakan apakah proses foreground yang dimatikan menghapus entrinya.
+- [ ] Hasil yang diharapkan: tidak ada entri Funnel untuk `443` yang mengarah ke `127.0.0.1:43732`. Kalau masih ada, jalankan lagi `npm run dev` dan buka app. Saat mulai, app menyapu entri yang tertinggal. Lalu cek lagi. Catat apakah entri hilang **sendiri** atau **setelah app dibuka lagi**. Dokumentasi Tailscale tidak menyatakan apakah proses foreground yang dimatikan menghapus entrinya. Mind Place menghapus entrinya dengan bentuk yang didokumentasikan (`funnel --https=443 <target> off`), lalu mencoba lagi tanpa target bila gagal.
 - [ ] Output `funnel status` memuat nama tailnet-mu. **Jangan** tempel outputnya di template. Tulis hanya `kosong` atau `masih ada`.
 
 ---

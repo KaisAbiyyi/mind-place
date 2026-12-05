@@ -20,6 +20,7 @@ The full step-by-step guide is in Indonesian: [`MP-R1-WP08-L-panduan-owner.id.md
      - the redirect URI;
      - whether `resource` was sent on `/authorize` and on `/token`;
      - whether `/token` was called;
+     - whether its key request was refused (`Yes` means the app reached `/token` but its secret or method was refused: that is risk (f), not risk (b));
      - the auth method (`client_secret_basic`, `client_secret_post` or `none`);
      - whether a refresh was seen.
    - D. Read call: ask Claude to search Mind Place for the test phrase. Expect it to be found. Do not copy the answer.
@@ -28,9 +29,9 @@ The full step-by-step guide is in Indonesian: [`MP-R1-WP08-L-panduan-owner.id.md
    - If the secret is refused, the owner may decide to retry once in public mode ("Sign in without a secret", Client ID only) and record which mode worked (risk (f)).
 7. **Gemini app cell.** Same as step 6, with these differences:
    - Choose Gemini and use the Gemini app's **Pre-registered** option. No such option is `PROVIDER_BLOCKED` (risk (a)).
-   - If `/token` is never called after Allow, record `PROVIDER_BLOCKED` (risk (b)), with no workaround.
+   - If `/token` is never called after Allow, record `PROVIDER_BLOCKED` (risk (b)), with no workaround. If `/token` was called but the key request was refused, it is risk (f) instead.
    - Record the exact redirect URI (risk (d)); narrowing `/r/*` to it is an owner decision.
-8. **Optional (T14).** End `mind-place.exe` in Task Manager while remote access is on. Then run `tailscale funnel status` and record only `empty` or `still present`. If present, reopen the app (the startup sweep removes it) and check again.
+8. **Optional (T14).** End `mind-place.exe` in Task Manager while remote access is on. Then run `tailscale funnel status` and record only `empty` or `still present`. If present, reopen the app (the startup sweep removes it) and check again. Mind Place removes its entry with the documented `tailscale funnel --https=443 <target> off` form and, if that fails, retries without the target; record which outcome you saw only as `empty` or `still present`.
 9. **Clean up.**
    - Stop remote access, turn off Sharing, and revoke both apps.
    - Delete the vendor connectors and confirm `tailscale funnel status` is empty.

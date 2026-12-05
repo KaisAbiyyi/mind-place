@@ -39,6 +39,7 @@ Arsip sementara (MIND_PLACE_DATA_DIR dipakai, folder baru): <ya | tidak>
   - Alamat kembali (redirect URI):   <mis. https://claude.ai/api/mcp/auth_callback | lain: ...>
   - resource di /authorize:          Ya | Tidak | Belum terlihat
   - /token dipanggil:                Ya | Tidak
+  - Permintaan kunci ditolak:        Ya | Tidak (Ya = rahasia/cara ditolak → risiko f, bukan b)
   - Cara membuktikan diri:           client_secret_basic | client_secret_post | none | Belum terlihat
   - resource di /token:              Ya | Tidak | Belum terlihat
   - Refresh terlihat:                Ya | Belum terlihat
@@ -59,6 +60,7 @@ Arsip sementara (MIND_PLACE_DATA_DIR dipakai, folder baru): <ya | tidak>
   - Alamat kembali (redirect URI):   <tulis persis, mis. https://oauth-redirect.googleusercontent.com/r/...>
   - resource di /authorize:          Ya | Tidak | Belum terlihat
   - /token dipanggil:                Ya | Tidak (Tidak setelah Izinkan → PROVIDER_BLOCKED, risiko b)
+  - Permintaan kunci ditolak:        Ya | Tidak (Ya = rahasia/cara ditolak → risiko f, bukan b)
   - Cara membuktikan diri:           client_secret_basic | client_secret_post | none | Belum terlihat
   - resource di /token:              Ya | Tidak | Belum terlihat
   - Refresh terlihat:                Ya | Belum terlihat
