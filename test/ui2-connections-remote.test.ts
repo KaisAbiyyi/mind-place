@@ -297,10 +297,10 @@ test("the local app list hides remote apps but keeps paging on the raw list", as
   const page = createConnectionsPage({ doc, i18n, invoke });
   doc.getElementById("root")!.append(page.element);
   for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
-  const localRows = [...page.element.querySelectorAll(".ui2-conn-app")].map((row) => row.textContent ?? "");
+  const remote = [...page.element.querySelectorAll("details")].find((d) => /let Claude and Gemini/.test(d.querySelector("summary")?.textContent ?? ""))!;
+  const localRows = [...page.element.querySelectorAll(".ui2-conn-app")].filter((row) => !remote.contains(row)).map((row) => row.textContent ?? "");
   assert.equal(localRows.length, 1);
   assert.match(localRows[0], /Local app/);
-  const remote = [...page.element.querySelectorAll("details")].find((d) => /let Claude and Gemini/.test(d.querySelector("summary")?.textContent ?? ""))!;
   assert.match(remote.textContent ?? "", /Remote app/);
   page.destroy();
 });
