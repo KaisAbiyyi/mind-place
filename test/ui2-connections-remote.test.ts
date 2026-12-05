@@ -159,8 +159,9 @@ test("adding an app shows the address, app ID and secret once, and destroy clear
   await r.settle();
   const reg = r.calls.find((c) => c.command === "register_cloud_client")!;
   assert.deepEqual(reg.args, { displayName: "My Claude", class: "claude", mode: "confidential" });
-  const html = r.section.element.innerHTML;
-  assert.ok(html.includes(SECRET) && html.includes(APP_ID) && html.includes(HOST));
+  // Exactly three one-time values, each in its own code box, in this order.
+  const codes = [...r.section.element.querySelectorAll(".ui2-tech-code")].map((code) => code.textContent);
+  assert.deepEqual(codes, [HOST, APP_ID, SECRET]);
   assert.match(r.section.element.textContent ?? "", /Copy your key now/);
   assert.match(r.section.element.textContent ?? "", /My Claude/);
   assert.match(r.section.element.textContent ?? "", /Claude · Read only/);
