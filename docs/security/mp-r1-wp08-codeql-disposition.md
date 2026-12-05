@@ -3,8 +3,7 @@
 Stack: `MP-R1-WP08` step 2 (PRs #246 to #250 and the review-fix PR stacked on #250). Lock: `remote-gateway`.
 Independent review: [#246 comment 7432933704](https://github.com/KaisAbiyyi/mind-place/pull/246#issuecomment-7432933704) (head `58524ad5b6c2a5580e73fed97137363081c16cbc`) and the stack summary [#250 comment 7432934282](https://github.com/KaisAbiyyi/mind-place/pull/250#issuecomment-7432934282).
 
-This file **records** the reviewer's recommendation and the implementer's triage. It is **not** owner approval, accepted risk or a waiver. It changes no CI policy: `scripts/supply-chain/sarif.mjs` keeps "all security-extended findings block; no automatic suppression". No query was suppressed, no path excluded and no variable renamed to hide a result. The `CodeQL rust` check stays red until the owner decides how to treat this disposition.
-
+This file records the reviewer's recommendation, the implementer's triage and the owner's decision (see Status). It changes no CI policy: `scripts/supply-chain/sarif.mjs` keeps "all security-extended findings block; no automatic suppression". No query was suppressed, no path excluded and no variable renamed to hide a result.
 ## Findings
 
 | Location | What is hashed | Source of the value |
@@ -20,13 +19,13 @@ No human-chosen password, PIN or passphrase is hashed with plain SHA-256 anywher
 
 ## Implementer position
 
-Agrees with the recommendation. The HMAC alternative is not implemented in this stack. It stays an owner option and would be a separate, bounded change.
+Agrees with the recommendation. The HMAC alternative is not implemented; the owner did not request it.
 
 ## Status
 
 | Item | Status |
 | --- | --- |
 | Independent reviewer recommendation | Recorded (ACCEPT as false positive) |
-| Owner decision | **Pending** |
+| Owner decision | **ACCEPTED as a false positive** (owner, in the agent session, 2026-12-05). The HMAC alternative is not requested. |
 | CI policy change | None |
-| `CodeQL rust` check | Red, by policy, until the owner decides |
+| `CodeQL rust` check | Still red: `sarif.mjs` blocks every security-extended result, and this record does not suppress anything. Whether to dismiss the two alerts in GitHub code scanning, or to adjust the policy, is a separate owner action that the agent does not take. |
