@@ -1159,7 +1159,12 @@ impl OAuthCore {
             .then(|| claimed.and_then(|id| registered_client(state, id)))
             .flatten();
         if let Some(parsed) = &attempted {
-            let method = if request.basic.is_some() {
+            // An empty Basic secret is no secret, as in `authenticate_client`.
+            let method = if request
+                .basic
+                .as_ref()
+                .is_some_and(|(_, secret)| !secret.is_empty())
+            {
                 TokenAuthMethod::ClientSecretBasic
             } else if request
                 .client_secret

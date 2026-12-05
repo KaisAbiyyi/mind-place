@@ -912,6 +912,17 @@ fn empty_secret_counts_as_no_secret() {
     blank_basic.client_id = None;
     blank_basic.basic = Some((public.client_id().into(), Zeroizing::new(String::new())));
     assert!(h.core.token(&h.state, &h.security, &blank_basic).is_ok());
+    // Re-review #251 P2: `Basic <id>:` with an empty secret is recorded as no method.
+    let public_facts = h
+        .core
+        .connection_facts(&h.security)
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| id == &public.record.id)
+        .map(|(_, f)| f)
+        .unwrap();
+    assert_eq!(public_facts.token_auth_method, Some(TokenAuthMethod::None));
+    assert!(public_facts.token_called && !public_facts.token_auth_refused);
 
     let conf = h.register(ClientClass::Claude, ClientMode::Confidential);
     let code = h.code_for(&conf, &h.authorize_req(&conf, CLAUDE_CB));

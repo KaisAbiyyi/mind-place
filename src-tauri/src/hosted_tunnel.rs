@@ -1525,12 +1525,6 @@ impl ContainedFunnel {
     pub(crate) fn running(&mut self) -> bool {
         matches!(self.supervisor.try_wait(), Ok(None))
     }
-    pub(crate) fn cli(&self) -> &Path {
-        &self.cli
-    }
-    pub(crate) fn local_port(&self) -> u16 {
-        self.local_port
-    }
 }
 
 impl Drop for ContainedFunnel {
