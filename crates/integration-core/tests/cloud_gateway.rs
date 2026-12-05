@@ -739,6 +739,65 @@ async fn c11_no_sse_and_token_endpoint_media_types() {
         .starts_with("Basic"));
 }
 
+/// Review fixes for #247. P1: `/mcp` compares the JSON media type the way
+/// RFC 9110 says (case, whitespace, quoted charset), so a vendor that sends
+/// `charset=UTF-8` is not refused with 415. P2: a 401 that comes from
+/// dispatch (client revoked straight through `ClientAuthority` while its
+/// access token is still in memory) carries the T1 challenge.
+#[tokio::test]
+async fn mcp_media_type_is_normalized_and_every_401_carries_the_challenge() {
+    let f = Fixture::new();
+    let client = f.register(ClientClass::Claude, ClientMode::Confidential);
+    let server = f.start(None).await;
+    let addr = server.local_addr();
+    let code = sign_in(&f, addr, &client).await;
+    let (tokens, _) = exchange(addr, &client, &code).await;
+    let with_type = |value: &str| {
+        mcp_post(Some(&tokens.access), "tools/list", json!({})).replace(
+            "Content-Type: application/json\r\n",
+            &format!("Content-Type: {value}\r\n"),
+        )
+    };
+    for accepted in [
+        "application/json",
+        "application/json; charset=utf-8",
+        "application/json; charset=UTF-8",
+        "application/json;charset=utf-8",
+        "Application/JSON ; Charset = \"utf-8\"",
+    ] {
+        let reply = call(addr, with_type(accepted)).await;
+        assert_eq!(reply.status, 200, "{accepted}");
+    }
+    for refused in [
+        "text/json",
+        "application/json; charset=latin-1",
+        "application/json; boundary=x",
+        "application/json; charset=utf-8; charset=utf-8",
+        "application/jsonx",
+    ] {
+        let reply = call(addr, with_type(refused)).await;
+        assert_eq!(reply.status, 415, "{refused}");
+    }
+
+    // Revoke through the client store only: the access token is still in
+    // the OAuth core's memory, so dispatch is what refuses it.
+    ClientAuthority::new(&f.state, &f.security)
+        .revoke(&client.record.id)
+        .unwrap();
+    let reply = call(
+        addr,
+        mcp_post(Some(&tokens.access), "tools/list", json!({})),
+    )
+    .await;
+    assert_eq!(reply.status, 401);
+    let challenge = reply.header("www-authenticate").unwrap();
+    assert!(
+        challenge.starts_with("Bearer error=\"invalid_token\""),
+        "{challenge}"
+    );
+    assert!(challenge.contains("resource_metadata=\""), "{challenge}");
+}
+
 #[tokio::test]
 async fn c8_lock_stop_and_in_flight_requests_fail_closed() {
     // (a) In flight: the reply is computed, then the owner locks before it

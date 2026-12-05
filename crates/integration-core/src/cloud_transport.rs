@@ -227,6 +227,37 @@ fn bearer_challenge(ctx: &Ctx, invalid_token: bool) -> Wire {
 
 // ---------------------------------------------------------------- parsing
 
+/// `application/json`, optionally with `charset=utf-8`, compared the way
+/// RFC 9110 §8.3 says: type, subtype and parameter names case-insensitively,
+/// whitespace around `;` and `=` ignored, the charset value case-insensitive
+/// and optionally quoted. Any other parameter or charset is refused.
+fn is_json_media_type(value: &str) -> bool {
+    let mut parts = value.split(';');
+    let essence = parts.next().unwrap_or_default().trim();
+    if !essence.eq_ignore_ascii_case("application/json") {
+        return false;
+    }
+    let mut charset_seen = false;
+    for parameter in parts {
+        let Some((name, raw)) = parameter.split_once('=') else {
+            return false;
+        };
+        let raw = raw.trim();
+        let unquoted = raw
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(raw);
+        if charset_seen
+            || !name.trim().eq_ignore_ascii_case("charset")
+            || !unquoted.eq_ignore_ascii_case("utf-8")
+        {
+            return false;
+        }
+        charset_seen = true;
+    }
+    true
+}
+
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -633,12 +664,7 @@ async fn mcp_post(ctx: &Ctx, request: Request<Incoming>) -> Wire {
         _ => return rpc_error(429, -32003, "Rate limited"),
     }
     let headers = request.headers();
-    if headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|v| v != "application/json" && v != "application/json; charset=utf-8")
-        || exactly_one(headers, CONTENT_TYPE).is_none()
-    {
+    if !exactly_one(headers, CONTENT_TYPE).is_some_and(is_json_media_type) {
         return empty(415);
     }
     // JSON is the only reply type; a client that refuses JSON gets a JSON
@@ -738,6 +764,12 @@ async fn mcp_post(ctx: &Ctx, request: Request<Incoming>) -> Wire {
     if !ctx.live() {
         ctx.close();
         return empty(503);
+    }
+    // T1: a 401 from dispatch (for example a client revoked straight through
+    // `ClientAuthority` while its access token is still in memory) carries
+    // the same challenge as every other 401 on this route.
+    if reply.status == 401 {
+        return bearer_challenge(ctx, true);
     }
     // T10: egress breaker per client; the reply that trips it is withheld.
     if ctx.oauth.record_egress(&client, bytes.len() as u64) != LimitDecision::Allowed {
