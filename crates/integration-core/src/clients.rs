@@ -149,8 +149,22 @@ impl<'a> ClientAuthority<'a> {
     /// Owner-only, requires a live unlock lease. The legacy `write`/`admin`
     /// capability bits confer nothing; only this explicit grant does, and the
     /// client still needs read grants for every source it cites.
+    ///
+    /// MP-R1-WP08: the ephemeral hosted-tunnel credential is read-only by
+    /// contract and must never receive curation write authority. The reserved
+    /// display name is checked before any state mutation (no side effect on
+    /// rejection) and an unknown client or failed lookup fails closed. Display
+    /// names are immutable after issue and `issue()` refuses the reserved
+    /// name, so the name identifies only `issue_ephemeral_hosted_tunnel()`.
     pub fn grant_curation_topic(&self, id: &str, topic_id: &str) -> Result<bool> {
         let lease = self.security.require_unlocked()?;
+        let client = self
+            .state
+            .client(id)?
+            .ok_or(mind_place_state::StateError::InvalidValue)?;
+        if is_reserved_hosted_tunnel_name(&client.display_name) {
+            return Err(mind_place_state::StateError::InvalidValue.into());
+        }
         let changed = self.state.grant_client_curation_topic(id, topic_id)?;
         self.security.validate_lease(lease)?;
         Ok(changed)

@@ -1382,3 +1382,122 @@ fn rejects_forged_plan_scope_mismatch_and_worker_auto_publish() {
     assert_eq!(post_cov.total_sources, 2);
     assert_eq!(post_cov.covered_sources, 1);
 }
+
+/// `tools/list` over MCP for `credential`, in both the modern and the legacy
+/// handshake shapes. Returns the advertised tool names per shape.
+fn listed_tools(h: &LegacyHarness, credential: &str) -> Vec<Vec<String>> {
+    let core = h.core();
+    [true, false]
+        .into_iter()
+        .map(|modern| {
+            let reply = if modern {
+                mcp::dispatch(
+                    &core,
+                    &h.state,
+                    credential,
+                    json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{
+                    "_meta":{
+                        "io.modelcontextprotocol/protocolVersion": mcp::MODERN,
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }}}),
+                    mcp::MODERN,
+                    Some("tools/list"),
+                    None,
+                )
+            } else {
+                mcp::dispatch(
+                    &core,
+                    &h.state,
+                    credential,
+                    json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+                    mcp::CLAUDE_LEGACY,
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(reply.status, 200, "{:?}", reply.body);
+            reply.body.unwrap()["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// MP-R1-WP08 step 0: the ephemeral hosted-tunnel credential can never be
+/// given curation write authority, so the write catalog never opens for it.
+/// Deterministic: no threads, sleeps or timing assumptions.
+#[test]
+fn hosted_tunnel_client_cannot_receive_a_curation_grant() {
+    const TOPIC: &str = "topic:v1:alpha";
+    let (h, sids) = LegacyHarness::new(&[(CONV_1, "Gateway", vec!["gateway rate limiting"])]);
+    let owner = ClientAuthority::new(&h.state, &h.security);
+
+    let tunnel = owner.issue_ephemeral_hosted_tunnel().unwrap();
+    owner.grant_read_sources(&tunnel.client.id, &sids).unwrap();
+    let revision_before = h.state.client_policy_revision(&tunnel.client.id).unwrap();
+
+    // Rejected with the same error `issue()` uses for the reserved name, and
+    // repeat attempts behave identically (no partial state from the first).
+    for _ in 0..2 {
+        assert!(matches!(
+            owner.grant_curation_topic(&tunnel.client.id, TOPIC),
+            Err(IntegrationError::Authority(
+                mind_place_state::StateError::InvalidValue
+            ))
+        ));
+    }
+    // No grant row was stored and the client's policy did not move.
+    assert!(owner.curation_topics(&tunnel.client.id).unwrap().is_empty());
+    assert!(h
+        .state
+        .client_curation_topics(&tunnel.client.id)
+        .unwrap()
+        .is_empty());
+    assert!(!h
+        .state
+        .client_has_curation_grant(&tunnel.client.id)
+        .unwrap());
+    assert_eq!(
+        h.state.client_policy_revision(&tunnel.client.id).unwrap(),
+        revision_before
+    );
+    // The MCP catalog for the tunnel credential stays read-only.
+    for tools in listed_tools(&h, tunnel.credential()) {
+        assert_eq!(tools.len(), 5, "tunnel must see the read-only catalog");
+        assert!(!tools.contains(&"curation_submit".to_owned()));
+        assert!(!tools.contains(&"node_patch".to_owned()));
+    }
+
+    // An unknown client id fails closed rather than being granted.
+    assert!(owner
+        .grant_curation_topic(
+            "client:v1:000000000000000000000000000000000000000000000000",
+            TOPIC
+        )
+        .is_err());
+
+    // Regression: an ordinary client is granted exactly as before and its
+    // catalog opens to the write tools.
+    let worker = owner
+        .issue("Worker Agent", &[ClientCapability::Read])
+        .unwrap();
+    owner.grant_read_sources(&worker.client.id, &sids).unwrap();
+    assert!(owner
+        .grant_curation_topic(&worker.client.id, TOPIC)
+        .unwrap());
+    assert!(!owner
+        .grant_curation_topic(&worker.client.id, TOPIC)
+        .unwrap());
+    assert_eq!(
+        owner.curation_topics(&worker.client.id).unwrap(),
+        vec![TOPIC.to_owned()]
+    );
+    for tools in listed_tools(&h, worker.credential()) {
+        assert_eq!(tools.len(), 7);
+        assert!(tools.contains(&"curation_submit".to_owned()));
+        assert!(tools.contains(&"node_patch".to_owned()));
+    }
+}
