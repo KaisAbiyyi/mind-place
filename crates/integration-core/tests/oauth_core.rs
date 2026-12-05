@@ -839,3 +839,129 @@ fn connection_facts_record_redirect_auth_method_and_resource() {
     assert_eq!(facts(&claude.record.id), None);
     let _ = ConnectionFacts::default();
 }
+
+/// Review fix (#246 P1): only a registered, enabled client gets its own limit
+/// key. Made-up ids, however well formed, share the anonymous budget, so they
+/// can neither fill the limiter's key table nor starve a real client.
+#[test]
+fn limit_key_is_per_client_only_for_registered_enabled_clients() {
+    let tight = Window {
+        max_requests: 2,
+        window_ms: 60_000,
+    };
+    let h = Harness::with_limits(Limits {
+        token: tight,
+        ..Limits::default()
+    });
+    let real = h.register(ClientClass::Claude, ClientMode::Confidential);
+    assert_eq!(
+        OAuthCore::limit_key_for(&h.state, Some(real.client_id())),
+        LimitKey::Client(real.record.id.clone())
+    );
+    assert_eq!(
+        OAuthCore::limit_key_for(&h.state, None),
+        LimitKey::Anonymous
+    );
+    let fake = |n: u32| format!("mpg_v1_cs_{n:032x}");
+    assert_eq!(
+        OAuthCore::limit_key_for(&h.state, Some(&fake(1))),
+        LimitKey::Anonymous
+    );
+    // Flood /token with well-formed, unregistered ids: they exhaust only the
+    // anonymous budget.
+    let mut flood = auth_for(&real);
+    flood.client_secret = None;
+    flood.grant_type = Some("authorization_code".into());
+    let mut limited = false;
+    for n in 0..64 {
+        flood.client_id = Some(fake(n));
+        if h.core.token(&h.state, &h.security, &flood).err() == Some(TokenError::RateLimited) {
+            limited = true;
+        }
+    }
+    assert!(limited, "the anonymous budget is finite");
+    // The real client still has its own budget.
+    assert!(h
+        .connect(&real, CLAUDE_CB)
+        .access_token()
+        .starts_with("mpg_at_v1_"));
+    // A revoked client is no longer "registered".
+    h.core
+        .revoke_client(&h.state, &h.security, &real.record.id)
+        .unwrap();
+    assert_eq!(
+        OAuthCore::limit_key_for(&h.state, Some(real.client_id())),
+        LimitKey::Anonymous
+    );
+}
+
+/// Review fix (#246 P2): a blank secret (`client_secret=` or `Basic id:`) is
+/// no secret. A public client connects that way; a confidential client is
+/// still refused.
+#[test]
+fn empty_secret_counts_as_no_secret() {
+    let h = Harness::new();
+    let public = h.register(ClientClass::Claude, ClientMode::Public);
+    let code = h.code_for(&public, &h.authorize_req(&public, CLAUDE_CB));
+    let mut blank_post = code_request(&public, &code, VERIFIER, CLAUDE_CB);
+    blank_post.client_secret = Some(Zeroizing::new(String::new()));
+    assert!(h.core.token(&h.state, &h.security, &blank_post).is_ok());
+
+    let code = h.code_for(&public, &h.authorize_req(&public, CLAUDE_CB));
+    let mut blank_basic = code_request(&public, &code, VERIFIER, CLAUDE_CB);
+    blank_basic.client_id = None;
+    blank_basic.basic = Some((public.client_id().into(), Zeroizing::new(String::new())));
+    assert!(h.core.token(&h.state, &h.security, &blank_basic).is_ok());
+
+    let conf = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let code = h.code_for(&conf, &h.authorize_req(&conf, CLAUDE_CB));
+    let mut blank = code_request(&conf, &code, VERIFIER, CLAUDE_CB);
+    blank.client_secret = Some(Zeroizing::new(String::new()));
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &blank).err(),
+        Some(TokenError::InvalidClient)
+    );
+}
+
+/// Review fix (#248 P1.2): a registered client that comes back to `/token`
+/// with the wrong method is recorded as "came back, refused", not as "never
+/// came back". Risk (f) must not read as risk (b).
+#[test]
+fn refused_token_attempt_is_recorded_as_called() {
+    let h = Harness::new();
+    let conf = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let facts = || {
+        h.core
+            .connection_facts(&h.security)
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| id == &conf.record.id)
+            .map(|(_, f)| f)
+            .unwrap()
+    };
+    let code = h.code_for(&conf, &h.authorize_req(&conf, CLAUDE_CB));
+    let mut no_secret = code_request(&conf, &code, VERIFIER, CLAUDE_CB);
+    no_secret.client_secret = None;
+    assert_eq!(
+        h.core.token(&h.state, &h.security, &no_secret).err(),
+        Some(TokenError::InvalidClient)
+    );
+    let refused = facts();
+    assert!(refused.token_called && refused.token_auth_refused);
+    assert_eq!(refused.token_auth_method, Some(TokenAuthMethod::None));
+    // The code was not consumed; the right method then works and clears the flag.
+    h.exchange(&conf, &code, VERIFIER, CLAUDE_CB).unwrap();
+    let accepted = facts();
+    assert!(accepted.token_called && !accepted.token_auth_refused);
+    assert_eq!(
+        accepted.token_auth_method,
+        Some(TokenAuthMethod::ClientSecretPost)
+    );
+    // An unregistered id leaves no facts behind.
+    let mut stranger = code_request(&conf, &code, VERIFIER, CLAUDE_CB);
+    stranger.client_secret = None;
+    stranger.client_id = Some(format!("mpg_v1_cs_{}", "b".repeat(32)));
+    let before = h.core.connection_facts(&h.security).unwrap().len();
+    let _ = h.core.token(&h.state, &h.security, &stranger);
+    assert_eq!(h.core.connection_facts(&h.security).unwrap().len(), before);
+}

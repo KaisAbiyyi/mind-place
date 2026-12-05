@@ -92,6 +92,18 @@ pub fn parse_client_id(client_id: &str) -> Option<ParsedClientId> {
     })
 }
 
+/// A well-formed client id whose registration exists and is enabled. A read
+/// error, a missing row and a revoked row all count as "not registered".
+pub fn registered_client(state: &StateStore, client_id: &str) -> Option<ParsedClientId> {
+    let parsed = parse_client_id(client_id)?;
+    state
+        .client(&parsed.state_id)
+        .ok()
+        .flatten()
+        .filter(|record| record.state == "enabled")
+        .map(|_| parsed)
+}
+
 fn state_id_for(client_id: &str, class: ClientClass, mode: ClientMode) -> String {
     let mut hash = Sha256::new();
     hash.update(b"mind-place/oauth/client-id/v1\0");

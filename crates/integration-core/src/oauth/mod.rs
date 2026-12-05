@@ -17,8 +17,8 @@ pub mod registry;
 
 pub use limits::{Budget, LimitDecision, LimitKey, Limits, Window};
 pub use registry::{
-    parse_client_id, CloudClientRecord, ParsedClientId, RegisteredClient, CLIENT_ID_PREFIX,
-    CLIENT_SECRET_PREFIX,
+    parse_client_id, registered_client, CloudClientRecord, ParsedClientId, RegisteredClient,
+    CLIENT_ID_PREFIX, CLIENT_SECRET_PREFIX,
 };
 
 use crate::mcp::{CloudAuthenticator, CloudPrincipal};
@@ -391,10 +391,14 @@ pub struct ConnectionFacts {
     pub authorize_sent_resource: Option<bool>,
     /// The owner approved it.
     pub approved: bool,
-    /// The client came back to `/token` and authenticated (risk b).
+    /// The client came back to `/token` (risk b), whether or not client
+    /// authentication then accepted it (see `token_auth_refused`).
     pub token_called: bool,
-    /// How it authenticated there (risk f).
+    /// How it tried to authenticate there (risk f).
     pub token_auth_method: Option<TokenAuthMethod>,
+    /// Client authentication at `/token` refused it (for example a
+    /// confidential client that sent no secret). `token_called` stays true.
+    pub token_auth_refused: bool,
     /// Whether that `/token` request carried `resource` (T3).
     pub token_sent_resource: Option<bool>,
     /// A refresh succeeded at least once.
@@ -650,11 +654,14 @@ impl OAuthCore {
         Ok(reset)
     }
 
-    /// The limit key for a presented client id: registered-looking ids get
-    /// their own budget, everything else shares the anonymous one.
-    pub fn limit_key_for(client_id: Option<&str>) -> LimitKey {
+    /// The limit key for a presented client id. Only a client that is
+    /// registered and enabled gets its own budget; any other id, however well
+    /// formed, shares the anonymous one. Otherwise unauthenticated callers
+    /// could fill the limiter's bounded key table with made-up ids and push
+    /// real clients that have not been seen yet into the anonymous bucket.
+    pub fn limit_key_for(state: &StateStore, client_id: Option<&str>) -> LimitKey {
         client_id
-            .and_then(parse_client_id)
+            .and_then(|id| registered_client(state, id))
             .map(|parsed| LimitKey::Client(parsed.state_id))
             .unwrap_or(LimitKey::Anonymous)
     }
@@ -798,7 +805,7 @@ impl OAuthCore {
         let lease = security
             .require_unlocked()
             .map_err(|_| AuthorizeError::Locked)?;
-        let key = Self::limit_key_for(request.client_id.as_deref());
+        let key = Self::limit_key_for(state, request.client_id.as_deref());
         if self.check_limit(key, Budget::Authorize) != LimitDecision::Allowed {
             return Err(AuthorizeError::RateLimited);
         }
@@ -1018,7 +1025,12 @@ impl OAuthCore {
         security: &SecurityGate,
         request: &TokenRequest,
     ) -> std::result::Result<AuthedClient, TokenError> {
-        if request.basic.is_some() && request.client_secret.is_some() {
+        let body_secret = request
+            .client_secret
+            .as_deref()
+            .map(String::as_str)
+            .filter(|secret| !secret.is_empty());
+        if request.basic.is_some() && body_secret.is_some() {
             // More than one authentication method (RFC 6749 §2.3).
             return Err(TokenError::InvalidRequest);
         }
@@ -1031,11 +1043,16 @@ impl OAuthCore {
             (None, None) => return Err(TokenError::InvalidClient),
         };
         let parsed = parse_client_id(client_id).ok_or(TokenError::InvalidClient)?;
+        // Some clients send an empty secret (`client_secret=` or `Basic id:`)
+        // when the secret field is left blank. An empty secret is no secret:
+        // a public client may connect that way, and a confidential client
+        // still fails below because it can never downgrade to `none`.
         let secret = request
             .basic
             .as_ref()
             .map(|(_, secret)| secret.as_str())
-            .or(request.client_secret.as_deref().map(String::as_str));
+            .filter(|secret| !secret.is_empty())
+            .or(body_secret);
         let credential_hash = match (parsed.mode, secret) {
             (ClientMode::Confidential, Some(secret)) => {
                 registry::confidential_hash(client_id, secret).ok_or(TokenError::InvalidClient)?
@@ -1129,25 +1146,47 @@ impl OAuthCore {
             .as_ref()
             .map(|(id, _)| id.as_str())
             .or(request.client_id.as_deref());
-        if self.check_limit(Self::limit_key_for(claimed), Budget::Token) != LimitDecision::Allowed {
+        if self.check_limit(Self::limit_key_for(state, claimed), Budget::Token)
+            != LimitDecision::Allowed
+        {
             return Err(TokenError::RateLimited);
         }
-        let client = self.authenticate_client(state, security, request)?;
-        if request.grant_type.as_deref() == Some("authorization_code") {
+        // L-gate evidence (risks b and f): record that a registered client
+        // came back to `/token`, and how it tried to authenticate, before
+        // client authentication can refuse it. Otherwise a client that uses
+        // the wrong method would look like one that never called `/token`.
+        let attempted = (request.grant_type.as_deref() == Some("authorization_code"))
+            .then(|| claimed.and_then(|id| registered_client(state, id)))
+            .flatten();
+        if let Some(parsed) = &attempted {
             let method = if request.basic.is_some() {
                 TokenAuthMethod::ClientSecretBasic
-            } else if request.client_secret.is_some() {
+            } else if request
+                .client_secret
+                .as_deref()
+                .is_some_and(|secret| !secret.is_empty())
+            {
                 TokenAuthMethod::ClientSecretPost
             } else {
                 TokenAuthMethod::None
             };
             let sent_resource = request.resource.is_some();
-            self.note(&client.state_id, |f| {
+            self.note(&parsed.state_id, |f| {
                 f.token_called = true;
                 f.token_auth_method = Some(method);
                 f.token_sent_resource = Some(sent_resource);
+                f.token_auth_refused = false;
             });
         }
+        let client = match self.authenticate_client(state, security, request) {
+            Ok(client) => client,
+            Err(error) => {
+                if let (Some(parsed), TokenError::InvalidClient) = (&attempted, &error) {
+                    self.note(&parsed.state_id, |f| f.token_auth_refused = true);
+                }
+                return Err(error);
+            }
+        };
         // T3: missing resource = canonical; a different value is refused.
         if request
             .resource
