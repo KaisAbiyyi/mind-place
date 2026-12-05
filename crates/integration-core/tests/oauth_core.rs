@@ -976,3 +976,29 @@ fn refused_token_attempt_is_recorded_as_called() {
     let _ = h.core.token(&h.state, &h.security, &stranger);
     assert_eq!(h.core.connection_facts(&h.security).unwrap().len(), before);
 }
+
+/// Re-review #251 item 3: the page reloads its app list only when this
+/// counter moves, so every change it shows must move it.
+#[test]
+fn changes_counter_moves_when_the_app_list_may_change() {
+    let h = Harness::new();
+    let conf = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let start = h.core.changes();
+    let code = h.code_for(&conf, &h.authorize_req(&conf, CLAUDE_CB));
+    let after_sign_in = h.core.changes();
+    assert!(after_sign_in > start, "sign-in facts move it");
+    h.exchange(&conf, &code, VERIFIER, CLAUDE_CB).unwrap();
+    let after_token = h.core.changes();
+    assert!(after_token > after_sign_in, "token facts move it");
+    assert_eq!(h.core.changes(), after_token, "reading does not move it");
+    assert!(!h.core.reset_breaker(&h.security, &conf.record.id).unwrap());
+    assert_eq!(
+        h.core.changes(),
+        after_token,
+        "a no-op reset does not move it"
+    );
+    h.core
+        .revoke_client(&h.state, &h.security, &conf.record.id)
+        .unwrap();
+    assert!(h.core.changes() > after_token, "revoke moves it");
+}

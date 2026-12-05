@@ -560,6 +560,10 @@ pub struct OAuthCore {
     inner: Mutex<Inner>,
     limiter: Mutex<limits::Limiter>,
     facts: Mutex<HashMap<String, ConnectionFacts>>,
+    /// Bumped whenever something the owner's app list shows may have changed
+    /// (sign-in facts, a tripped or reset breaker, a revoke). The UI reloads
+    /// the list only when this moves, instead of on every status poll.
+    changes: AtomicU64,
 }
 
 impl OAuthCore {
@@ -570,7 +574,18 @@ impl OAuthCore {
             inner: Mutex::new(Inner::default()),
             limiter: Mutex::new(limits::Limiter::new(limits)),
             facts: Mutex::new(HashMap::new()),
+            changes: AtomicU64::new(0),
         }
+    }
+
+    /// A counter that moves whenever the owner's app list may have changed.
+    /// Only its movement matters, not its value.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
     }
 
     fn note(&self, client_state_id: &str, update: impl FnOnce(&mut ConnectionFacts)) {
@@ -580,6 +595,7 @@ impl OAuthCore {
             }
             update(facts.entry(client_state_id.to_owned()).or_default());
         }
+        self.changed();
     }
 
     /// Owner-only: the latest sign-in facts per client state id. They survive
@@ -629,7 +645,13 @@ impl OAuthCore {
     pub fn record_egress(&self, client_id: &str, bytes: u64) -> LimitDecision {
         match self.limiter.lock() {
             Ok(mut limiter) => {
-                limiter.record_egress(LimitKey::Client(client_id.to_owned()), bytes, self.now())
+                let key = LimitKey::Client(client_id.to_owned());
+                let was_open = limiter.breaker_open(&key);
+                let decision = limiter.record_egress(key, bytes, self.now());
+                if !was_open && decision == LimitDecision::BreakerOpen {
+                    self.changed();
+                }
+                decision
             }
             Err(_) => LimitDecision::BreakerOpen,
         }
@@ -650,6 +672,9 @@ impl OAuthCore {
             .lock()
             .map_err(|_| IntegrationError::Locked)?
             .reset_breaker(&LimitKey::Client(client_id.to_owned()));
+        if reset {
+            self.changed();
+        }
         security.validate_lease(lease)?;
         Ok(reset)
     }
@@ -705,6 +730,7 @@ impl OAuthCore {
         if let Ok(mut facts) = self.facts.lock() {
             facts.remove(client_state_id);
         }
+        self.changed();
         crate::ClientAuthority::new(state, security).revoke(client_state_id)?;
         self.inner()?.revoke_client(client_state_id);
         Ok(())

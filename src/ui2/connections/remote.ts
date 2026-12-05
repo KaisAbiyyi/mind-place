@@ -27,6 +27,8 @@ interface GatewayStatus {
   running: boolean;
   address: string | null;
   waiting: number;
+  /** Moves when the app list may have changed; null if the backend does not say. */
+  changes: number | null;
 }
 interface SetupCheck {
   ready: boolean;
@@ -94,7 +96,12 @@ function problemSuffix(value: unknown): string | null {
 function asStatus(value: unknown): GatewayStatus | null {
   const candidate = value as Partial<GatewayStatus> | null | undefined;
   return candidate && typeof candidate.running === "boolean"
-    ? { running: candidate.running, address: candidate.address ?? null, waiting: Number(candidate.waiting) || 0 }
+    ? {
+        running: candidate.running,
+        address: candidate.address ?? null,
+        waiting: Number(candidate.waiting) || 0,
+        changes: typeof candidate.changes === "number" ? candidate.changes : null,
+      }
     : null;
 }
 
@@ -145,6 +152,8 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
   let signIns: SignIn[] = [];
   let timer: ReturnType<typeof setInterval> | undefined;
   let lastPoll = "";
+  // The status counter value the app list was last reloaded at (null: reload next poll).
+  let listChanges: number | null = null;
   let confirmations = new Map<string, { question: string; control: Ui2InlineConfirmHandle }>();
   let previousConfirmations = confirmations;
   // Chats each remote app may read (default deny: none until the owner chooses).
@@ -682,14 +691,17 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
     }
     if (!alive) return;
     // While remote access is on, what the gateway saw (facts), paused state and
-    // newly added apps change without a page action: refresh the app list too.
-    if (next?.running && listState !== "loading") {
+    // newly added apps change without a page action. The status carries a
+    // counter that moves when they may have; reload the list only then.
+    const listStale = next?.changes == null || next.changes !== listChanges;
+    if (next?.running && listState !== "loading" && listStale) {
       try {
         const result = await invoke<RemoteApp[]>("list_cloud_clients");
         if (!alive) return;
         if (Array.isArray(result)) {
           apps = result;
           listState = "ready";
+          listChanges = next.changes;
           for (const app of apps) {
             if (app.state !== "revoked" && !counts.has(app.id)) void refreshCount(app.id);
           }
@@ -703,6 +715,7 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
     const fingerprint = JSON.stringify([next, waiting.map((item) => item.id), next?.running ? apps : null]);
     status = next;
     signIns = next?.running ? waiting : [];
+    if (!status?.running) listChanges = null;
     if (wasRunning && !status?.running) {
       // Stopped by lock, sharing off or a closed helper: consent is asked again.
       consent = false;

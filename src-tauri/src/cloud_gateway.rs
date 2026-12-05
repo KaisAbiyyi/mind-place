@@ -20,7 +20,7 @@ use mind_place_integration::oauth::{
 use mind_place_integration::transport::StoreTurn;
 use mind_place_integration::ClientAuthority;
 use serde::Serialize;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tauri::State;
@@ -33,6 +33,10 @@ const CLEANUP_WAIT: Duration = Duration::from_secs(25);
 /// Funnel cleanups still running in the background. A new start waits for
 /// them, so a late `off` from an old session never removes the new entry.
 static CLEANUPS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Moves when an app is registered or revoked. With the authorization core's
+/// own counter it tells the page when to reload its app list.
+static APP_LIST_CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// Runs a session's Funnel cleanup off the calling thread (Lock and exit
 /// paths must not block on the network) and counts it until it ends.
@@ -93,6 +97,9 @@ pub(super) struct GatewayStatus {
     address: Option<String>,
     /// Sign-ins waiting for the owner's decision.
     waiting: usize,
+    /// Moves when the app list (facts, paused, registrations) may have
+    /// changed; the page reloads the list only then. Only movement matters.
+    changes: u64,
 }
 
 #[derive(Serialize)]
@@ -133,6 +140,7 @@ fn stopped() -> GatewayStatus {
         running: false,
         address: None,
         waiting: 0,
+        changes: 0,
     }
 }
 
@@ -255,6 +263,11 @@ pub(super) fn get_cloud_gateway_status(state: State<'_, AppState>) -> GatewaySta
         running: true,
         address: Some(session.host.resource()),
         waiting,
+        changes: session
+            .server
+            .oauth()
+            .changes()
+            .wrapping_add(APP_LIST_CHANGES.load(Ordering::Acquire)),
     }
 }
 
@@ -432,6 +445,7 @@ pub(super) async fn start_cloud_gateway(
         running: true,
         address: Some(address),
         waiting: 0,
+        changes: 0,
     })
 }
 
@@ -478,6 +492,7 @@ pub(super) async fn register_cloud_client(
     super::mcp_commands::with_owner_authority(&state, lease, move |authority, security| {
         let issued = oauth::register_cloud_client(authority, security, &display_name, class, mode)
             .map_err(|_| "MP_GATEWAY_CLIENT:Cannot register app".to_owned())?;
+        APP_LIST_CHANGES.fetch_add(1, Ordering::AcqRel);
         Ok(RegisteredCloudClient {
             id: issued.record.id.clone(),
             display_name: issued.record.display_name.clone(),
@@ -542,6 +557,7 @@ pub(super) async fn revoke_cloud_client(
             Some(core) => core.revoke_client(authority, security, &client_id),
             None => ClientAuthority::new(authority, security).revoke(&client_id),
         };
+        APP_LIST_CHANGES.fetch_add(1, Ordering::AcqRel);
         revoked.map_err(|_| "MP_GATEWAY_CLIENT:Could not revoke app".to_owned())
     })
     .await

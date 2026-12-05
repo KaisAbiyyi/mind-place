@@ -29,6 +29,8 @@ interface RigOptions {
   waiting?: Array<{ id: string; client_name: string; class: "claude" | "gemini_app" }>;
   running?: boolean;
   locale?: "en" | "id";
+  /** Report a change counter in the status, as the current backend does. */
+  counter?: boolean;
 }
 
 function rig(options: RigOptions = {}) {
@@ -38,6 +40,7 @@ function rig(options: RigOptions = {}) {
   let running = options.running ?? false;
   const apps: App[] = (options.apps ?? []).map((app) => ({ ...app }));
   let waiting = [...(options.waiting ?? [])];
+  const counter = { value: 0 };
   const grants: Record<string, string[]> = { "client:v1:cloud:aaaa": [`src:v1:${"1".repeat(64)}`, `src:v1:${"2".repeat(64)}`] };
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
   const invoke: Invoke = async <T>(command: string, args: Record<string, unknown> = {}) => {
@@ -47,7 +50,12 @@ function rig(options: RigOptions = {}) {
         if (options.setupProblem) return { ready: false, problem: options.setupProblem, address: null } as T;
         return { ready: true, problem: null, address: HOST } as T;
       case "get_cloud_gateway_status":
-        return { running, address: running ? HOST : null, waiting: running ? waiting.length : 0 } as T;
+        return {
+          running,
+          address: running ? HOST : null,
+          waiting: running ? waiting.length : 0,
+          ...(options.counter ? { changes: running ? counter.value : 0 } : {}),
+        } as T;
       case "start_cloud_gateway":
         if (options.startError) throw new Error(options.startError);
         running = true;
@@ -93,7 +101,7 @@ function rig(options: RigOptions = {}) {
   const button = (label: string) => buttons().find((b) => b.textContent === label && !b.closest("[hidden]"));
   const consentSwitch = () =>
     doc.querySelector<HTMLButtonElement>('[role=switch][aria-label="I understand my computer has a public web address while this is on."]');
-  return { dom, doc, section, calls, settle, button, buttons, consentSwitch, written, apps, i18n };
+  return { dom, doc, section, calls, settle, button, buttons, consentSwitch, written, apps, i18n, counter };
 }
 
 test("remote access is collapsed, plain about setup problems, and needs explicit consent to start", async () => {
@@ -290,6 +298,33 @@ test("while on, the poll refreshes the app list: new apps, paused state and fact
   const refused = [...tech.querySelectorAll("dt")].find((dt) => /its key request was refused/.test(dt.textContent ?? ""))!;
   assert.ok(refused, "refused fact is shown");
   assert.equal(refused.nextElementSibling?.textContent, "Yes");
+  r.section.destroy();
+});
+
+test("with a change counter, the poll reloads the app list only when it moves", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const r = rig({
+    running: true,
+    counter: true,
+    apps: [{ id: "client:v1:cloud:aaaa", display_name: "My Claude", class: "claude", mode: "confidential", state: "enabled", paused: false, facts: null }],
+  });
+  await r.settle();
+  const lists = () => r.calls.filter((c) => c.command === "list_cloud_clients").length;
+  t.mock.timers.tick(2000);
+  await r.settle();
+  const settled = lists();
+  r.apps[0].paused = true;
+  t.mock.timers.tick(2000);
+  await r.settle();
+  t.mock.timers.tick(2000);
+  await r.settle();
+  assert.equal(lists(), settled, "no reload while the counter stands still");
+  assert.doesNotMatch(r.section.element.textContent ?? "", /Paused/);
+  r.counter.value += 1;
+  t.mock.timers.tick(2000);
+  await r.settle();
+  assert.equal(lists(), settled + 1, "one reload when it moves");
+  assert.match(r.section.element.textContent ?? "", /Paused/);
   r.section.destroy();
 });
 
