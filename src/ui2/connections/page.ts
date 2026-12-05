@@ -3,6 +3,7 @@ import type { Ui2PageContext, Ui2PageHandle } from "../shell/page.js";
 import { createAiAccessSection } from "./ai-access.js";
 import { createCaptureSection } from "./capture.js";
 import { createHostedSection } from "./hosted.js";
+import { createRemoteSection } from "./remote.js";
 
 export interface ConnectionsPageDeps extends Ui2PageContext {
   invoke: Invoke;
@@ -20,13 +21,15 @@ export function createConnectionsPage(deps: ConnectionsPageDeps): Ui2PageHandle 
 
   const capture = createCaptureSection({ doc, i18n, invoke });
   const hosted = createHostedSection({ doc, i18n, invoke });
-  const aiAccess = createAiAccessSection({ doc, i18n, invoke, hosted, ...(clipboard ? { clipboard } : {}) });
+  const remote = createRemoteSection({ doc, i18n, invoke, ...(clipboard ? { clipboard } : {}) });
+  const aiAccess = createAiAccessSection({ doc, i18n, invoke, hosted, remote, ...(clipboard ? { clipboard } : {}) });
 
   const paintLead = () => {
     lead.textContent = i18n.t("conn.lead");
   };
   paintLead();
-  root.append(lead, capture.element, aiAccess.element);
+  // One page notice while a remote sign-in waits for the owner (empty otherwise).
+  root.append(lead, remote.banner, capture.element, aiAccess.element);
 
   // A language change repaints text in place; sections keep their state, so a
   // key that was just issued is not lost by switching language.

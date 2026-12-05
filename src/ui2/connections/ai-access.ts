@@ -41,6 +41,14 @@ export interface AiAccessDeps {
   clipboard?: ClipboardWriter;
   /** Collapsed "Advanced" disclosure shown at the bottom of this card. */
   hosted?: ConnectionsSection;
+  /** Second collapsed "Advanced" disclosure: remote access for Claude and Gemini (MP-R1-WP08). */
+  remote?: ConnectionsSection;
+}
+
+/** Remote (cloud-tier) apps share the client store; they are listed in the remote section, not here. */
+const REMOTE_CLIENT_PREFIX = "client:v1:cloud:";
+function isRemoteClient(client: { id: string }): boolean {
+  return client.id.startsWith(REMOTE_CLIENT_PREFIX);
 }
 
 /**
@@ -107,7 +115,7 @@ export function createAiAccessSection(deps: AiAccessDeps): ConnectionsSection {
       return { key: null, hosted: null, range: [null, null] };
     }
     pendingFocus = null;
-    if (deps.hosted?.element.contains(active)) {
+    if (deps.hosted?.element.contains(active) || deps.remote?.element.contains(active)) {
       const input = active as HTMLInputElement;
       return { key: null, hosted: active, range: [input.selectionStart ?? null, input.selectionEnd ?? null] };
     }
@@ -207,7 +215,7 @@ export function createAiAccessSection(deps: AiAccessDeps): ConnectionsSection {
     body.append(label);
     body.append(renderApps());
 
-    const revoked = clients.filter((client) => client.state === "revoked");
+    const revoked = clients.filter((client) => client.state === "revoked" && !isRemoteClient(client));
     if (revoked.length > 0) {
       const list = doc.createElement("div");
       list.className = "ui2-stack-sm";
@@ -225,6 +233,7 @@ export function createAiAccessSection(deps: AiAccessDeps): ConnectionsSection {
     }
 
     if (deps.hosted) body.append(deps.hosted.element);
+    if (deps.remote) body.append(deps.remote.element);
     root.replaceChildren(sharingCard, card.element);
     // An open confirmation can retain its buttons across a background refresh.
     if (active && root.contains(active) && active.closest(".ui2-inline-confirm-box")) active.focus();
@@ -293,7 +302,8 @@ export function createAiAccessSection(deps: AiAccessDeps): ConnectionsSection {
   }
 
   function appsToShow(): ClientRow[] {
-    return clients.filter((client) => client.state !== "revoked");
+    // Paging still uses the raw list (last id is the cursor); only the view is filtered.
+    return clients.filter((client) => client.state !== "revoked" && !isRemoteClient(client));
   }
 
   function renderApps(): HTMLElement {
@@ -416,7 +426,7 @@ export function createAiAccessSection(deps: AiAccessDeps): ConnectionsSection {
       listState = "ready";
       render();
       for (const client of page) {
-        if (client.state !== "revoked" && !counts.has(client.id)) void refreshCount(client.id);
+        if (client.state !== "revoked" && !isRemoteClient(client) && !counts.has(client.id)) void refreshCount(client.id);
       }
     } catch {
       if (!live()) return;
@@ -494,10 +504,12 @@ export function createAiAccessSection(deps: AiAccessDeps): ConnectionsSection {
     rebuild() {
       render();
       deps.hosted?.rebuild();
+      deps.remote?.rebuild();
     },
     destroy() {
       alive = false;
       deps.hosted?.destroy();
+      deps.remote?.destroy();
       openDialog?.close();
       openDialog = undefined;
       // Clear the one-time key and the typed name; nothing here is persisted.
