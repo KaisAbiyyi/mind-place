@@ -48,6 +48,8 @@ interface ConnectionFacts {
   token_called: boolean;
   token_auth_method: string | null;
   token_sent_resource: boolean | null;
+  /** The app reached /token but proving itself (secret or method) was refused. */
+  token_auth_refused?: boolean;
   refreshed: boolean;
 }
 interface RemoteApp {
@@ -125,6 +127,7 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
 
   let alive = true;
   let open = false;
+  let techOpen = false;
   let status: GatewayStatus | null = null;
   let setup: SetupCheck | null = null;
   let checking = false;
@@ -542,6 +545,7 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
         { label: i18n.t("conn.remote.f.askResource", { app: name }), value: yesNo(facts.authorize_sent_resource) },
         { label: i18n.t("conn.remote.f.approved", { app: name }), value: yesNo(facts.approved) },
         { label: i18n.t("conn.remote.f.token", { app: name }), value: yesNo(facts.token_called) },
+        { label: i18n.t("conn.remote.f.refused", { app: name }), value: yesNo(facts.token_auth_refused === true) },
         {
           label: i18n.t("conn.remote.f.method", { app: name }),
           value: facts.token_auth_method ?? i18n.t("conn.remote.notSeen"),
@@ -551,7 +555,16 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       );
     }
     if (entries.length === 0) return;
-    body.append(createUi2TechnicalDetails(doc, { summaryLabel: i18n.t("conn.remote.tech"), entries }));
+    const details = createUi2TechnicalDetails(doc, {
+      summaryLabel: i18n.t("conn.remote.tech"),
+      entries,
+      defaultOpen: techOpen,
+    });
+    // The 2-second refresh re-renders; an open Technical details stays open.
+    details.addEventListener("toggle", () => {
+      techOpen = details.open;
+    });
+    body.append(details);
   }
 
   function render(): void {
@@ -668,8 +681,26 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       }
     }
     if (!alive) return;
+    // While remote access is on, what the gateway saw (facts), paused state and
+    // newly added apps change without a page action: refresh the app list too.
+    if (next?.running && listState !== "loading") {
+      try {
+        const result = await invoke<RemoteApp[]>("list_cloud_clients");
+        if (!alive) return;
+        if (Array.isArray(result)) {
+          apps = result;
+          listState = "ready";
+          for (const app of apps) {
+            if (app.state !== "revoked" && !counts.has(app.id)) void refreshCount(app.id);
+          }
+        }
+      } catch {
+        // Keep the last list; the next poll tries again.
+      }
+    }
+    if (!alive) return;
     const wasRunning = status?.running === true;
-    const fingerprint = JSON.stringify([next, waiting.map((item) => item.id)]);
+    const fingerprint = JSON.stringify([next, waiting.map((item) => item.id), next?.running ? apps : null]);
     status = next;
     signIns = next?.running ? waiting : [];
     if (wasRunning && !status?.running) {

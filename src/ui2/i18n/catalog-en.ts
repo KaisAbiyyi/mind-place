@@ -560,6 +560,7 @@ export const EN_CATALOG = {
   "conn.remote.f.askResource": "{app}: named Mind Place when asking",
   "conn.remote.f.approved": "{app}: you allowed it",
   "conn.remote.f.token": "{app}: came back for its key",
+  "conn.remote.f.refused": "{app}: its key request was refused",
   "conn.remote.f.method": "{app}: how it proved itself",
   "conn.remote.f.keyResource": "{app}: named Mind Place when collecting its key",
   "conn.remote.f.refresh": "{app}: renewed its sign-in",

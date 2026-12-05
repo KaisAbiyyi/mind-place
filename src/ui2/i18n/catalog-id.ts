@@ -562,6 +562,7 @@ export const ID_CATALOG: Record<Ui2TranslationKey, string> = {
   "conn.remote.f.askResource": "{app}: menyebut Mind Place saat meminta",
   "conn.remote.f.approved": "{app}: kamu mengizinkannya",
   "conn.remote.f.token": "{app}: kembali mengambil kuncinya",
+  "conn.remote.f.refused": "{app}: permintaan kuncinya ditolak",
   "conn.remote.f.method": "{app}: cara membuktikan dirinya",
   "conn.remote.f.keyResource": "{app}: menyebut Mind Place saat mengambil kunci",
   "conn.remote.f.refresh": "{app}: memperbarui proses masuk",

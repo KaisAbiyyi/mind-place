@@ -6,8 +6,9 @@ import { createConnectionsPage } from "../src/ui2/connections/page.js";
 import { createRemoteSection } from "../src/ui2/connections/remote.js";
 import { createI18nController } from "../src/ui2/i18n/index.js";
 
-const SECRET = `mpcs_${"s".repeat(43)}`;
-const APP_ID = `mpci_${"i".repeat(22)}`;
+// Same shapes as the backend (#246): mpg_v1_<class><mode>_<32hex>, mpg_cs_v1_<64hex>.
+const SECRET = `mpg_cs_v1_${"5".repeat(64)}`;
+const APP_ID = `mpg_v1_cs_${"a".repeat(32)}`;
 const HOST = "https://laptop.example-tailnet.ts.net/mcp";
 const REQ = `req_${"r".repeat(30)}`;
 
@@ -252,6 +253,62 @@ test("a paused app shows Paused and Resume; facts appear only under technical de
   await r.settle();
   assert.deepEqual(r.calls.find((c) => c.command === "revoke_cloud_client")!.args, { clientId: "client:v1:cloud:aaaa" });
   assert.match(r.section.element.textContent ?? "", /No web apps have access yet\./);
+  r.section.destroy();
+});
+
+const FACTS = {
+  redirect_uri: "https://claude.example/callback",
+  authorize_sent_resource: true,
+  approved: true,
+  token_called: true,
+  token_auth_method: "client_secret_basic",
+  token_sent_resource: false,
+  token_auth_refused: false,
+  refreshed: false,
+};
+
+test("while on, the poll refreshes the app list: new apps, paused state and facts appear", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const r = rig({
+    running: true,
+    apps: [{ id: "client:v1:cloud:aaaa", display_name: "My Claude", class: "claude", mode: "confidential", state: "enabled", paused: false, facts: null }],
+  });
+  await r.settle();
+  assert.doesNotMatch(r.section.element.textContent ?? "", /Paused/);
+  assert.equal(r.section.element.querySelector("[data-ui2-technical-details]"), null);
+
+  r.apps[0].paused = true;
+  r.apps[0].facts = { ...FACTS, token_auth_refused: true };
+  r.apps.push({ id: "client:v1:cloud:dddd", display_name: "Added elsewhere", class: "gemini_app", mode: "confidential", state: "enabled", paused: false, facts: null });
+  t.mock.timers.tick(2000);
+  await r.settle();
+  const text = r.section.element.textContent ?? "";
+  assert.match(text, /Paused/);
+  assert.match(text, /Added elsewhere/);
+  assert.ok(r.calls.some((c) => c.command === "list_local_mcp_client_sources" && c.args.clientId === "client:v1:cloud:dddd"), "new app gets its read count");
+  const tech = r.section.element.querySelector("[data-ui2-technical-details]")!;
+  const refused = [...tech.querySelectorAll("dt")].find((dt) => /its key request was refused/.test(dt.textContent ?? ""))!;
+  assert.ok(refused, "refused fact is shown");
+  assert.equal(refused.nextElementSibling?.textContent, "Yes");
+  r.section.destroy();
+});
+
+test("an open Technical details stays open across the background refresh", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const r = rig({
+    running: true,
+    apps: [{ id: "client:v1:cloud:aaaa", display_name: "My Claude", class: "claude", mode: "confidential", state: "enabled", paused: false, facts: { ...FACTS } }],
+  });
+  await r.settle();
+  const first = r.section.element.querySelector<HTMLDetailsElement>("[data-ui2-technical-details]")!;
+  first.open = true;
+  first.dispatchEvent(new r.dom.window.Event("toggle"));
+  r.apps[0].facts = { ...FACTS, refreshed: true };
+  t.mock.timers.tick(2000);
+  await r.settle();
+  const second = r.section.element.querySelector<HTMLDetailsElement>("[data-ui2-technical-details]")!;
+  assert.notEqual(second, first, "the refresh re-rendered");
+  assert.equal(second.open, true);
   r.section.destroy();
 });
 

@@ -76,7 +76,7 @@ const PAGE_HTML = `<!DOCTYPE html>
         case "list_cloud_clients": return remoteApps;
         case "register_cloud_client":
           remoteApps.push({ id: "client:v1:cloud:new", display_name: args.displayName, class: args.class, mode: args.mode, state: "enabled", paused: false, facts: null });
-          return { id: "client:v1:cloud:new", display_name: args.displayName, class: args.class, mode: args.mode, client_id: "mpci_" + "Q7".repeat(11), client_secret: "mpcs_" + "x9".repeat(21) };
+          return { id: "client:v1:cloud:new", display_name: args.displayName, class: args.class, mode: args.mode, client_id: "mpg_v1_cs_" + "7e".repeat(16), client_secret: "mpg_cs_v1_" + "9c".repeat(32) };
         default: return undefined;
       }
     };
