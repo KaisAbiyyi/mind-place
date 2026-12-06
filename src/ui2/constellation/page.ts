@@ -11,6 +11,8 @@ import {
   createUi2Segmented,
 } from "../ui-kit/index.js";
 import { createListView, createMapView, type GraphView } from "./graph-view.js";
+import { loadEvidenceChats } from "../memory/evidence-chats.js";
+import type { EvidenceChat } from "../memory/types.js";
 import { createNodeAside, type NodeAside } from "./node-aside.js";
 import { createReviewView, type ReviewView } from "./review.js";
 import { asGraph, type ConstellationGraph, type GraphNode, type NodeDetail, type StagedSummary } from "./types.js";
@@ -60,6 +62,7 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
   let viewMode: ViewMode = doc.defaultView?.matchMedia?.("(max-width: 780px)").matches ? "list" : "map";
   let selectedKey: string | null = null;
   let detail: NodeDetail | null = null;
+  let detailChats: EvidenceChat[] = [];
   let detailState: "idle" | "loading" | "gone" | "error" = "idle";
   let reviewing: ReviewView | null = null;
   let aside: NodeAside | null = null;
@@ -109,6 +112,7 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
   function closeSelection(): void {
     selectedKey = null;
     detail = null;
+    detailChats = [];
     detailState = "idle";
     nodeToken++;
     activeView?.select(null);
@@ -119,12 +123,14 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
     const token = ++nodeToken;
     const known = graph?.nodes.find((n) => n.key === key);
     detail = null;
+    detailChats = [];
     detailState = "loading";
     activeView?.select(key);
     ensureAside();
     if (aside && layoutEl && !aside.aside.element.isConnected) layoutEl.append(aside.aside.element);
     if (known) aside?.showLoading(known);
     aside?.aside.open(opener ?? null);
+    const chats = loadEvidenceChats(invoke, { kind: "node", nodeKey: key });
     try {
       const value = await invoke<unknown>("read_constellation_node", { key });
       if (!alive || token !== nodeToken) return;
@@ -135,13 +141,18 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
       detailState = "error";
     }
     paintAside(key);
+    if (detailState !== "idle" || !detail) return;
+    const found = await chats;
+    if (!alive || token !== nodeToken || found.length === 0) return;
+    detailChats = found;
+    paintAside(key);
   }
 
   function paintAside(key: string): void {
     if (!aside) return;
     if (detailState === "gone") aside.showGone();
     else if (detailState === "error") aside.showError(() => void openNode(key));
-    else if (detail) aside.showDetail(detail);
+    else if (detail) aside.showDetail(detail, detailChats);
   }
 
   function paintCurrent(): void {

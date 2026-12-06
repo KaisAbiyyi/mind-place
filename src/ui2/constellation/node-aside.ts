@@ -9,6 +9,8 @@ import {
   createUi2TechnicalDetails,
   type Ui2AsideHandle,
 } from "../ui-kit/index.js";
+import { renderEvidenceChats } from "../memory/evidence-chats.js";
+import type { EvidenceChat } from "../memory/types.js";
 import { authorLabel, kindLabel, relLabel, revisionLabel, statusLabel } from "./labels.js";
 import type { GraphNode, NodeDetail, NodeLink } from "./types.js";
 
@@ -23,7 +25,8 @@ export interface NodeAsideDeps {
 export interface NodeAside {
   readonly aside: Ui2AsideHandle;
   showLoading(node: GraphNode): void;
-  showDetail(detail: NodeDetail): void;
+  /** `chats` are the archive chats behind the item; the section is left out when empty. */
+  showDetail(detail: NodeDetail, chats?: readonly EvidenceChat[]): void;
   showGone(): void;
   showError(retry: () => void): void;
   destroy(): void;
@@ -61,7 +64,7 @@ export function createNodeAside(deps: NodeAsideDeps): NodeAside {
     });
   }
 
-  function render(detail: NodeDetail): void {
+  function render(detail: NodeDetail, chats: readonly EvidenceChat[]): void {
     const title = doc.createElement("h4");
     title.className = "ui2-h3 ui2-constellation-aside-title";
     title.textContent = detail.title;
@@ -82,6 +85,10 @@ export function createNodeAside(deps: NodeAsideDeps): NodeAside {
     facts.append(note(i18n.t("constellation.aside.updated", { date: i18n.formatDate(detail.updated_at_ms, "medium") })));
     facts.append(note(`${authorLabel(i18n.t, detail.asserted_by)}. ${i18n.t("constellation.aside.translationNote")}`));
     children.push(facts);
+
+    // MP-UI2-05: never a guess. Nothing found, a failure or a non-vault archive leaves it out.
+    const evidence = renderEvidenceChats(doc, i18n, chats, "h4");
+    if (evidence) children.push(evidence);
 
     if (detail.superseded_by || detail.supersedes) {
       const rows: HTMLElement[] = [];
@@ -154,9 +161,9 @@ export function createNodeAside(deps: NodeAsideDeps): NodeAside {
       paint = () => showLoadingNow(node);
       showLoadingNow(node);
     },
-    showDetail(detail) {
-      paint = () => render(detail);
-      render(detail);
+    showDetail(detail, chats = []) {
+      paint = () => render(detail, chats);
+      render(detail, chats);
     },
     showGone() {
       paint = () => setBody(note(i18n.t("constellation.aside.gone")));
