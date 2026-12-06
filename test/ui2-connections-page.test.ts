@@ -350,6 +350,8 @@ test("the shell mounts the page on Connections only, and destroys it on leaving,
   };
   const i18n = createI18nController({ initialLocale: "en", storage: { getItem: () => null, setItem: () => {} } });
   const shell = mountUi2Shell(doc.getElementById("root")!, { onLock: () => {}, i18n, pages: createUi2Pages({ invoke }) });
+  // Home is a live page since MP-UI2-11; Memory still shows the placeholder on this base.
+  shell.navigate("/memory");
   assert.match(doc.body.textContent ?? "", /This section is not ready/, "other destinations keep the placeholder");
   shell.navigate("/connections");
   await new Promise((resolve) => setTimeout(resolve, 0));

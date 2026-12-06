@@ -21,6 +21,8 @@ export interface Ui2PageContext {
   readonly preferences?: Ui2PreferencesController;
   /** Locks Mind Place, exactly like the top-bar Lock button. */
   readonly lock?: () => void;
+  /** Optional: go to another destination by its static path (never a record ID). */
+  navigate?(path: string): void;
 }
 
 export type Ui2PageFactory = (context: Ui2PageContext) => Ui2PageHandle;

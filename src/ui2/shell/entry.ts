@@ -10,6 +10,8 @@ export async function ensureUi2Styles(): Promise<void> {
       import("../memory/memory.css"),
       import("../sources/sources.css"),
       import("../settings/settings.css"),
+      import("../home/home.css"),
+      import("../search/search.css"),
     ]);
   }
 }

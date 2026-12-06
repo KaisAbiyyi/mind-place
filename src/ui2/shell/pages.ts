@@ -4,6 +4,7 @@ import { createConstellationPage } from "../constellation/page.js";
 import { createMemoryPage } from "../memory/page.js";
 import { createSourcesPage } from "../sources/page.js";
 import { createSettingsPage } from "../settings/page.js";
+import { createHomePage } from "../home/page.js";
 import type { Ui2PageMap } from "./page.js";
 
 export interface Ui2PageServices {
@@ -16,6 +17,7 @@ export interface Ui2PageServices {
 export function createUi2Pages(services: Ui2PageServices): Ui2PageMap {
   return {
     memory: (context) => createMemoryPage({ ...context, invoke: services.invoke }),
+    home: (context) => createHomePage({ ...context, invoke: services.invoke }),
     constellation: ({ doc, i18n }) =>
       createConstellationPage({ doc, i18n, invoke: services.invoke }),
     sources: ({ doc, i18n }) => createSourcesPage({ doc, i18n, invoke: services.invoke }),

@@ -57,6 +57,7 @@ export async function mountApplication({ root, invoke, clipboard }: ApplicationO
             ui2Shell = mountUi2Shell(root, {
               pages: createUi2Pages({ invoke: pageInvoke, clipboard: pageClipboard }),
               watchSignIns: pageInvoke,
+              search: pageInvoke,
               onLock: () => { void lock(); },
               onSwitchClassic: () => {
                 if (setUi2ShellEnabled(false)) root.ownerDocument.defaultView?.location.reload();
