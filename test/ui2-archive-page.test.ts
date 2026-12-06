@@ -708,7 +708,7 @@ test("Info aside: keyboard, focus trap, Escape and focus return", async () => {
   const text = aside.textContent ?? "";
   for (const group of ["Source", "Saved copies", "Completeness", "Technical details"]) assert.match(text, new RegExp(group, "i"));
   assert.match(text, /Saved by you, from the browser/);
-  assert.match(text, /chatgpt\.com/);
+  assert.ok(text.includes("chatgpt.com"), "the source site is named");
   const tech = aside.querySelector<HTMLDetailsElement>("[data-ui2-technical-details]")!;
   assert.equal(tech.open, false, "Technical details start collapsed");
 

@@ -6,6 +6,7 @@ import { createConnectionsPage } from "../src/ui2/connections/page.js";
 import { createI18nController } from "../src/ui2/i18n/index.js";
 import { mountUi2Shell } from "../src/ui2/shell/shell.js";
 import { createUi2Pages } from "../src/ui2/shell/pages.js";
+import type { Ui2PageMap } from "../src/ui2/shell/page.js";
 
 const sid = (n: number) => `src:v1:${n.toString(16).padStart(64, "0")}`;
 const KEY = `mpc_v1_${"a".repeat(64)}`;
@@ -349,8 +350,10 @@ test("the shell mounts the page on Connections only, and destroys it on leaving,
     return undefined as T;
   };
   const i18n = createI18nController({ initialLocale: "en", storage: { getItem: () => null, setItem: () => {} } });
-  const shell = mountUi2Shell(doc.getElementById("root")!, { onLock: () => {}, i18n, pages: createUi2Pages({ invoke }) });
-  // Home is a live page since MP-UI2-11; Memory still shows the placeholder on this base.
+  // Every destination has a live page in createUi2Pages, so mount a partial map
+  // (Connections only) to keep exercising the "not ready" placeholder fallback.
+  const pages: Ui2PageMap = { connections: createUi2Pages({ invoke }).connections! };
+  const shell = mountUi2Shell(doc.getElementById("root")!, { onLock: () => {}, i18n, pages });
   shell.navigate("/memory");
   assert.match(doc.body.textContent ?? "", /This section is not ready/, "other destinations keep the placeholder");
   shell.navigate("/connections");

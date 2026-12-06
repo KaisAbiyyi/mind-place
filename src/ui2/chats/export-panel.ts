@@ -33,8 +33,19 @@ type SavePicker = {
   }) => Promise<{ createWritable(): Promise<{ write(content: string): Promise<void>; close(): Promise<void> }> }>;
 };
 
+/** Drops trailing dots and spaces (Windows refuses them) with a linear scan, not a backtracking regex. */
+function trimTrailingDotsAndSpaces(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const ch = value.charCodeAt(end - 1);
+    if (ch !== 0x2e && ch !== 0x20) break;
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 function suggestedFileName(title: string): string {
-  const cleaned = title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/g, "").slice(0, 80);
+  const cleaned = trimTrailingDotsAndSpaces(title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")).slice(0, 80);
   return (cleaned || "mind-place") + ".md";
 }
 
