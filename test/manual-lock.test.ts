@@ -3,6 +3,20 @@ import { setTimeout as delay } from "node:timers/promises";
 import { JSDOM } from "jsdom";
 import { test } from "node:test";
 import { mountReader, type Invoke } from "../src/reader.js";
+import { UI2_SHELL_CLASSIC_OPT_OUT, UI2_SHELL_FEATURE_FLAG } from "../src/ui2/shell/feature-flag.js";
+
+// MP-UI2-12: UI2 is the default shell. These tests cover the classic reader's
+// Lock contract, which stays reachable only through the explicit opt-out
+// until the hard cutover removes it.
+const classicOptOut = new Map<string, string>([[UI2_SHELL_FEATURE_FLAG, UI2_SHELL_CLASSIC_OPT_OUT]]);
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: {
+    getItem: (key: string) => classicOptOut.get(key) ?? null,
+    setItem: (key: string, value: string) => { classicOptOut.set(key, value); },
+    removeItem: (key: string) => { classicOptOut.delete(key); },
+  },
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

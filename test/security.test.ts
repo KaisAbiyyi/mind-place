@@ -332,3 +332,107 @@ test("configured vault with missing or corrupt manifest never enters provisionin
   assert.ok(!calls.includes("begin_vault_setup"));
   assert.match(root.querySelector("#security-error")?.textContent ?? "", /stayed locked/i);
 });
+
+/**
+ * Models the native encrypted-vault rules that caused the Gate L reload bug:
+ * unlocking while a vault owner session is still live fails with
+ * MP_VAULT_IPC_SESSION_ALREADY_PRESENT even for the correct secret, and only
+ * lock_security retires that session.
+ */
+function reloadedUnlockedVaultBackend(options: { lockConfirms?: boolean } = {}) {
+  const secret = "synthetic-reload-password";
+  const state = { locked: false, epoch: 5, sessionPresent: true };
+  const calls: string[] = [];
+  const invoke: Invoke = async <T>(command: string, args?: Record<string, unknown>) => {
+    calls.push(command);
+    const status = () => ({ configured: true, locked: state.locked, epoch: state.epoch, retry_after_ms: 0 });
+    if (command === "get_security_status") return { ...status(), vault_mode: "encrypted" } as T;
+    if (command === "resume_vault_setup") throw new Error("MP_VAULT_SETUP_NOT_PENDING");
+    if (command === "lock_security") {
+      if (options.lockConfirms === false) return status() as T;
+      state.locked = true;
+      state.epoch += 1;
+      state.sessionPresent = false;
+      return status() as T;
+    }
+    if (command === "unlock_security") {
+      if (args?.secret !== secret) throw new Error("MP_SECURITY_INVALID_CREDENTIALS");
+      state.locked = false;
+      state.epoch += 1;
+      if (state.sessionPresent) throw new Error("MP_VAULT_IPC_SESSION_ALREADY_PRESENT");
+      state.sessionPresent = true;
+      return status() as T;
+    }
+    throw new Error(`unexpected ${command}`);
+  };
+  return { secret, state, calls, invoke };
+}
+
+test("MP-UI2-12: reload while unlocked revokes the orphaned vault session, then the correct secret unlocks", async () => {
+  const { dom, root } = domRoot();
+  const backend = reloadedUnlockedVaultBackend();
+  let opened = 0;
+  // Simulates the WebView remount after Ctrl+R: the backend is still unlocked.
+  await mountSecurityGate({ root, invoke: backend.invoke, onUnlocked: () => { opened += 1; } });
+  assert.deepEqual(backend.calls, ["get_security_status", "resume_vault_setup", "lock_security"]);
+  assert.equal(backend.state.locked, true, "the gate is only shown over a confirmed native lock");
+  assert.equal(backend.state.sessionPresent, false);
+  assert.equal(opened, 0, "a reload never reopens the archive without the secret");
+  assert.equal(root.querySelector("#security-title")?.textContent, "Unlock Mind Place");
+  assert.equal(root.querySelector<HTMLElement>("#security-confirm-row")?.hidden, true);
+
+  root.querySelector<HTMLInputElement>("#security-secret")!.value = backend.secret;
+  root.querySelector<HTMLFormElement>("#security-form")!.dispatchEvent(
+    new dom.window.Event("submit", { bubbles: true, cancelable: true }),
+  );
+  await delay(10);
+  assert.equal(root.querySelector("#security-error")?.textContent ?? "", "", "correct secret is never rejected");
+  assert.equal(opened, 1);
+  assert.equal(backend.calls.filter(command => command === "unlock_security").length, 1);
+  dom.window.close();
+});
+
+test("MP-UI2-12: an unlock racing a still-live vault session locks once and retries the same secret", async () => {
+  const { dom, root } = domRoot();
+  const backend = reloadedUnlockedVaultBackend();
+  // The gate rendered from a locked status, but a native session is still present.
+  backend.state.locked = true;
+  let opened = 0;
+  await mountSecurityGate({ root, invoke: backend.invoke, onUnlocked: () => { opened += 1; } });
+  root.querySelector<HTMLInputElement>("#security-secret")!.value = backend.secret;
+  root.querySelector<HTMLFormElement>("#security-form")!.dispatchEvent(
+    new dom.window.Event("submit", { bubbles: true, cancelable: true }),
+  );
+  await delay(10);
+  assert.deepEqual(backend.calls, ["get_security_status", "unlock_security", "lock_security", "unlock_security"]);
+  assert.equal(opened, 1);
+  assert.equal(root.querySelector("#security-error")?.textContent ?? "", "");
+
+  // A wrong secret is still rejected normally and never triggers the retry path.
+  const wrong = reloadedUnlockedVaultBackend();
+  wrong.state.locked = true;
+  wrong.state.sessionPresent = false;
+  const second = domRoot();
+  await mountSecurityGate({ root: second.root, invoke: wrong.invoke, onUnlocked: () => { opened += 1; } });
+  second.root.querySelector<HTMLInputElement>("#security-secret")!.value = "not-the-secret";
+  second.root.querySelector<HTMLFormElement>("#security-form")!.dispatchEvent(
+    new second.dom.window.Event("submit", { bubbles: true, cancelable: true }),
+  );
+  await delay(10);
+  assert.equal(second.root.querySelector("#security-error")?.textContent, "Incorrect PIN or password.");
+  assert.deepEqual(wrong.calls, ["get_security_status", "unlock_security"]);
+  assert.equal(opened, 1);
+  dom.window.close();
+  second.dom.window.close();
+});
+
+test("MP-UI2-12: reload while unlocked with an unconfirmed native lock offers no unlock form", async () => {
+  const { dom, root } = domRoot();
+  const backend = reloadedUnlockedVaultBackend({ lockConfirms: false });
+  let opened = 0;
+  await mountSecurityGate({ root, invoke: backend.invoke, onUnlocked: () => { opened += 1; } });
+  assert.equal(root.querySelector("#security-form"), null);
+  assert.match(root.querySelector("[role='alert']")?.textContent ?? "", /could not confirm the lock/);
+  assert.equal(opened, 0);
+  dom.window.close();
+});

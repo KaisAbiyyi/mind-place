@@ -103,8 +103,25 @@ async function presentVaultRecovery(root: HTMLElement, invoke: Invoke, code: str
   entered.focus();
 }
 
+/**
+ * Revoke a native owner session the WebView no longer owns (for example after
+ * a reload while unlocked). Resolves only once the backend confirms Lock, so
+ * the gate never offers an unlock form over a still-live vault session.
+ */
+async function confirmNativeLock(invoke: Invoke): Promise<SecurityStatus> {
+  const result = await invoke<SecurityStatus>("lock_security");
+  if (!result || result.locked !== true) throw new Error("MP_UI_LOCK_UNCONFIRMED");
+  return result;
+}
+
+function renderLockUnconfirmed(root: HTMLElement): void {
+  root.innerHTML = '<main class="security-gate"><section class="security-card">' +
+    '<h1>Lock not confirmed</h1><p role="alert">Mind Place could not confirm the lock. Services may still be running. Quit and restart Mind Place.</p>' +
+    "</section></main>";
+}
+
 export async function mountSecurityGate({ root, invoke, onUnlocked }: SecurityGateOptions): Promise<void> {
-  const status = await invoke<SecurityStatus>("get_security_status");
+  let status = await invoke<SecurityStatus>("get_security_status");
   if (status.configured && !status.locked) {
     if (status.vault_mode !== "encrypted") {
       onUnlocked();
@@ -119,6 +136,17 @@ export async function mountSecurityGate({ root, invoke, onUnlocked }: SecurityGa
       return;
     } catch {
       // The owner must re-enter the password to resume provisioning.
+    }
+    // MP-UI2-12: a WebView reload (Ctrl+R) while unlocked leaves the native
+    // vault session running. Unlocking over it fails with
+    // MP_VAULT_IPC_SESSION_ALREADY_PRESENT even for the correct secret, so
+    // revoke that orphaned session first and present a truly locked gate.
+    try {
+      const lockedStatus = await confirmNativeLock(invoke);
+      status = { ...status, ...lockedStatus, vault_mode: status.vault_mode };
+    } catch {
+      renderLockUnconfirmed(root);
+      return;
     }
   }
 
@@ -218,7 +246,18 @@ export async function mountSecurityGate({ root, invoke, onUnlocked }: SecurityGa
     form.setAttribute("aria-busy", "true");
     try {
       const command = firstRun ? "initialize_security" : "unlock_security";
-      const next = await invoke<SecurityStatus>(command, { secret });
+      let next: SecurityStatus;
+      try {
+        next = await invoke<SecurityStatus>(command, { secret });
+      } catch (first) {
+        // Defense in depth for the reload race: an owner session that is
+        // still live natively is revoked (Lock confirmed) and the same
+        // credential is tried exactly once more.
+        const reason = first instanceof Error ? first.message : String(first);
+        if (firstRun || !reason.includes("MP_VAULT_IPC_SESSION_ALREADY_PRESENT")) throw first;
+        await confirmNativeLock(invoke);
+        next = await invoke<SecurityStatus>(command, { secret });
+      }
       if (next.locked) throw new Error("MP_LOCKED");
       root.replaceChildren();
       onUnlocked();
