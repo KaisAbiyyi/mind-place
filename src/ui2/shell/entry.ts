@@ -12,6 +12,7 @@ export async function ensureUi2Styles(): Promise<void> {
       import("../settings/settings.css"),
       import("../home/home.css"),
       import("../search/search.css"),
+      import("../chats/chats.css"),
     ]);
   }
 }
