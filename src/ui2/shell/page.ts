@@ -1,5 +1,6 @@
 import type { Ui2I18nController } from "../i18n/index.js";
 import type { Ui2Destination } from "../ui-kit/index.js";
+import type { Ui2PreferencesController } from "./preferences.js";
 
 /**
  * A destination page mounted inside the shell (MP-UI2-09 and later tasks).
@@ -16,6 +17,10 @@ export interface Ui2PageHandle {
 export interface Ui2PageContext {
   readonly doc: Document;
   readonly i18n: Ui2I18nController;
+  /** Device-only appearance choices the shell applies (Settings changes them). */
+  readonly preferences?: Ui2PreferencesController;
+  /** Locks Mind Place, exactly like the top-bar Lock button. */
+  readonly lock?: () => void;
 }
 
 export type Ui2PageFactory = (context: Ui2PageContext) => Ui2PageHandle;

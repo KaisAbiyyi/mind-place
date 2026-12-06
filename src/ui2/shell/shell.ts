@@ -1,5 +1,5 @@
 import type { Invoke } from "../../reader.js";
-import { createI18nController, type Ui2I18nController, type Ui2TestLocale } from "../i18n/index.js";
+import { createI18nController, type Ui2I18nController, type Ui2TestLocale, type Ui2TranslationKey } from "../i18n/index.js";
 import {
   createUi2Breadcrumb, createUi2Button, createUi2Dialog, createUi2EmptyState,
   createUi2Icon, createUi2Segmented, ensureUi2IconSprite,
@@ -7,6 +7,7 @@ import {
 import { UI2_SHELL_DESTINATIONS, readUi2Hash, ui2HashForPath, resolveUi2Route, type Ui2ResolvedRoute } from "./routes.js";
 import type { Ui2PageHandle, Ui2PageMap } from "./page.js";
 import { createUi2SignInToast, type Ui2SignInToastHandle } from "./sign-in-toast.js";
+import { createUi2Preferences, type Ui2PreferencesController } from "./preferences.js";
 
 export interface Ui2ShellOptions {
   onLock(): void | Promise<void>;
@@ -19,6 +20,8 @@ export interface Ui2ShellOptions {
    * When given, a toast on every page announces it and opens Connections.
    */
   watchSignIns?: Invoke;
+  /** Appearance and map-name choices; created from local storage when absent. */
+  preferences?: Ui2PreferencesController;
   /** Sign-in watch interval; tests pass a short one. */
   signInWatchMs?: number;
 }
@@ -48,6 +51,12 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
   let storage: Storage | undefined;
   try { storage = win.localStorage; } catch { storage = undefined; }
   const i18n = options.i18n ?? createI18nController({ storage });
+  const preferences = options.preferences ?? createUi2Preferences({ storage });
+  // Applied while the shell lives; the previous attributes come back on Lock.
+  const detachAppearance = preferences.attach(doc.documentElement);
+  /** Destination labels; the map page carries the name chosen in Settings. */
+  const navLabel = (key: Ui2TranslationKey): string => key === "nav.constellation" ? preferences.get().mapName : i18n.t(key);
+  const requestLock = (): void => { if (!disposed) void options.onLock(); };
   const shell = doc.createElement("div");
   shell.className = "ui2-root ui2-shell";
   const routeAtMount = readUi2Hash(win.location.hash);
@@ -74,7 +83,7 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       return undefined;
     }
     if (livePage && livePage.destination !== route.destination) destroyLivePage();
-    if (!livePage) livePage = { destination: route.destination, handle: factory({ doc, i18n }) };
+    if (!livePage) livePage = { destination: route.destination, handle: factory({ doc, i18n, preferences, lock: requestLock }) };
     return livePage.handle;
   }
 
@@ -220,13 +229,13 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       button.type = "button";
       button.className = "ui2-shell-nav-button";
       button.dataset.ui2Route = item.path;
-      button.setAttribute("aria-label", i18n.t(item.labelKey));
-      button.title = i18n.t(item.labelKey);
+      button.setAttribute("aria-label", navLabel(item.labelKey));
+      button.title = navLabel(item.labelKey);
       if (item.destination === route.destination) button.setAttribute("aria-current", "page");
       button.append(createUi2Icon(doc, item.icon, 18));
       const label = doc.createElement("span");
       label.className = "ui2-shell-nav-label";
-      label.textContent = i18n.t(item.labelKey);
+      label.textContent = navLabel(item.labelKey);
       button.append(label);
       button.addEventListener("click", () => navigate(item.path));
       nav.append(button);
@@ -274,7 +283,7 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       ariaLabel: i18n.t("breadcrumb.ariaLabel"),
       items: route.breadcrumbs.map((step) => ({
         id: step.path,
-        label: i18n.t(step.labelKey),
+        label: navLabel(step.labelKey),
         onClick: () => navigate(step.path),
       })),
     });
@@ -328,7 +337,7 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
     heading.tabIndex = -1;
     heading.dataset.ui2Control = "heading";
     const last = route.breadcrumbs[route.breadcrumbs.length - 1];
-    heading.textContent = route.recognized ? i18n.t(last.labelKey) : i18n.t("shell.invalidTitle");
+    heading.textContent = route.recognized ? navLabel(last.labelKey) : i18n.t("shell.invalidTitle");
     header.append(heading);
     const page = pageForRoute();
     if (page) {
@@ -375,6 +384,7 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
   }
 
   const unsubscribe = i18n.subscribe(() => render("language"));
+  const unsubscribePreferences = preferences.subscribe(() => render("none"));
   doc.addEventListener("keydown", onKeyDown);
   win.addEventListener("hashchange", onHashChange);
   win.addEventListener("resize", onResize);
@@ -402,6 +412,8 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       if (disposed) return;
       disposed = true;
       unsubscribe();
+      unsubscribePreferences();
+      detachAppearance();
       doc.removeEventListener("keydown", onKeyDown);
       win.removeEventListener("hashchange", onHashChange);
       win.removeEventListener("resize", onResize);

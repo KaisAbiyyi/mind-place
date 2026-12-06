@@ -1,6 +1,7 @@
 import type { ClipboardWriter, Invoke } from "../../reader.js";
 import { createConnectionsPage } from "../connections/page.js";
 import { createConstellationPage } from "../constellation/page.js";
+import { createSettingsPage } from "../settings/page.js";
 import type { Ui2PageMap } from "./page.js";
 
 export interface Ui2PageServices {
@@ -21,5 +22,6 @@ export function createUi2Pages(services: Ui2PageServices): Ui2PageMap {
         invoke: services.invoke,
         ...(services.clipboard ? { clipboard: services.clipboard } : {}),
       }),
+    settings: (context) => createSettingsPage({ ...context, invoke: services.invoke }),
   };
 }
