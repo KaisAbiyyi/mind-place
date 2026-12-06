@@ -917,3 +917,59 @@ fn a_forgotten_node_is_indistinguishable_from_an_unknown_one_and_inputs_are_capp
         .is_err());
     assert!(fx.db.review_staged_generation(&"g".repeat(257)).is_err());
 }
+
+#[test]
+fn ui2_05_node_resolves_to_the_conversations_its_current_revision_cites() {
+    let fx = fixture();
+    let doc = fx
+        .db
+        .register_source(&SourceDescriptor {
+            provider: "files",
+            source_namespace: "acct-1",
+            source_kind: "document",
+            key: SourceKey::External("doc-1"),
+        })
+        .unwrap();
+    let mut two_sources = upsert(
+        "sibambo/decision/rust",
+        CuratedNodeKind::Decision,
+        "Keep the host in Rust",
+        &fx.s1,
+        0,
+    );
+    if let CnfRecord::Upsert { evidence, .. } = &mut two_sources {
+        evidence.push(span(&fx.s2, 3, None));
+        evidence.push(span(&fx.s1, 4, None));
+        evidence.push(span(&doc, 1, None));
+    }
+    publish(&fx.db, "gen:n", "topic:sibambo", &[two_sources]);
+
+    let found = fx
+        .db
+        .curated_node_evidence_conversations("sibambo/decision/rust")
+        .unwrap();
+    let keys: Vec<&str> = found.iter().map(|c| c.conversation_id.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["c-1", "c-2"],
+        "each conversation once, in citation order; documents are left out"
+    );
+    assert!(found.iter().all(|c| c.provider == "chatgpt"));
+
+    // Unknown, malformed and oversized keys answer the same way: nothing.
+    for key in ["sibambo/fact/nope", "not a key", &"a/".repeat(5_000)] {
+        assert!(fx
+            .db
+            .curated_node_evidence_conversations(key)
+            .unwrap()
+            .is_empty());
+    }
+
+    // A node leaning on a redacted source disappears, like an unknown one.
+    tombstone(&fx.path, &fx.s2);
+    assert!(fx
+        .db
+        .curated_node_evidence_conversations("sibambo/decision/rust")
+        .unwrap()
+        .is_empty());
+}

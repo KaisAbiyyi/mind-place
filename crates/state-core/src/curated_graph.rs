@@ -683,6 +683,89 @@ impl StateStore {
         }))
     }
 
+    /// MP-UI2-05: the conversations behind one accepted curated node, for the
+    /// Constellation aside's "Chats behind this". Mirrors
+    /// `memory_evidence_conversations` (MP-UI2-BG-02) for the curated store:
+    /// - the input is a node key, never a source reference;
+    /// - an unknown, malformed or redacted node gives an empty list, the same
+    ///   way;
+    /// - only sources cited by the node's current revision are considered, and
+    ///   only conversations with an external key are returned (redacted or
+    ///   non-canonical sources are skipped exactly like unknown ones);
+    /// - bounded to `MAX_EVIDENCE_CONVERSATIONS`;
+    /// - a redaction that lands during the read wins.
+    pub fn curated_node_evidence_conversations(
+        &self,
+        key: &str,
+    ) -> Result<Vec<crate::MemoryEvidenceConversation>> {
+        if key.len() > CONSTELLATION_MAX_KEY_BYTES {
+            return Ok(Vec::new());
+        }
+        let Ok(parsed) = crate::curated::CuratedKey::parse(key) else {
+            return Ok(Vec::new());
+        };
+        let Some((node_id, current_rev)) = self.visible_node_revision(&parsed.canonical)? else {
+            return Ok(Vec::new());
+        };
+        let refs: Vec<String> = {
+            let db = self.read_connection()?;
+            let mut stmt = db.prepare(
+                "SELECT source_ref FROM curated_node_evidence_spans
+                 WHERE node_id = ?1 AND rev = ?2
+                 GROUP BY source_ref ORDER BY MIN(ordinal), source_ref",
+            )?;
+            let rows = stmt
+                .query_map(params![node_id, current_rev], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut out = Vec::new();
+        for source_ref in refs {
+            if out.len() == crate::MAX_EVIDENCE_CONVERSATIONS {
+                break;
+            }
+            let record = match self.source(&source_ref) {
+                Ok(Some(record)) => record,
+                Ok(None) | Err(StateError::InvalidValue) => continue,
+                Err(error) => return Err(error),
+            };
+            if record.source_kind != "conversation" || record.key_type != "external" {
+                continue;
+            }
+            out.push(crate::MemoryEvidenceConversation {
+                provider: record.provider,
+                source_namespace: record.source_namespace,
+                conversation_id: record.source_key,
+                evidence_kind: "cited".to_owned(),
+            });
+        }
+        if self
+            .visible_node_revision(&parsed.canonical)?
+            .map(|(_, rev)| rev)
+            != Some(current_rev)
+        {
+            return Ok(Vec::new());
+        }
+        Ok(out)
+    }
+
+    /// Internal node id and current revision of a published node that does not
+    /// lean on a redacted source.
+    fn visible_node_revision(&self, canonical: &str) -> Result<Option<(String, i64)>> {
+        let redacted = redaction_json(self)?;
+        let db = self.read_connection()?;
+        let sql = format!(
+            "SELECT n.id, n.current_rev FROM curated_nodes n
+             WHERE n.canonical_key = ?1 AND {}",
+            node_visible_clause(2)
+        );
+        Ok(db
+            .query_row(&sql, params![canonical, redacted], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?)
+    }
+
     /// Staged generations waiting for the owner, newest first.
     pub fn staged_generation_reviews(&self, limit: usize) -> Result<Vec<StagedGenerationSummary>> {
         if !(1..=REVIEW_MAX_GENERATIONS).contains(&limit) {
