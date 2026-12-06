@@ -19,6 +19,8 @@ export interface Ui2ShellOptions {
    * When given, a toast on every page announces it and opens Connections.
    */
   watchSignIns?: Invoke;
+  /** Sign-in watch interval; tests pass a short one. */
+  signInWatchMs?: number;
 }
 
 export interface Ui2ShellHandle {
@@ -361,6 +363,8 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
     }));
     shell.append(searchDialog.backdrop);
     if (signInToast) {
+      // Connections shows waiting sign-ins in place and polls itself.
+      signInToast.setSuppressed(route.destination === "connections");
       signInToast.repaint();
       shell.append(signInToast.element, signInToast.live);
     }
@@ -380,7 +384,12 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       doc,
       i18n,
       invoke: options.watchSignIns,
-      onReview: () => navigate("/connections"),
+      ...(options.signInWatchMs ? { intervalMs: options.signInWatchMs } : {}),
+      onReview: () => {
+        // An open search dialog must not stay over the page the toast opens.
+        if (searchDialog?.isOpen()) searchDialog.close();
+        navigate("/connections");
+      },
     });
   }
   render();

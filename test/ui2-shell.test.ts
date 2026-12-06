@@ -420,46 +420,68 @@ test("MP-R1-WP08: a waiting remote sign-in shows one floating toast on every pag
   ];
   let running = true;
   let fail = false;
+  let statusCalls = 0;
   const invoke: Invoke = async <T>(command: string) => {
     if (fail) throw new Error("MP_UI_SESSION_EXPIRED");
-    if (command === "get_cloud_gateway_status") return { running, address: null, waiting: waiting.length, changes: 1 } as T;
+    if (command === "get_cloud_gateway_status") {
+      statusCalls += 1;
+      return { running, address: null, waiting: waiting.length, changes: 1 } as T;
+    }
     if (command === "list_cloud_sign_ins") return waiting as T;
     throw new Error("Unexpected command " + command);
   };
   const locale = createI18nController({ initialLocale: "en" });
-  const shell = mountUi2Shell(root, { i18n: locale, onLock: () => {}, watchSignIns: invoke });
+  const tick = 20;
+  const settle = () => delay(tick * 5);
+  const shell = mountUi2Shell(root, { i18n: locale, onLock: () => {}, watchSignIns: invoke, signInWatchMs: tick });
   await delay(5);
   const toast = () => doc.querySelector<HTMLButtonElement>('[data-ui2-toast="sign-in"]')!;
   assert.equal(toast().hidden, false);
   assert.ok(toast().classList.contains("ui2-toast-floating"));
-  assert.match(toast().textContent ?? "", /Work Gemini is waiting for you to allow it/);
-  assert.match(toast().textContent ?? "", /Review/);
+  assert.equal(toast().textContent, "Work Gemini is waiting for you to allow it · Review", "copy matches the ledger");
   assert.ok(!doc.body.innerHTML.includes("request:v1:"), "no request id in the page");
   assert.match(doc.querySelector('[role="status"][aria-live="polite"]')?.textContent ?? "", /Work Gemini/);
 
   locale.setLocale("id");
-  assert.match(toast().textContent ?? "", /Work Gemini menunggu izinmu/, "repainted after a language change");
-  assert.match(toast().textContent ?? "", /Tinjau/);
+  assert.equal(toast().textContent, "Work Gemini menunggu izinmu · Tinjau", "repainted after a language change");
   locale.setLocale("en");
 
   waiting = [...waiting, { id: "request:v1:" + "b".repeat(16), client_name: "My Claude" }];
   shell.navigate("/archive");
-  await delay(2100);
-  assert.match(toast().textContent ?? "", /2 sign-ins are waiting for you/, "still there on another page");
+  await settle();
+  assert.equal(toast().textContent, "2 sign-ins are waiting for you · Review", "still there on another page");
 
+  // An open search dialog closes when the toast is used.
+  doc.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+  const openBackdrops = () => [...doc.querySelectorAll<HTMLElement>(".ui2-backdrop")].filter((b) => !b.hidden).length;
+  assert.equal(openBackdrops(), 1, "search opened");
   toast().click();
   assert.equal(shell.getRoute().destination, "connections");
+  assert.equal(openBackdrops(), 0, "no search dialog over Connections");
+
+  // On Connections the page polls for itself: the toast hides and stops asking.
+  assert.equal(toast().hidden, true, "hidden on Connections");
+  const before = statusCalls;
+  await settle();
+  assert.equal(statusCalls, before, "no shell polling while on Connections");
+
+  shell.navigate("/archive");
+  await settle();
+  assert.equal(toast().hidden, false, "back on another page, the toast returns");
 
   running = false;
-  await delay(2100);
+  await settle();
   assert.equal(toast().hidden, true, "stopped gateway: nothing announced");
   running = true;
   fail = true;
-  await delay(2100);
+  await settle();
   assert.equal(toast().hidden, true, "a fenced call after Lock announces nothing");
 
   shell.destroy();
   assert.equal(doc.querySelector('[data-ui2-toast="sign-in"]'), null);
+  const afterDestroy = statusCalls;
+  await settle();
+  assert.equal(statusCalls, afterDestroy, "destroy stops the watch");
   dom.window.close();
 });
 

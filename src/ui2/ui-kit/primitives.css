@@ -758,6 +758,8 @@ button.ui2-list-row:hover {
   max-width: calc(100% - var(--s6));
   padding: var(--s3) var(--s5);
   border-radius: var(--r-pill);
+  /* WebView2 draws a native <button> border unless it is reset. */
+  border: 0;
   font: inherit;
   font-size: var(--t-sm);
   font-weight: var(--w-medium);
