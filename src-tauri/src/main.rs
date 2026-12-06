@@ -4,6 +4,7 @@
 mod browser_registration;
 mod cloud_gateway;
 mod constellation_commands;
+mod document_picker;
 mod document_refresh;
 mod forget_commands;
 mod hosted_tunnel;
@@ -23,10 +24,10 @@ use mind_place_index::documents::{
     DocumentHit, DocumentIndex, DocumentIndexReport, DocumentPreview,
 };
 use mind_place_index::{
-    vault_archive::VaultCaptureStore, ContextInspection, ContextPack, ContextRequest,
-    FetchInspection, FetchRequest, FetchResponse, GraphDirection, GraphKind,
-    GraphNeighborhoodRequest, GraphNodeRef, IndexError, IndexStats, IndexStore, RetrievalRequest,
-    RetrievalResponse, SearchHit, SearchInspection,
+    vault_archive::{MemoryEvidenceChat, VaultCaptureStore},
+    ContextInspection, ContextPack, ContextRequest, FetchInspection, FetchRequest, FetchResponse,
+    GraphDirection, GraphKind, GraphNeighborhoodRequest, GraphNodeRef, IndexError, IndexStats,
+    IndexStore, RetrievalRequest, RetrievalResponse, SearchHit, SearchInspection,
 };
 use mind_place_integration::transport::LocalMcpServer;
 use mind_place_security::{SecurityError, SecurityGate, SecurityStatus, UnlockLease};
@@ -472,6 +473,25 @@ async fn get_memory_inspection(
         authority.memory_inspection_detail(&claim_id)
     })
     .await
+}
+
+/// MP-UI2-BG-02: the archive chats behind a memory the owner can already see.
+/// Desktop owner command, never an MCP tool. Takes a claim, not a source ID, so
+/// it cannot be used to probe sources: redacted, forgotten and unknown all
+/// answer with an empty list. Bounded; catalogue metadata only, no message text.
+/// The legacy plaintext archive has no per-source visibility gate, so it refuses.
+#[tauri::command]
+async fn resolve_memory_evidence_chats(
+    state: State<'_, AppState>,
+    claim_id: String,
+) -> Result<Vec<MemoryEvidenceChat>, String> {
+    if claim_id.len() > 256 {
+        return Ok(Vec::new());
+    }
+    match vaulted_blocking(&state, move |vault| vault.memory_evidence_chats(&claim_id)).await? {
+        Some(chats) => Ok(chats),
+        None => Err("MP_PRIVACY_REQUIRES_VAULT:This needs the encrypted vault".into()),
+    }
 }
 
 #[tauri::command]
@@ -1807,6 +1827,7 @@ fn main() {
             lock_security,
             list_document_roots,
             stage_document_root,
+            document_picker::pick_document_source,
             approve_document_root,
             revoke_document_root,
             refresh_document_root_index,
@@ -1817,6 +1838,7 @@ fn main() {
             read_conversation,
             list_memory_inspection,
             get_memory_inspection,
+            resolve_memory_evidence_chats,
             list_snapshots,
             export_markdown,
             get_asset,

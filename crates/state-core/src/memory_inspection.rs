@@ -7,10 +7,24 @@ use crate::{
 };
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
+use std::collections::BTreeSet;
 
 const MAX_VISIBLE: usize = 50;
 const MAX_HISTORY: usize = 128;
 const MAX_RELATIONS: usize = 64;
+/// MP-UI2-BG-02: at most this many chats behind one memory.
+pub const MAX_EVIDENCE_CONVERSATIONS: usize = 16;
+
+/// One archive conversation a visible memory rests on (MP-UI2-BG-02).
+/// Identity only: never source bytes, an excerpt or a read grant.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MemoryEvidenceConversation {
+    pub provider: String,
+    pub source_namespace: String,
+    pub conversation_id: String,
+    /// First evidence kind recorded for this source on the visible revision.
+    pub evidence_kind: String,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MemoryInspectRelation {
@@ -72,6 +86,77 @@ impl StateStore {
         // Challenged/disputed/superseded claims MUST remain visible in this
         // diagnostic UI, never silently represented as current truth.
         self.rank_claims(&refs, &inspection_policy(MAX_VISIBLE))
+    }
+
+    /// MP-UI2-BG-02: the archive conversations behind a memory the owner can
+    /// already see in `memory_inspection_overview`/`detail`.
+    ///
+    /// Probe resistance: the input is a claim, never a raw `source_ref`, so it
+    /// cannot be used to ask about arbitrary sources. An unknown, scoped or
+    /// forgotten claim, an unregistered or redacted source and a source that is
+    /// not a conversation all look the same: they are simply absent (an empty
+    /// list for the claim). Bounded to `MAX_EVIDENCE_CONVERSATIONS`.
+    /// The Tauri caller MUST enforce an active unlock lease before/after the read.
+    pub fn memory_evidence_conversations(
+        &self,
+        claim_id: &str,
+    ) -> Result<Vec<MemoryEvidenceConversation>> {
+        if valid_id(claim_id).is_err() {
+            return Ok(Vec::new());
+        }
+        if !self.claim_visible_globally(claim_id)? {
+            return Ok(Vec::new());
+        }
+        let Some(visible) = self.claim_as_of(claim_id, i64::MAX)? else {
+            return Ok(Vec::new());
+        };
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for evidence in &visible.evidence {
+            if out.len() == MAX_EVIDENCE_CONVERSATIONS {
+                break;
+            }
+            if !seen.insert(evidence.source_ref.as_str()) {
+                continue;
+            }
+            // `source` hides redacted sources and returns None for unknown or
+            // non-canonical IDs: both are skipped the same way.
+            let record = match self.source(&evidence.source_ref) {
+                Ok(Some(record)) => record,
+                Ok(None) | Err(StateError::InvalidValue) => continue,
+                Err(error) => return Err(error),
+            };
+            if record.source_kind != "conversation" || record.key_type != "external" {
+                continue;
+            }
+            out.push(MemoryEvidenceConversation {
+                provider: record.provider,
+                source_namespace: record.source_namespace,
+                conversation_id: record.source_key,
+                evidence_kind: evidence.evidence_kind.clone(),
+            });
+        }
+        // A forget or scope change that lands during the read wins.
+        if !self.claim_visible_globally(claim_id)? {
+            return Ok(Vec::new());
+        }
+        Ok(out)
+    }
+
+    fn claim_visible_globally(&self, claim_id: &str) -> Result<bool> {
+        let db = self.read_connection()?;
+        let forgotten: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_forget_tombstones WHERE claim_id=?1)",
+            [claim_id],
+            |row| row.get(0),
+        )?;
+        drop(db);
+        if forgotten {
+            return Ok(false);
+        }
+        Ok(self
+            .claim_as_of(claim_id, i64::MAX)?
+            .is_some_and(|claim| claim.scope_id.is_none()))
     }
 
     pub fn memory_inspection_detail(

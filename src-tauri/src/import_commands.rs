@@ -296,7 +296,7 @@ fn check_path(path: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn is_remote_drive(path: &Path) -> bool {
+pub(super) fn is_remote_drive(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -1150,6 +1150,20 @@ fn claim_dialog_slot(
     }
     *dialog_open = true;
     Ok(DialogSlotGuard {
+        slot: dialog.clone(),
+    })
+}
+
+/// One native dialog at a time across the app (import and Sources pickers share
+/// the slot). Unlike `claim_dialog_slot`, a running import does not block it.
+/// Returns `None` while another dialog is open.
+pub(super) fn claim_native_dialog(dialog: &PickingDialog) -> Option<impl Drop + Send> {
+    let mut dialog_open = dialog.lock().unwrap_or_else(|error| error.into_inner());
+    if *dialog_open {
+        return None;
+    }
+    *dialog_open = true;
+    Some(DialogSlotGuard {
         slot: dialog.clone(),
     })
 }

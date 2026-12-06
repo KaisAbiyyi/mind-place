@@ -181,3 +181,22 @@ All cards live in the shared Notion Execution Board with canonical `Task ID`, `R
 
 - Zero files under `crates/`, `src-tauri/`, `src/*.ts`, `src/*.css`, `index.html`, or `extension/` were modified by `MP-UI2-01`.
 - `docs/ui/evidence/mp-ui2/wireframe-v1.html` remains unmodified at `84,173` bytes.
+
+---
+
+## 7. Status update (2026-12-06, Phase 0 backend gaps)
+
+- **`G6`: already implemented, no new command.** `MP-R1-WP01` phase 2 (#228) added `import_commands::pick_import_source`. It is a Rust-side native picker (`tauri-plugin-dialog`) that mints epoch-bound `grant_selection` tokens, and `inspect_import_source` / `start_import` accept the encrypted vault (`ensure_import_store_ready`). The audit rows above predate #228. UI2 Archive can call `pick_import_source -> inspect_import_source -> start_import` as is. This was used successfully during the `MP-R1-WP08` gate L run on a vault.
+- **`G3` (`MP-UI2-BG-03`): `pick_document_source`** (`src-tauri/src/document_picker.rs`).
+  - Rust opens the OS folder dialog, and the picked path never passes through the webview.
+  - Network drives are refused. `register_document_root` checks the path (canonical, no unsafe or linked paths, directories only, a revoked root cannot be restaged).
+  - The folder is staged as **pending** only. Approve, index and revoke keep their existing commands.
+  - The lease is checked before the dialog, after it closes and after the write. Errors carry a code and fixed text, never the path. Returns `null` when the owner closes the dialog without choosing.
+  - Folders only: document roots are directories.
+- **`G2` (`MP-UI2-BG-02`): `resolve_memory_evidence_chats(claim_id)`**:
+  - Built from `StateStore::memory_evidence_conversations` (state-core) and `VaultCaptureStore::memory_evidence_chats` (index-core).
+  - Takes a visible claim, not a raw `source_ref`, so it cannot probe sources. Unknown, scoped or forgotten claims, and unknown, redacted, foreign-namespace or superseded chats, all simply give no row.
+  - At most 16 rows, with catalogue metadata only (`id`, `provider`, `title`, `captured_at`, `message_count`, `evidence_kind`): no message text, no excerpt, no source IDs.
+  - Encrypted vault only.
+
+All three are desktop owner commands. None is part of the MCP tool catalog, and the CSP and capabilities are unchanged.
