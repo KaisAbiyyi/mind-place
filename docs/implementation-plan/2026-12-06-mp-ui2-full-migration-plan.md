@@ -16,8 +16,8 @@
 
 | Destination / Layer | WP ID | Status on `integration/r1-curation` | Remaining Work / Blocker |
 | --- | --- | --- | --- |
-| Foundation (i18n, ui-kit, shell) | `MP-UI2-00..04` | Done (+ PR #253 fixed sidebar & sign-in toast) | Merge PR #253 (with minor UX polish); fix `Ctrl+R` reload-while-unlocked bug before cutover |
-| `/connections` | `MP-UI2-09`, `WP08` | Done (capture, local AI, hosted, remote gateway) | Merge PR #252; Gate L Gemini re-test deferred until after cutover |
+| Foundation (i18n, ui-kit, shell) | `MP-UI2-00..04` | Done (PR #253 fixed sidebar & sign-in toast **merged**) | Resolve 4 minor PR #253 review items in Phase 0; fix `Ctrl+R` reload-while-unlocked bug before cutover |
+| `/connections` | `MP-UI2-09`, `WP08` | Done (PR #252 Gemini `/register` **merged**) | Gate L Gemini re-test deferred until after cutover |
 | `/constellation` | `MP-R1-WP07` (`UI2-07`) | Done (map, list, review staged, aside) | Wire `G2` ("Chats behind this") and Settings map display name (`MAPNAMES`) |
 | `/archive` | `MP-UI2-06` | Draft PR #215 (targets `main`, Import disabled) | Rebase/retarget to `integration/r1-curation` + wire `G6` native import picker & 3-step Import dialog |
 | `/memory` | `MP-UI2-05` | Pending (classic: `memory-inspector.ts`, `memory-entity-lenses.ts`) | Needs `G2` (`MP-UI2-BG-02`) for "Chats behind this" |
@@ -30,11 +30,15 @@
 
 ## 2. Execution Phases & Parallelization Map
 
-### Phase 0 — Base Stabilization & Backend Gap Unblock (Sequential on Rust Locks)
-Goal: Clear open PRs and land the three small Tauri backend commands so UI2 pages ship complete without disabled buttons or temporary workarounds.
+### Phase 0 — Base Stabilization, PR #253 Minor Polish & Backend Gap Unblock
+Goal: Fix CI noise, resolve the 4 minor items from PR #253 review, and land the three small Tauri backend commands so UI2 pages ship complete without disabled buttons or temporary workarounds.
 
-1. **PR #252 & PR #253:** Merge into `integration/r1-curation` (optional small follow-up on #253: hide sign-in toast on `/connections` or scroll-to-waiting on click, add explicit `·` separator between message and action, close `searchDialog` on toast click).
-2. **Fix `CodeQL rust` failure** on `integration/r1-curation` so CI signal stays clean across all migration PRs.
+1. **Fix `CodeQL rust` failure** on `integration/r1-curation` so CI signal stays clean across all migration PRs.
+2. **Resolve PR #253 minor review items (`src/ui2/shell/`, `src/ui2/ui-kit/primitives.css`, `test/ui2-shell.test.ts`):**
+   - **Active `/connections` edge case:** Hide the floating sign-in toast while on `/connections` (avoiding duplicate polling alongside `remote.ts`), or wire `onReview` so clicking it on `/connections` always expands `<details>` and scrolls/focuses `[data-remote-focus='waiting']`.
+   - **Copy separator parity:** Add an explicit `·` separator (or spacing) between the message span and the `Review`/`Tinjau` action span in `src/ui2/shell/sign-in-toast.ts` so DOM text matches the Design Gap Ledger (no `"allow itReview"` concatenation).
+   - **Modal & button polish:** Close `searchDialog` if open when clicking the sign-in toast; explicitly reset button border (`border: 0`) on `.ui2-toast-floating` so WebView2 never renders a default native border.
+   - **Fast unit test:** Pass a short `intervalMs` in `test/ui2-shell.test.ts` for the sign-in toast test instead of 3× `delay(2100)`.
 3. **`G6` — Native Import Selection Picker (`src-tauri/src/import_commands.rs`, `src-tauri/src/main.rs`):**
    - Add a scoped native file/folder picker command that mints a backend selection grant (`grant_selection`) for `inspect_import_source` / `start_import`.
    - Desktop-only, owner unlocked lease required, never exposed to MCP, unchanged CSP.
@@ -44,7 +48,7 @@ Goal: Clear open PRs and land the three small Tauri backend commands so UI2 page
    - Resolve opaque `{ source_ref, evidence_kind }` into bounded archive conversation/excerpt metadata.
    - Redacted/forgotten sources must remain indistinguishable from unknown references (probe-resistant).
 
-> **Lock note:** `G6`, `G3`, and `G2` all touch `src-tauri/src/main.rs`. Sequence them or land them in one tightly scoped backend-gaps stack so there are no cascading rebase conflicts.
+> **Lock note:** `G6`, `G3`, and `G2` all touch `src-tauri/src/main.rs`. Sequence them or land them in one tightly scoped backend-gaps stack so there are no cascading rebase conflicts. The PR #253 minor polish is frontend-only and can run in parallel with the Rust backend gaps.
 
 ### Phase 1 — Archive + Working Import (`MP-UI2-06`)
 1. Rebase and retarget **PR #215** from `main` to `integration/r1-curation`. Resolve additive overlaps in `src/ui2/shell/pages.ts`, `src/ui2/shell/entry.ts`, and EN/ID i18n catalogs with `MP-R1-WP07`.
