@@ -1,0 +1,33 @@
+/* MP-UI2-11: Home. Layout only, tokens only. */
+
+.ui2-home-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2) var(--s3);
+}
+
+.ui2-home-head > .ui2-h3 {
+  flex: 1 1 auto;
+}
+
+.ui2-home-progress {
+  font-size: var(--t-sm);
+  color: var(--fg-2);
+}
+
+.ui2-home-failed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s3);
+  padding: var(--s3) var(--s4);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface);
+}
+
+.ui2-home-failed > .ui2-lead {
+  flex: 1 1 var(--w-aside);
+}

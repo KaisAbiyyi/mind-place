@@ -1,0 +1,58 @@
+/* MP-UI2-10: Settings page and Back up dialog. Layout only, tokens only. */
+
+.ui2-set {
+  max-width: var(--w-narrow);
+}
+
+.ui2-set [data-ui2-status="settings"]:empty {
+  display: none;
+}
+
+/* The guide's select sizes to its longest name instead of the full row. */
+.ui2-set-select {
+  width: auto;
+}
+
+/* An open confirmation may be wider than the button it replaces; it wraps
+   under the row text rather than squeezing it. */
+.ui2-set .ui2-inline-confirm {
+  flex: 0 1 auto;
+  align-items: flex-end;
+  max-width: 100%;
+}
+
+.ui2-set-tech {
+  margin: var(--s3) var(--s4);
+}
+
+.ui2-set-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+  margin: var(--s0);
+  font-size: var(--t-sm);
+  color: var(--fg-2);
+}
+
+.ui2-set-steps strong {
+  color: var(--fg);
+  font-weight: var(--w-semibold);
+}
+
+.ui2-set-note {
+  margin: var(--s0);
+  font-size: var(--t-base);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 780px) {
+  .ui2-set .ui2-inline-confirm {
+    flex: 1 1 100%;
+    align-items: flex-start;
+  }
+
+  .ui2-set .ui2-inline-confirm-box {
+    align-self: stretch;
+  }
+}

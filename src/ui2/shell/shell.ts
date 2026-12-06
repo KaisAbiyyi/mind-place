@@ -1,12 +1,14 @@
 import type { Invoke } from "../../reader.js";
-import { createI18nController, type Ui2I18nController, type Ui2TestLocale } from "../i18n/index.js";
+import { createI18nController, type Ui2I18nController, type Ui2TestLocale, type Ui2TranslationKey } from "../i18n/index.js";
 import {
-  createUi2Breadcrumb, createUi2Button, createUi2Dialog, createUi2EmptyState,
+  createUi2Breadcrumb, createUi2Button, createUi2EmptyState,
   createUi2Icon, createUi2Segmented, ensureUi2IconSprite,
 } from "../ui-kit/index.js";
 import { UI2_SHELL_DESTINATIONS, readUi2Hash, ui2HashForPath, resolveUi2Route, type Ui2ResolvedRoute } from "./routes.js";
-import type { Ui2PageHandle, Ui2PageMap } from "./page.js";
+import type { Ui2PageDetail, Ui2PageHandle, Ui2PageMap } from "./page.js";
 import { createUi2SignInToast, type Ui2SignInToastHandle } from "./sign-in-toast.js";
+import { createUi2Preferences, type Ui2PreferencesController } from "./preferences.js";
+import { createUi2GlobalSearch } from "../search/global-search.js";
 
 export interface Ui2ShellOptions {
   onLock(): void | Promise<void>;
@@ -19,6 +21,12 @@ export interface Ui2ShellOptions {
    * When given, a toast on every page announces it and opens Connections.
    */
   watchSignIns?: Invoke;
+  /** Appearance and map-name choices; created from local storage when absent. */
+  preferences?: Ui2PreferencesController;
+  /** Epoch-fenced native call for the top bar's Search. Without it only Go to is offered. */
+  search?: Invoke;
+  /** Search typing delay; tests pass 0. */
+  searchDebounceMs?: number;
   /** Sign-in watch interval; tests pass a short one. */
   signInWatchMs?: number;
 }
@@ -48,6 +56,12 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
   let storage: Storage | undefined;
   try { storage = win.localStorage; } catch { storage = undefined; }
   const i18n = options.i18n ?? createI18nController({ storage });
+  const preferences = options.preferences ?? createUi2Preferences({ storage });
+  // Applied while the shell lives; the previous attributes come back on Lock.
+  const detachAppearance = preferences.attach(doc.documentElement);
+  /** Destination labels; the map page carries the name chosen in Settings. */
+  const navLabel = (key: Ui2TranslationKey): string => key === "nav.constellation" ? preferences.get().mapName : i18n.t(key);
+  const requestLock = (): void => { if (!disposed) void options.onLock(); };
   const shell = doc.createElement("div");
   shell.className = "ui2-root ui2-shell";
   const routeAtMount = readUi2Hash(win.location.hash);
@@ -55,15 +69,23 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
   let collapsed = false;
   let mobileOpen = false;
   let disposed = false;
-  let searchDialog: ReturnType<typeof createUi2Dialog> | undefined;
   // At most one live page: the one for the destination the owner is on.
   // Leaving the destination destroys it, so secrets a page holds never outlive it.
   let livePage: { destination: string; handle: Ui2PageHandle } | undefined;
   let signInToast: Ui2SignInToastHandle | undefined;
+  // The open record of the live page (a chat, for example), if the page set one.
+  let pageDetail: Ui2PageDetail | null = null;
 
   function destroyLivePage(): void {
+    pageDetail = null;
     livePage?.handle.destroy();
     livePage = undefined;
+  }
+
+  function setPageDetail(detail: Ui2PageDetail | null): void {
+    if (disposed || !livePage) return;
+    pageDetail = detail;
+    render();
   }
 
   function pageForRoute(): Ui2PageHandle | undefined {
@@ -74,7 +96,12 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       return undefined;
     }
     if (livePage && livePage.destination !== route.destination) destroyLivePage();
-    if (!livePage) livePage = { destination: route.destination, handle: factory({ doc, i18n }) };
+    if (!livePage) {
+      livePage = {
+        destination: route.destination,
+        handle: factory({ doc, i18n, setDetail: setPageDetail, navigate, preferences, lock: requestLock }),
+      };
+    }
     return livePage.handle;
   }
 
@@ -113,6 +140,12 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
     if (disposed) return;
     const next = resolveUi2Route(path);
     if (!next.recognized) return;
+    // Choosing the destination you are already on, while one of its records is
+    // open, returns to the destination's own page.
+    if (pageDetail && next.path === route.path) {
+      pageDetail.onBack();
+      return;
+    }
     route = next;
     const hash = ui2HashForPath(next.path);
     if (win.location.hash !== hash) win.location.hash = hash;
@@ -173,16 +206,16 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
   };
 
   function openSearch(): void {
-    if (disposed || searchDialog?.isOpen()) return;
+    if (disposed || globalSearch.isOpen()) return;
     closeMobileNavigation(false);
-    const trigger = shell.querySelector<HTMLButtonElement>('[data-ui2-control="search"]') ?? undefined;
-    searchDialog?.open(trigger);
+    const trigger = shell.querySelector<HTMLButtonElement>('[data-ui2-control="search"]') ?? null;
+    globalSearch.open(trigger);
   }
 
   function render(focus: "none" | "heading" | "language" = "none"): void {
     if (disposed) return;
-    searchDialog?.destroy();
-    searchDialog = undefined;
+    // A page change under an open Search closes it; its query stays for next time.
+    if (globalSearch.isOpen()) globalSearch.close();
     const activeControl = (doc.activeElement as HTMLElement | null)?.getAttribute("data-ui2-control");
     shell.replaceChildren();
     doc.documentElement.lang = i18n.getLocale() === "id" ? "id" : "en";
@@ -220,13 +253,13 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       button.type = "button";
       button.className = "ui2-shell-nav-button";
       button.dataset.ui2Route = item.path;
-      button.setAttribute("aria-label", i18n.t(item.labelKey));
-      button.title = i18n.t(item.labelKey);
+      button.setAttribute("aria-label", navLabel(item.labelKey));
+      button.title = navLabel(item.labelKey);
       if (item.destination === route.destination) button.setAttribute("aria-current", "page");
       button.append(createUi2Icon(doc, item.icon, 18));
       const label = doc.createElement("span");
       label.className = "ui2-shell-nav-label";
-      label.textContent = i18n.t(item.labelKey);
+      label.textContent = navLabel(item.labelKey);
       button.append(label);
       button.addEventListener("click", () => navigate(item.path));
       nav.append(button);
@@ -270,14 +303,19 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
     aside.id = "ui2-sidebar";
     bar.append(toggle);
 
-    const breadcrumb = createUi2Breadcrumb(doc, {
-      ariaLabel: i18n.t("breadcrumb.ariaLabel"),
-      items: route.breadcrumbs.map((step) => ({
-        id: step.path,
-        label: i18n.t(step.labelKey),
-        onClick: () => navigate(step.path),
-      })),
-    });
+    // Resolve the page first: a page's open record (detail) changes both the
+    // breadcrumb and who owns the heading.
+    const page = pageForRoute();
+    const detail = page ? pageDetail : null;
+    const crumbSteps = route.breadcrumbs.map((step, index) => ({
+      id: step.path,
+      label: navLabel(step.labelKey),
+      onClick: detail && index === route.breadcrumbs.length - 1
+        ? () => detail.onBack()
+        : () => navigate(step.path),
+    }));
+    if (detail) crumbSteps.push({ id: "detail", label: detail.title, onClick: () => detail.onBack() });
+    const breadcrumb = createUi2Breadcrumb(doc, { ariaLabel: i18n.t("breadcrumb.ariaLabel"), items: crumbSteps });
     bar.append(breadcrumb);
 
     const search = createUi2Button(doc, {
@@ -328,10 +366,12 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
     heading.tabIndex = -1;
     heading.dataset.ui2Control = "heading";
     const last = route.breadcrumbs[route.breadcrumbs.length - 1];
-    heading.textContent = route.recognized ? i18n.t(last.labelKey) : i18n.t("shell.invalidTitle");
+    heading.textContent = route.recognized ? navLabel(last.labelKey) : i18n.t("shell.invalidTitle");
     header.append(heading);
-    const page = pageForRoute();
-    if (page) {
+    if (page && detail) {
+      // An open record (a chat): the page renders its own heading and actions.
+      main.append(page.element);
+    } else if (page) {
       // The page owns everything below the heading, including its lead.
       main.append(header, page.element);
     } else {
@@ -353,28 +393,32 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
     shell.append(skip, aside, scrim, mainColumn);
     syncNavigationAccessibility();
 
-    searchDialog = createUi2Dialog(doc, {
-      title: i18n.t("shell.searchTitle"),
-      closeLabel: i18n.t("action.close"),
-    });
-    searchDialog.body.append(createUi2EmptyState(doc, {
-      icon: "search", title: i18n.t("shell.searchUnavailableTitle"),
-      body: i18n.t("shell.searchUnavailableBody"),
-    }));
-    shell.append(searchDialog.backdrop);
+    globalSearch.rebuild();
+    shell.append(globalSearch.backdrop);
     if (signInToast) {
       // Connections shows waiting sign-ins in place and polls itself.
       signInToast.setSuppressed(route.destination === "connections");
       signInToast.repaint();
       shell.append(signInToast.element, signInToast.live);
     }
-    if (focus === "heading") heading.focus();
-    else if (focus === "language" || activeControl === "language") {
+    if (focus === "heading") {
+      if (page && detail) main.focus();
+      else heading.focus();
+    } else if (focus === "language" || activeControl === "language") {
       focusAfterRender('[data-ui2-seg-value="' + i18n.getLocale() + '"]');
     }
   }
 
+  const globalSearch = createUi2GlobalSearch({
+    doc,
+    i18n,
+    ...(options.search ? { invoke: options.search } : {}),
+    ...(options.searchDebounceMs !== undefined ? { debounceMs: options.searchDebounceMs } : {}),
+    navigate,
+    mapLabel: () => preferences.get().mapName,
+  });
   const unsubscribe = i18n.subscribe(() => render("language"));
+  const unsubscribePreferences = preferences.subscribe(() => render("none"));
   doc.addEventListener("keydown", onKeyDown);
   win.addEventListener("hashchange", onHashChange);
   win.addEventListener("resize", onResize);
@@ -387,7 +431,7 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       ...(options.signInWatchMs ? { intervalMs: options.signInWatchMs } : {}),
       onReview: () => {
         // An open search dialog must not stay over the page the toast opens.
-        if (searchDialog?.isOpen()) searchDialog.close();
+        if (globalSearch.isOpen()) globalSearch.close();
         navigate("/connections");
       },
     });
@@ -402,10 +446,12 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       if (disposed) return;
       disposed = true;
       unsubscribe();
+      unsubscribePreferences();
+      detachAppearance();
       doc.removeEventListener("keydown", onKeyDown);
       win.removeEventListener("hashchange", onHashChange);
       win.removeEventListener("resize", onResize);
-      searchDialog?.destroy();
+      globalSearch.destroy();
       signInToast?.destroy();
       signInToast = undefined;
       destroyLivePage();

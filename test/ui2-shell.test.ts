@@ -100,7 +100,7 @@ test("MP-UI2-04: navigation and clickable breadcrumbs, language switch, a11y key
   dom.window.close();
 });
 
-test("MP-UI2-04: Ctrl/Meta+K opens honest unavailable search, Escape restores focus", () => {
+test("MP-UI2-04 / MP-UI2-11: Ctrl/Meta+K opens Search with the field focused, Escape restores focus", () => {
   const { dom, root } = fixture();
   const shell = mountUi2Shell(root, { onLock() {} });
   const doc = dom.window.document;
@@ -109,7 +109,8 @@ test("MP-UI2-04: Ctrl/Meta+K opens honest unavailable search, Escape restores fo
   doc.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }));
   const dialog = doc.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]')!;
   assert.equal(dialog.hidden, false);
-  assert.match(dialog.textContent ?? "", /not ready/i);
+  assert.match(dialog.textContent ?? "", /Go to/, "without a search invoke only Go to is offered");
+  assert.equal(doc.activeElement?.getAttribute("data-ui2-control"), "search-query");
   dialog.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   assert.equal(doc.activeElement, open);
   shell.destroy();
@@ -191,7 +192,13 @@ test("MP-UI2-04: locked startup never mounts preview; verified unlock selects pr
     assert.ok(root.querySelector("#security-form"), "after native lock confirmation the original gate is back");
     assert.equal(root.querySelector(".ui2-shell"), null);
     // The shell's sign-in watch asks once on mount; Lock destroys it with the shell.
-    assert.deepEqual(commands, ["get_security_status", "unlock_security", "get_cloud_gateway_status", "lock_security", "get_security_status"]);
+    // After unlock the UI2 Home loads its summary (MP-UI2-11), all through the fenced invoke.
+    assert.deepEqual(commands, [
+      "get_security_status", "unlock_security", "get_cloud_gateway_status",
+      "get_archive_index_stats", "list_memory_inspection", "list_conversations", "list_document_roots",
+      "get_security_status", "get_setup", "get_local_mcp_status",
+      "lock_security", "get_security_status",
+    ]);
     assert.equal(dom.window.localStorage.getItem(UI2_SHELL_FEATURE_FLAG), "enabled");
   } finally {
     if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
@@ -440,7 +447,7 @@ test("MP-R1-WP08: a waiting remote sign-in shows one floating toast on every pag
   assert.ok(toast().classList.contains("ui2-toast-floating"));
   assert.equal(toast().textContent, "Work Gemini is waiting for you to allow it · Review", "copy matches the ledger");
   assert.ok(!doc.body.innerHTML.includes("request:v1:"), "no request id in the page");
-  assert.match(doc.querySelector('[role="status"][aria-live="polite"]')?.textContent ?? "", /Work Gemini/);
+  assert.match(doc.querySelector('.ui2-shell > [role="status"][aria-live="polite"]')?.textContent ?? "", /Work Gemini/);
 
   locale.setLocale("id");
   assert.equal(toast().textContent, "Work Gemini menunggu izinmu · Tinjau", "repainted after a language change");
