@@ -2447,7 +2447,10 @@ mod shutdown_race_regression_tests {
     fn replaced_descriptor_remains_untouched_on_shutdown() {
         let fixture = Fixture::new();
         fixture.publish().unwrap();
-        let foreign = SessionDescriptor::new(65534, &[0x7d; 32]);
+        // A foreign owner that is still alive: its loopback listener answers.
+        let foreign_owner = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let foreign =
+            SessionDescriptor::new(foreign_owner.local_addr().unwrap().port(), &[0x7d; 32]);
         std::fs::write(
             fixture.descriptor_path(),
             serde_json::to_vec(&foreign).unwrap(),
@@ -2464,6 +2467,7 @@ mod shutdown_race_regression_tests {
             SessionDescriptor::read(&fixture.state.archive_root).unwrap(),
             foreign,
         );
+        drop(foreign_owner);
     }
 
     #[test]
