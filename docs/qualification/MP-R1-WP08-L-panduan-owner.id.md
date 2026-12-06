@@ -107,9 +107,13 @@ npm run dev
 
 ## Langkah 4 · Antarmuka Baru, Berbagi, dan Kesiapan Tailscale
 
-Kontrol remote gateway hanya ada di antarmuka baru (pratinjau).
+Kontrol remote gateway hanya ada di antarmuka baru.
 
-- [ ] Kalau app masih memakai antarmuka lama, buka DevTools (klik kanan > *Inspect*, hanya ada di build `npm run dev`). Di tab *Console*, jalankan baris berikut, lalu tekan **Kunci** dan buka kunci lagi. **Jangan** muat ulang (Ctrl+R): halaman yang dimuat ulang saat app masih terbuka kuncinya akan menolak PIN yang benar ("Mind Place could not unlock"). Kalau itu terjadi, tutup app sepenuhnya lalu jalankan lagi. Untuk mengetik di Console, ketik dulu `allow pasting` kalau Chrome DevTools memblokir tempel:
+> **Pembaruan MP-UI2-12 (soft cutover).** Pada build yang sudah memuat MP-UI2-12, antarmuka baru menjadi **bawaan**: tidak perlu lagi mengaktifkan apa pun lewat DevTools atau `localStorage`. Bug muat ulang juga sudah diperbaiki: menekan **Ctrl+R** saat app terbuka kuncinya sekarang mengunci app dengan aman lalu menampilkan layar kunci, dan PIN yang benar diterima seperti biasa. Antarmuka lama masih bisa dibuka sementara lewat **"Buka antarmuka lama"** selama masa kualifikasi owner.
+>
+> Langkah di bawah ini **hanya** berlaku kalau kamu menguji SHA lama yang **belum** memuat MP-UI2-12.
+
+- [ ] *(Hanya SHA sebelum MP-UI2-12.)* Kalau app masih memakai antarmuka lama, buka DevTools (klik kanan > *Inspect*, hanya ada di build `npm run dev`). Di tab *Console*, jalankan baris berikut, lalu tekan **Kunci** dan buka kunci lagi. **Jangan** muat ulang (Ctrl+R): pada SHA lama, halaman yang dimuat ulang saat app masih terbuka kuncinya akan menolak PIN yang benar ("Mind Place could not unlock"). Kalau itu terjadi, tutup app sepenuhnya lalu jalankan lagi. Untuk mengetik di Console, ketik dulu `allow pasting` kalau Chrome DevTools memblokir tempel:
 
 ```text
 localStorage.setItem("mind_place.ui2.shell.preview", "enabled")

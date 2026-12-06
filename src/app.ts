@@ -40,8 +40,8 @@ export async function mountApplication({ root, invoke, clipboard }: ApplicationO
         const epoch = generation;
         const openOnboarding = firstRunSession;
         firstRunSession = false;
-        // UI2-11 has not implemented onboarding yet: preserve the existing first-run wizard
-        // in the classic reader while keeping the preview flag intact for subsequent unlocks.
+        // UI2 has no onboarding yet: preserve the existing first-run wizard in the
+        // classic reader; UI2 (the default shell since MP-UI2-12) opens on later unlocks.
         const preserveClassicOnboarding =
           openOnboarding && !hasFinishedOnboarding(createBrowserProgressStore(root.ownerDocument.defaultView));
         if (isUi2ShellEnabled() && !preserveClassicOnboarding) {

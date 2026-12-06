@@ -7,7 +7,7 @@ import { JSDOM } from "jsdom";
 import type { Invoke } from "../src/reader.js";
 import { createI18nController } from "../src/ui2/i18n/index.js";
 import { UI2_DESTINATIONS } from "../src/ui2/ui-kit/index.js";
-import { isUi2ShellEnabled, setUi2ShellEnabled, UI2_SHELL_FEATURE_FLAG } from "../src/ui2/shell/feature-flag.js";
+import { isUi2ShellEnabled, setUi2ShellEnabled, UI2_SHELL_CLASSIC_OPT_OUT, UI2_SHELL_FEATURE_FLAG } from "../src/ui2/shell/feature-flag.js";
 import { fenceUi2EpochInvoke, mountUi2Shell } from "../src/ui2/shell/shell.js";
 import { readUi2Hash, resolveUi2Route, UI2_SHELL_DESTINATIONS, ui2HashForPath } from "../src/ui2/shell/routes.js";
 import { mountApplication } from "../src/app.js";
@@ -36,22 +36,27 @@ test("MP-UI2-04: seven routes are fixed, nested breadcrumbs rooted at Home, inva
   assert.equal(resolveUi2Route("/memory/detail").available, false);
 });
 
-test("MP-UI2-04: dev/owner feature flag defaults v1 and requires exact enable value", () => {
+test("MP-UI2-12: UI2 is the default shell; only the exact classic opt-out selects classic", () => {
   const map = new Map<string, string>();
   const store = {
     getItem: (key: string) => map.get(key) ?? null,
     setItem: (key: string, value: string) => { map.set(key, value); },
   };
-  assert.equal(isUi2ShellEnabled(store), false);
+  assert.equal(isUi2ShellEnabled(store), true, "no stored value selects UI2");
+  assert.equal(isUi2ShellEnabled(undefined), true, "missing storage selects UI2");
+  assert.equal(setUi2ShellEnabled(false, store), true);
+  assert.equal(map.get(UI2_SHELL_FEATURE_FLAG), UI2_SHELL_CLASSIC_OPT_OUT);
+  assert.equal(isUi2ShellEnabled(store), false, "explicit opt-out selects classic");
   assert.equal(setUi2ShellEnabled(true, store), true);
   assert.equal(map.get(UI2_SHELL_FEATURE_FLAG), "enabled");
-  assert.equal(isUi2ShellEnabled(store), true);
-  assert.equal(setUi2ShellEnabled(false, store), true);
-  assert.equal(isUi2ShellEnabled(store), false);
-  map.set(UI2_SHELL_FEATURE_FLAG, "true");
-  assert.equal(isUi2ShellEnabled(store), false);
-  assert.equal(isUi2ShellEnabled({ getItem: () => { throw new Error("denied"); }, setItem() {} }), false);
-  assert.equal(setUi2ShellEnabled(true, { getItem: () => null, setItem: () => { throw new Error("denied"); } }), false);
+  assert.equal(isUi2ShellEnabled(store), true, "legacy preview opt-in value still selects UI2");
+  map.set(UI2_SHELL_FEATURE_FLAG, "false");
+  assert.equal(isUi2ShellEnabled(store), true, "unknown values never opt out");
+  map.set(UI2_SHELL_FEATURE_FLAG, "Disabled");
+  assert.equal(isUi2ShellEnabled(store), true, "opt-out value is exact");
+  assert.equal(isUi2ShellEnabled({ getItem: () => { throw new Error("denied"); }, setItem() {} }), true);
+  assert.equal(setUi2ShellEnabled(false, { getItem: () => null, setItem: () => { throw new Error("denied"); } }), false);
+  assert.equal(setUi2ShellEnabled(false, undefined), false);
 });
 
 test("MP-UI2-04: navigation and clickable breadcrumbs, language switch, a11y keyboard and disposal", () => {
@@ -162,9 +167,9 @@ test("MP-UI2-04: old-epoch async completions reject and cannot mutate new sessio
   assert.equal(calls, 1, "expired calls never reach native backend");
 });
 
-test("MP-UI2-04: locked startup never mounts preview; verified unlock selects preview, Lock returns gate", async () => {
+test("MP-UI2-04/12: locked startup never mounts UI2; verified unlock selects default UI2, Lock returns gate", async () => {
   const { dom, root } = fixture();
-  dom.window.localStorage.setItem(UI2_SHELL_FEATURE_FLAG, "enabled");
+  // MP-UI2-12: no flag is set; UI2 is the default shell.
   // app.ts uses the runtime storage API, which is typically the active browser window.
   const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: dom.window.localStorage });
@@ -199,7 +204,7 @@ test("MP-UI2-04: locked startup never mounts preview; verified unlock selects pr
       "get_security_status", "get_setup", "get_local_mcp_status",
       "lock_security", "get_security_status",
     ]);
-    assert.equal(dom.window.localStorage.getItem(UI2_SHELL_FEATURE_FLAG), "enabled");
+    assert.equal(dom.window.localStorage.getItem(UI2_SHELL_FEATURE_FLAG), null, "default-on writes nothing to storage");
   } finally {
     if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
     else delete (globalThis as { localStorage?: Storage }).localStorage;
@@ -207,7 +212,7 @@ test("MP-UI2-04: locked startup never mounts preview; verified unlock selects pr
   }
 });
 
-test("MP-UI2-04: one compiled app selects legacy v1 by default and v2 only after opt-in", async () => {
+test("MP-UI2-12: one compiled app selects UI2 by default and classic only after explicit opt-out", async () => {
   const globalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const previous = fixture();
   const preview = fixture();
@@ -220,18 +225,19 @@ test("MP-UI2-04: one compiled app selects legacy v1 by default and v2 only after
     throw new Error("Unexpected test command " + command);
   };
   try {
+    previous.dom.window.localStorage.setItem(UI2_SHELL_FEATURE_FLAG, UI2_SHELL_CLASSIC_OPT_OUT);
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: previous.dom.window.localStorage });
     await mountApplication({ root: previous.root, invoke });
     await delay(10);
-    assert.ok(previous.root.querySelector("#conversation-list"), "classic reader remains the default");
+    assert.ok(previous.root.querySelector("#conversation-list"), "explicit opt-out keeps the classic reader");
     assert.equal(previous.root.querySelector(".ui2-shell"), null);
 
-    preview.dom.window.localStorage.setItem(UI2_SHELL_FEATURE_FLAG, "enabled");
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: preview.dom.window.localStorage });
     await mountApplication({ root: preview.root, invoke });
     await delay(20);
-    assert.ok(preview.root.querySelector(".ui2-shell"), "same bundle selects flagged shell");
-    assert.equal(preview.root.querySelector("#conversation-list"), null, "preview never mounts classic reader simultaneously");
+    assert.ok(preview.root.querySelector(".ui2-shell"), "same bundle selects UI2 by default");
+    assert.equal(preview.root.querySelector("#conversation-list"), null, "UI2 never mounts classic reader simultaneously");
+    assert.equal(preview.dom.window.localStorage.getItem(UI2_SHELL_FEATURE_FLAG), null);
   } finally {
     if (originalGlobalStorage) Object.defineProperty(globalThis, "localStorage", originalGlobalStorage);
     else delete (globalThis as { localStorage?: Storage }).localStorage;
@@ -240,10 +246,10 @@ test("MP-UI2-04: one compiled app selects legacy v1 by default and v2 only after
   }
 });
 
-test("MP-UI2-04: fresh install preserves classic first-run onboarding under v2 flag, then subsequent unlock mounts v2 with EN/ID and lock safety", async () => {
+test("MP-UI2-04/12: fresh install preserves classic first-run onboarding under default UI2, then subsequent unlock mounts UI2 with EN/ID and lock safety", async () => {
   const { dom, root } = fixture();
   dom.window.document.documentElement.lang = "en";
-  dom.window.localStorage.setItem(UI2_SHELL_FEATURE_FLAG, "enabled");
+  // MP-UI2-12: UI2 is the default; no flag is set.
   const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const previousGlobals = { document: globalThis.document, Element: globalThis.Element };
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: dom.window.localStorage });
@@ -316,7 +322,7 @@ test("MP-UI2-04: fresh install preserves classic first-run onboarding under v2 f
 
     assert.ok(root.querySelector(".onboarding-workspace"), "first-run onboarding wizard opens in classic flow even with v2 flag enabled");
     assert.equal(root.querySelector(".ui2-shell"), null, "v2 shell must not bypass onboarding or mount simultaneously");
-    assert.equal(dom.window.localStorage.getItem(UI2_SHELL_FEATURE_FLAG), "enabled", "preview opt-in stays intact");
+    assert.equal(dom.window.localStorage.getItem(UI2_SHELL_FEATURE_FLAG), null, "onboarding fallback never writes a classic opt-out");
 
     // Lock from classic onboarding/reader and verify gate returns without leaking wizard or preview.
     root.querySelector<HTMLButtonElement>("[data-action='lock']")!.click();
@@ -498,4 +504,76 @@ test("MP-R1-WP08: without a sign-in watch the shell makes no gateway calls and s
   assert.equal(dom.window.document.querySelector('[data-ui2-toast="sign-in"]'), null);
   shell.destroy();
   dom.window.close();
+});
+
+test("MP-UI2-12: Ctrl+R while unlocked re-locks natively, the correct secret unlocks, and default UI2 mounts", async () => {
+  const { dom, root } = fixture();
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: dom.window.localStorage });
+  const secret = "synthetic-reload-password";
+  // Backend state survives the WebView reload: unlocked, with a live vault session.
+  const native = { locked: false, epoch: 9, sessionPresent: true };
+  const commands: string[] = [];
+  const invoke: Invoke = async <T>(command: string, args?: Record<string, unknown>) => {
+    commands.push(command);
+    const status = () => ({ configured: true, locked: native.locked, epoch: native.epoch, retry_after_ms: 0 });
+    if (command === "get_security_status") return { ...status(), vault_mode: "encrypted" } as T;
+    if (command === "resume_vault_setup") throw new Error("MP_VAULT_SETUP_NOT_PENDING");
+    if (command === "lock_security") {
+      native.locked = true; native.epoch += 1; native.sessionPresent = false;
+      return status() as T;
+    }
+    if (command === "unlock_security") {
+      if (args?.secret !== secret) throw new Error("MP_SECURITY_INVALID_CREDENTIALS");
+      native.locked = false; native.epoch += 1;
+      if (native.sessionPresent) throw new Error("MP_VAULT_IPC_SESSION_ALREADY_PRESENT");
+      native.sessionPresent = true;
+      return status() as T;
+    }
+    throw new Error("Unexpected command " + command);
+  };
+  try {
+    await mountApplication({ root, invoke });
+    assert.deepEqual(commands, ["get_security_status", "resume_vault_setup", "lock_security"]);
+    assert.ok(root.querySelector("#security-form"), "reload shows the gate over a confirmed native lock");
+    assert.equal(root.querySelector(".ui2-shell"), null, "reload never reopens UI2 without the secret");
+    root.querySelector<HTMLInputElement>("#security-secret")!.value = secret;
+    root.querySelector<HTMLFormElement>("#security-form")!.dispatchEvent(
+      new dom.window.Event("submit", { bubbles: true, cancelable: true }),
+    );
+    await delay(50);
+    assert.equal(root.querySelector("#security-error")?.textContent ?? "", "", "the correct secret is accepted");
+    assert.ok(root.querySelector(".ui2-shell"), "UI2 is the default shell after unlock");
+    assert.equal(commands.filter(command => command === "unlock_security").length, 1);
+  } finally {
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete (globalThis as { localStorage?: Storage }).localStorage;
+    dom.window.close();
+  }
+});
+
+test("MP-UI2-12: 'Open classic interface' records the explicit opt-out and reloads into classic", async () => {
+  const { dom, root } = fixture(ui2HashForPath("/memory/detail"));
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: dom.window.localStorage });
+  const invoke: Invoke = async <T>(command: string) => {
+    if (command === "get_security_status") return { configured: true, locked: false, epoch: 3, retry_after_ms: 0 } as T;
+    if (command === "list_conversations") return [] as T;
+    throw new Error("Unexpected command " + command);
+  };
+  try {
+    await mountApplication({ root, invoke });
+    await delay(30);
+    assert.ok(root.querySelector(".ui2-shell"));
+    const action = [...root.querySelectorAll<HTMLButtonElement>(".ui2-shell-placeholder button")]
+      .find(button => button.textContent === "Open classic interface");
+    assert.ok(action, "the classic escape hatch stays available during owner qualification");
+    action.click();
+    assert.equal(dom.window.localStorage.getItem(UI2_SHELL_FEATURE_FLAG), UI2_SHELL_CLASSIC_OPT_OUT);
+    assert.equal(isUi2ShellEnabled(dom.window.localStorage), false);
+  } finally {
+    if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+    else delete (globalThis as { localStorage?: Storage }).localStorage;
+    dom.window.close();
+  }
 });

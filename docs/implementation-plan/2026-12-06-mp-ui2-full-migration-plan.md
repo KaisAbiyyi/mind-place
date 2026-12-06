@@ -24,7 +24,7 @@
 | `/sources` | `MP-UI2-08` | Pending (classic: `files-vault-workspace.ts`, `document-roots.ts`) | Needs `G3` (`MP-UI2-BG-03`) native folder/file picker |
 | `/settings` | `MP-UI2-10` | Pending (classic: `settings-workspace.ts`, `health-workspace.ts`) | No backend blocker (PIN, backup/restore, diagnostics commands already exist) |
 | `/home` & `Ctrl+K` Search | `MP-UI2-11` | Pending (classic: `onboarding-workspace.ts`, `search-workspace.ts`) | Depends on Phases 1–2 so deep-links target live UI2 pages |
-| Cutover & Classic Removal | `MP-UI2-12` | Pending (`mind_place.ui2.shell.preview` still opt-in) | Full visual, a11y, parity, and owner qualification gate |
+| Cutover & Classic Removal | `MP-UI2-12` | Soft cutover in Draft PR (UI2 default-on; classic only via explicit `disabled` opt-out; Ctrl+R reload fix) | Full visual, a11y, parity, and owner qualification gate |
 
 ---
 
