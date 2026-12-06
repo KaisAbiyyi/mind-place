@@ -9,8 +9,10 @@ export async function ensureUi2Styles(): Promise<void> {
       import("../constellation/constellation.css"),
       import("../memory/memory.css"),
       import("../sources/sources.css"),
+      import("../settings/settings.css"),
     ]);
   }
 }
 export { fenceUi2EpochInvoke, mountUi2Shell } from "./shell.js";
 export { createUi2Pages } from "./pages.js";
+export { createUi2Preferences } from "./preferences.js";
