@@ -1,0 +1,93 @@
+/* MP-UI2-08: Sources page and Add folder dialog. Layout only, tokens only. */
+
+.ui2-src-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s3);
+}
+
+.ui2-src-head > .ui2-lead {
+  flex: 1 1 var(--w-aside);
+  margin: var(--s0);
+}
+
+.ui2-src [data-ui2-status="sources"]:empty {
+  display: none;
+}
+
+/* A folder row carries a name, a status sentence, a tag and up to two actions,
+   and its remove question opens inline. Like the Connections app rows, it wraps
+   instead of squeezing the name into one character per line. */
+.ui2-src-row {
+  flex-wrap: wrap;
+  row-gap: var(--s2);
+}
+
+.ui2-src-row .ui2-list-row-main {
+  flex: 1 1 40%;
+  min-width: 0;
+}
+
+.ui2-src-row .ui2-list-row-meta {
+  white-space: normal;
+}
+
+.ui2-src-row .ui2-list-row-end {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ui2-src-row .ui2-row-flex {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 780px) {
+  .ui2-src-row .ui2-list-row-main {
+    flex: 1 1 0;
+  }
+
+  .ui2-src-row .ui2-list-row-end {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+}
+
+.ui2-src-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+  margin: var(--s0);
+  font-size: var(--t-sm);
+  color: var(--fg-2);
+}
+
+.ui2-src-steps strong {
+  color: var(--fg);
+  font-weight: var(--w-semibold);
+}
+
+.ui2-src-wide {
+  width: 100%;
+  justify-content: center;
+}
+
+.ui2-src-picked {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--r-sm);
+  font-size: var(--t-base);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.ui2-src-text {
+  margin: var(--s0);
+  font-size: var(--t-base);
+  color: var(--fg);
+}

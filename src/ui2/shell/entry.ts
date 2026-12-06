@@ -8,6 +8,7 @@ export async function ensureUi2Styles(): Promise<void> {
       import("../connections/connections.css"),
       import("../constellation/constellation.css"),
       import("../memory/memory.css"),
+      import("../sources/sources.css"),
     ]);
   }
 }
