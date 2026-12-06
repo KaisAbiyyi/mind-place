@@ -119,6 +119,13 @@ impl Fixture {
         client
     }
 
+    fn client_count(&self) -> usize {
+        self.oauth
+            .list_clients(&self.state, &self.security)
+            .unwrap()
+            .len()
+    }
+
     async fn start(&self, hook: Option<ReplyHook>) -> CloudGatewayServer {
         CloudGatewayServer::start_legacy(
             self.archive.clone(),
@@ -388,8 +395,28 @@ async fn c1_c13_discovery_full_flow_and_deadlines_over_a_real_socket() {
         let json = reply.json();
         assert_eq!(json["issuer"], format!("https://{HOST}"));
         assert_eq!(json["code_challenge_methods_supported"], json!(["S256"]));
-        assert!(json.get("registration_endpoint").is_none());
+        assert_eq!(
+            json["registration_endpoint"],
+            format!("https://{HOST}/register")
+        );
     }
+    // D2 amendment: the advertised registration endpoint always refuses and
+    // never creates a client.
+    let clients_before = f.client_count();
+    let register = request(
+        "POST",
+        "/register",
+        HOST,
+        &[("Content-Type", "application/json")],
+        r#"{"redirect_uris":["https://oauth-redirect.googleusercontent.com/r/x"]}"#,
+    );
+    let refused = call(addr, register).await;
+    assert_eq!(refused.status, 403);
+    assert_eq!(refused.json()["error"], "invalid_client_metadata");
+    let wrong_method = call(addr, get("/register")).await;
+    assert_eq!(wrong_method.status, 405);
+    assert_eq!(wrong_method.header("allow"), Some("POST"));
+    assert_eq!(f.client_count(), clients_before);
     // Unauthenticated /mcp: 401 with resource_metadata, never 200.
     let (unauth, elapsed) = timed(addr, mcp_post(None, "tools/list", json!({}))).await;
     timings.push(("/mcp unauthenticated", elapsed));
@@ -616,16 +643,12 @@ async fn c10_no_admin_or_write_surface_and_no_cross_tier_credentials() {
         .contains("invalid_token"));
     // No owner, admin or listing routes exist.
     for path in [
-        "/",
-        "/admin",
-        "/clients",
-        "/approve",
-        "/pending",
-        "/register",
-        "/mcp/sse",
+        "/", "/admin", "/clients", "/approve", "/pending", "/mcp/sse",
     ] {
         assert_eq!(call(addr, get(path)).await.status, 404, "{path}");
     }
+    // /register exists only to refuse (D2 amendment): never a listing or write surface.
+    assert_eq!(call(addr, get("/register")).await.status, 405);
     // Cloud token at the loopback listener.
     let local_server = LocalMcpServer::start(
         f.archive.clone(),

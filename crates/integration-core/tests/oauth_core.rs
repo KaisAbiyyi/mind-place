@@ -217,7 +217,11 @@ fn metadata_is_exact_and_lists_none_only_while_a_public_client_exists() {
         serde_json::json!(["S256"])
     );
     assert_eq!(asm["response_types_supported"], serde_json::json!(["code"]));
-    assert!(asm.get("registration_endpoint").is_none());
+    // D2 amendment: advertised for the Gemini app, but the endpoint refuses.
+    assert_eq!(
+        asm["registration_endpoint"],
+        format!("https://{HOST}/register")
+    );
     assert_eq!(
         methods(&h),
         serde_json::json!(["client_secret_basic", "client_secret_post"])

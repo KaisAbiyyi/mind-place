@@ -781,9 +781,12 @@ impl OAuthCore {
         })
     }
 
-    /// RFC 8414 metadata, also served as `openid-configuration` (T2). No
-    /// `registration_endpoint` (D2). `none` is advertised only while at least
-    /// one enabled public-mode client is registered (T5).
+    /// RFC 8414 metadata, also served as `openid-configuration` (T2).
+    /// `registration_endpoint` is advertised only because the Gemini app
+    /// refuses metadata without one (MP-ADR-018 D2 amendment, 2026-12-06);
+    /// the endpoint always refuses, so Dynamic Client Registration stays off
+    /// and clients are still pre-registered by the owner. `none` is advertised
+    /// only while at least one enabled public-mode client is registered (T5).
     pub fn authorization_server_metadata(&self, state: &StateStore) -> Result<Value> {
         let any_public = registry::list(state)?
             .iter()
@@ -797,6 +800,7 @@ impl OAuthCore {
             "issuer": issuer,
             "authorization_endpoint": format!("{issuer}/authorize"),
             "token_endpoint": format!("{issuer}/token"),
+            "registration_endpoint": format!("{issuer}/register"),
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],

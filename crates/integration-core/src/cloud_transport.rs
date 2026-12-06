@@ -8,8 +8,10 @@
 //! Routes: the RFC 9728 / RFC 8414 / OIDC discovery documents, `GET
 //! /authorize` (creates a pending consent request and waits for the owner's
 //! local decision; no login form, no archive data), `POST /token`
-//! (form-encoded only) and `POST /mcp` (Streamable HTTP, JSON replies,
-//! `mcp::Tier::Cloud`). `GET /mcp` is `405`; nothing produces SSE.
+//! (form-encoded only), `POST /register` (always `403`: advertised for the
+//! Gemini app, Dynamic Client Registration stays off) and `POST /mcp`
+//! (Streamable HTTP, JSON replies, `mcp::Tier::Cloud`). `GET /mcp` is `405`;
+//! nothing produces SSE.
 //!
 //! Every request is checked against the runtime Funnel host name. Browser
 //! `Origin` is refused on `/mcp` and `/token`. Forwarding headers are never
@@ -189,6 +191,17 @@ fn text(status: u16, message: &str) -> Wire {
 
 fn oauth_error(status: u16, code: &str) -> Wire {
     json_response(status, &json!({ "error": code }))
+}
+
+/// RFC 7591 error for the always-refusing registration endpoint (D2).
+fn registration_refused() -> Wire {
+    json_response(
+        403,
+        &json!({
+            "error": "invalid_client_metadata",
+            "error_description": "Dynamic client registration is disabled. Add this app in Mind Place and enter its client ID and secret."
+        }),
+    )
 }
 
 fn rpc_error(status: u16, code: i32, message: &str) -> Wire {
@@ -432,6 +445,22 @@ async fn route(request: Request<Incoming>, ctx: Ctx) -> Wire {
                 return oauth_error(400, "invalid_request");
             }
             deadline(TOKEN_DEADLINE, token(&ctx, request)).await
+        }
+        // MP-ADR-018 D2 amendment: advertised so the Gemini app accepts the
+        // metadata, but Dynamic Client Registration stays off. Every request is
+        // refused without reading the body or touching the store.
+        "/register" => {
+            if method != Method::POST {
+                return with_header(empty(405), hyper::header::ALLOW, "POST");
+            }
+            if ctx
+                .oauth
+                .check_limit(LimitKey::Anonymous, Budget::Discovery)
+                != LimitDecision::Allowed
+            {
+                return empty(429);
+            }
+            registration_refused()
         }
         "/mcp" => {
             if method != Method::POST {
