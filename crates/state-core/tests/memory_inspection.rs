@@ -133,3 +133,134 @@ fn forgetting_blocks_history_listing_and_direct_lookup() {
         .unwrap()
         .is_none());
 }
+
+fn conversation(store: &StateStore, key: &str) -> String {
+    store
+        .register_source(&SourceDescriptor {
+            provider: "chatgpt",
+            source_namespace: "synthetic",
+            source_kind: "conversation",
+            key: SourceKey::External(key),
+        })
+        .unwrap()
+}
+
+#[test]
+fn ui2_bg02_resolves_visible_memory_to_its_conversations_only() {
+    let (_dir, db, first) = fixture();
+    let second = conversation(&db, "mp-ui2-bg02-second");
+    let document = db
+        .register_source(&SourceDescriptor {
+            provider: "documents",
+            source_namespace: "synthetic",
+            source_kind: "document",
+            key: SourceKey::External("notes/a.md"),
+        })
+        .unwrap();
+    db.create_evidenced_claim(
+        &MemoryClaim {
+            id: "claim:two-chats".into(),
+            statement: "Synthetic fact from two chats".into(),
+            asserted_by: "user".into(),
+            epistemic_origin: "explicit".into(),
+            status: "active".into(),
+        },
+        &[
+            ClaimEvidence {
+                source_ref: first.clone(),
+                evidence_kind: "support".into(),
+            },
+            ClaimEvidence {
+                source_ref: first.clone(),
+                evidence_kind: "observation".into(),
+            },
+            ClaimEvidence {
+                source_ref: second.clone(),
+                evidence_kind: "observation".into(),
+            },
+            ClaimEvidence {
+                source_ref: document,
+                evidence_kind: "support".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let chats = db.memory_evidence_conversations("claim:two-chats").unwrap();
+    let mut keys: Vec<_> = chats.iter().map(|c| c.conversation_id.as_str()).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["mp-ui2-bg02-second", "mp5d-scenario"],
+        "one row per chat; documents are not chats"
+    );
+    assert!(chats.iter().all(|c| c.provider == "chatgpt"));
+}
+
+#[test]
+fn ui2_bg02_unknown_malformed_and_forgotten_claims_all_answer_empty() {
+    let (_dir, db, source) = fixture();
+    assert!(db
+        .memory_evidence_conversations("claim:none")
+        .unwrap()
+        .is_empty());
+    assert!(db.memory_evidence_conversations("").unwrap().is_empty());
+    assert!(db
+        .memory_evidence_conversations("src:v1:../../x")
+        .unwrap()
+        .is_empty());
+    db.issue_client(
+        "client:v1:admin",
+        "Synthetic owner",
+        &"b".repeat(64),
+        &[ClientCapability::Admin],
+    )
+    .unwrap();
+    add(&db, "claim:forget-me", "Synthetic forgotten fact", &source);
+    assert_eq!(
+        db.memory_evidence_conversations("claim:forget-me")
+            .unwrap()
+            .len(),
+        1
+    );
+    db.apply_memory_write(
+        &"b".repeat(64),
+        "mp-ui2-bg02-forget-0001",
+        &MemoryWrite::Forget {
+            claim_id: "claim:forget-me",
+            reason: "Owner requested forget",
+        },
+    )
+    .unwrap();
+    assert!(db
+        .memory_evidence_conversations("claim:forget-me")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn ui2_bg02_output_is_bounded() {
+    let (_dir, db, _source) = fixture();
+    let evidence: Vec<ClaimEvidence> = (0..(mind_place_state::MAX_EVIDENCE_CONVERSATIONS + 5))
+        .map(|i| ClaimEvidence {
+            source_ref: conversation(&db, &format!("mp-ui2-bg02-many-{i:02}")),
+            evidence_kind: "support".into(),
+        })
+        .collect();
+    db.create_evidenced_claim(
+        &MemoryClaim {
+            id: "claim:many".into(),
+            statement: "Synthetic fact from many chats".into(),
+            asserted_by: "user".into(),
+            epistemic_origin: "explicit".into(),
+            status: "active".into(),
+        },
+        &evidence,
+    )
+    .unwrap();
+    assert_eq!(
+        db.memory_evidence_conversations("claim:many")
+            .unwrap()
+            .len(),
+        mind_place_state::MAX_EVIDENCE_CONVERSATIONS
+    );
+}

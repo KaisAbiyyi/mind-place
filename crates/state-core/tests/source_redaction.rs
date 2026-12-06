@@ -300,3 +300,47 @@ fn redacted_relation_source_does_not_break_global_inspection_or_leak_hidden_neig
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn ui2_bg02_redacted_chat_is_indistinguishable_from_an_unknown_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_state(temp.path().join("state.sqlite3"));
+    let owner = "a".repeat(64);
+    db.issue_client("client:v1:owner", "Owner", &owner, &[Cap::Admin])
+        .unwrap();
+    let hidden = source(&db, "bg02-hidden-conversation");
+    let kept = source(&db, "bg02-kept-conversation");
+    db.create_evidenced_claim(
+        &claim("claim:bg02", "Synthetic fact from two chats"),
+        &[
+            ClaimEvidence {
+                source_ref: hidden.clone(),
+                evidence_kind: "support".into(),
+            },
+            ClaimEvidence {
+                source_ref: kept.clone(),
+                evidence_kind: "support".into(),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        db.memory_evidence_conversations("claim:bg02")
+            .unwrap()
+            .len(),
+        2
+    );
+    db.redact_source(&owner, &hidden, "Owner redaction")
+        .unwrap();
+    let after = db.memory_evidence_conversations("claim:bg02").unwrap();
+    assert!(after
+        .iter()
+        .all(|c| c.conversation_id != "bg02-hidden-conversation"));
+    // Whether the claim stays visible or not, the redacted chat never appears,
+    // and an unknown claim answers the same way an all-redacted one would.
+    assert!(after.len() <= 1);
+    assert!(db
+        .memory_evidence_conversations("claim:bg02-unknown")
+        .unwrap()
+        .is_empty());
+}

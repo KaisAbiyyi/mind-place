@@ -1690,6 +1690,82 @@ impl VaultCaptureStore {
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+
+    /// MP-UI2-BG-02: the archive chats behind a memory the owner can see.
+    /// Read-only and bounded (see `StateStore::memory_evidence_conversations`).
+    /// A chat that is redacted, superseded by an import, not in this vault or
+    /// recorded under a foreign namespace is left out, exactly like an unknown
+    /// one. Returns catalogue metadata only: no messages and no excerpt.
+    pub fn memory_evidence_chats(&self, claim_id: &str) -> Result<Vec<MemoryEvidenceChat>> {
+        crate::vault_import::refuse_reentrant_call()?;
+        let _privacy = VaultWriterFence::privacy_reader(&self.root)
+            .map_err(|_| IndexError::InvalidEvidence)?;
+        let authority = self.open_state_store()?;
+        let wanted = authority.memory_evidence_conversations(claim_id)?;
+        let _writer =
+            VaultWriterFence::writer(&self.root).map_err(|_| IndexError::InvalidEvidence)?;
+        let db = self.connection()?;
+        let mut chats = Vec::with_capacity(wanted.len());
+        for entry in wanted {
+            if crate::namespace_for_provider(&entry.provider)
+                != Some(entry.source_namespace.as_str())
+            {
+                continue;
+            }
+            if self.capture_redacted(&authority, &entry.provider, &entry.conversation_id)? {
+                continue;
+            }
+            let id = archive_id(&entry.provider, &entry.conversation_id);
+            let row = db
+                .query_row(
+                    "SELECT c.provider,c.title,c.captured_at,c.message_count
+                     FROM vault_captures c
+                     JOIN vault_current_snapshots current
+                       ON current.archive_id=c.archive_id
+                      AND current.snapshot_id=c.snapshot_id
+                     WHERE c.archive_id=?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM import_superseded s WHERE s.archive_id=c.archive_id)",
+                    [&id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((provider, title, captured_at, message_count)) = row else {
+                continue;
+            };
+            chats.push(MemoryEvidenceChat {
+                id,
+                provider,
+                title,
+                captured_at,
+                message_count: message_count.max(0) as usize,
+                evidence_kind: entry.evidence_kind,
+            });
+        }
+        self.gate
+            .validate_lease(self.lease)
+            .map_err(|_| IndexError::Revoked)?;
+        Ok(chats)
+    }
+}
+
+/// One chat behind a memory (MP-UI2-BG-02). `id` is the archive ID the
+/// Archive page already opens; nothing else identifies the source.
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct MemoryEvidenceChat {
+    pub id: String,
+    pub provider: String,
+    pub title: String,
+    pub captured_at: String,
+    pub message_count: usize,
+    pub evidence_kind: String,
 }
 
 #[cfg(test)]
@@ -2249,6 +2325,77 @@ mod privacy_capture_race_tests {
             .unwrap();
         assert!(archive.read(&imported.id, None).is_err());
         assert!(archive.save_internal(generic, true).is_err());
+    }
+
+    #[test]
+    fn ui2_bg02_memory_resolves_to_its_visible_chat_and_hides_it_after_redaction() {
+        let (_home, _gate, _lease, _manifest, _recovery, archive, admin, source) = fixture();
+        let saved = archive
+            .save(synthetic_capture("Synthetic chat behind a memory"))
+            .unwrap();
+        let state = archive.open_state_store().unwrap();
+        let foreign = state
+            .register_source(&SourceDescriptor {
+                provider: "chatgpt",
+                source_namespace: "not-the-archive",
+                source_kind: "conversation",
+                key: SourceKey::External("123e4567-e89b-12d3-a456-426614174099"),
+            })
+            .unwrap();
+        state
+            .create_evidenced_claim(
+                &mind_place_state::MemoryClaim {
+                    id: "claim:bg02".into(),
+                    statement: "Synthetic remembered fact".into(),
+                    asserted_by: "user".into(),
+                    epistemic_origin: "explicit".into(),
+                    status: "active".into(),
+                },
+                &[
+                    mind_place_state::ClaimEvidence {
+                        source_ref: source.clone(),
+                        evidence_kind: "support".into(),
+                    },
+                    mind_place_state::ClaimEvidence {
+                        source_ref: foreign,
+                        evidence_kind: "support".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let chats = archive.memory_evidence_chats("claim:bg02").unwrap();
+        assert_eq!(
+            chats.len(),
+            1,
+            "a foreign namespace never maps onto an archive chat"
+        );
+        assert_eq!(chats[0].id, saved.id);
+        assert_eq!(chats[0].title, "Synthetic chat behind a memory");
+        assert_eq!(chats[0].message_count, 1);
+        let json = serde_json::to_string(&chats).unwrap();
+        assert!(
+            !json.contains("src:v1:"),
+            "no source identifiers in the answer"
+        );
+        assert!(
+            !json.contains("synthetic privacy fence evidence"),
+            "no message text"
+        );
+        assert!(archive
+            .memory_evidence_chats("claim:unknown")
+            .unwrap()
+            .is_empty());
+
+        state
+            .redact_source(&admin, &source, "Synthetic owner redaction")
+            .unwrap();
+        assert!(
+            archive
+                .memory_evidence_chats("claim:bg02")
+                .unwrap()
+                .is_empty(),
+            "a redacted chat answers like an unknown one"
+        );
     }
 
     #[test]
