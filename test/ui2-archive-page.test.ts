@@ -708,7 +708,10 @@ test("Info aside: keyboard, focus trap, Escape and focus return", async () => {
   const text = aside.textContent ?? "";
   for (const group of ["Source", "Saved copies", "Completeness", "Technical details"]) assert.match(text, new RegExp(group, "i"));
   assert.match(text, /Saved by you, from the browser/);
-  assert.ok(text.includes("chatgpt.com"), "the source site is named");
+  const sourceLink = aside.querySelector<HTMLAnchorElement>("a[href]");
+  assert.ok(sourceLink, "the source page is linked");
+  assert.equal(sourceLink.textContent, "chatgpt.com", "the link names only the host");
+  assert.equal(new URL(sourceLink.href).hostname, "chatgpt.com");
   const tech = aside.querySelector<HTMLDetailsElement>("[data-ui2-technical-details]")!;
   assert.equal(tech.open, false, "Technical details start collapsed");
 
