@@ -109,7 +109,7 @@ npm run dev
 
 Kontrol remote gateway hanya ada di antarmuka baru.
 
-> **Pembaruan MP-UI2-12 (soft cutover).** Pada build yang sudah memuat MP-UI2-12, antarmuka baru menjadi **bawaan**: tidak perlu lagi mengaktifkan apa pun lewat DevTools atau `localStorage`. Bug muat ulang juga sudah diperbaiki: menekan **Ctrl+R** saat app terbuka kuncinya sekarang mengunci app dengan aman lalu menampilkan layar kunci, dan PIN yang benar diterima seperti biasa. Antarmuka lama masih bisa dibuka sementara lewat **"Buka antarmuka lama"** selama masa kualifikasi owner.
+> **Pembaruan MP-UI2-12 (soft cutover).** Pada build yang sudah memuat MP-UI2-12, antarmuka baru menjadi **bawaan**: tidak perlu lagi mengaktifkan apa pun lewat DevTools atau `localStorage`. Bug muat ulang juga sudah diperbaiki: menekan **Ctrl+R** saat app terbuka kuncinya sekarang mengunci app dengan aman lalu menampilkan layar kunci, dan PIN yang benar diterima seperti biasa. Sejak *hard cutover* MP-UI2-12, antarmuka lama sudah dihapus: antarmuka baru adalah satu-satunya antarmuka.
 >
 > Langkah di bawah ini **hanya** berlaku kalau kamu menguji SHA lama yang **belum** memuat MP-UI2-12.
 

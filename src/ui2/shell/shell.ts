@@ -12,7 +12,6 @@ import { createUi2GlobalSearch } from "../search/global-search.js";
 
 export interface Ui2ShellOptions {
   onLock(): void | Promise<void>;
-  onSwitchClassic?(): void;
   i18n?: Ui2I18nController;
   /** Pages that replace the "not ready" placeholder for a destination's root path. */
   pages?: Ui2PageMap;
@@ -382,9 +381,6 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       const placeholder = createUi2EmptyState(doc, {
         icon: "info", title: route.recognized ? i18n.t("shell.previewTitle") : i18n.t("shell.invalidTitle"),
         body: route.recognized ? i18n.t("shell.previewBody") : i18n.t("shell.invalidBody"),
-        ...(options.onSwitchClassic
-          ? { actionLabel: i18n.t("shell.openClassic"), onAction: options.onSwitchClassic }
-          : {}),
       });
       placeholder.classList.add("ui2-shell-placeholder");
       main.append(header, placeholder);
