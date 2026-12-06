@@ -747,6 +747,46 @@ button.ui2-list-row:hover {
   display: none;
 }
 
+/* Floating toast: the guide's placement (fixed, bottom centre, pill), above
+   page content and dialogs. Used for notices that must be seen from any page. */
+.ui2-toast-floating {
+  position: fixed;
+  left: 50%;
+  bottom: max(var(--s5), env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 90;
+  max-width: calc(100% - var(--s6));
+  padding: var(--s3) var(--s5);
+  border-radius: var(--r-pill);
+  font: inherit;
+  font-size: var(--t-sm);
+  font-weight: var(--w-medium);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ui2-toast-floating[hidden] {
+  display: none;
+}
+
+.ui2-toast-action {
+  font-weight: var(--w-semibold);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+}
+
+.ui2-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Disclosure & Hidden Technical Details */
 .ui2-disclosure {
   border: var(--hairline) solid var(--line);
