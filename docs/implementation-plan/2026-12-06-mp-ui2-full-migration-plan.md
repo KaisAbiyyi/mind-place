@@ -16,14 +16,14 @@
 
 | Destination / Layer | WP ID | Status on `integration/r1-curation` | Remaining Work / Blocker |
 | --- | --- | --- | --- |
-| Foundation (i18n, ui-kit, shell) | `MP-UI2-00..04` | Done (PR #253 fixed sidebar & sign-in toast **merged**) | Resolve 4 minor PR #253 review items in Phase 0; fix `Ctrl+R` reload-while-unlocked bug before cutover |
+| Foundation (i18n, ui-kit, shell) | `MP-UI2-00..04` | Done (PR #253 fixed sidebar & sign-in toast **merged**; PR #253 review polish merged in #256; `Ctrl+R` reload-while-unlocked fix merged in #262) | — |
 | `/connections` | `MP-UI2-09`, `WP08` | Done (PR #252 Gemini `/register` **merged**) | Gate L Gemini re-test deferred until after cutover |
-| `/constellation` | `MP-R1-WP07` (`UI2-07`) | Done (map, list, review staged, aside) | Wire `G2` ("Chats behind this") and Settings map display name (`MAPNAMES`) |
-| `/archive` | `MP-UI2-06` | Draft PR #215 (targets `main`, Import disabled) | Rebase/retarget to `integration/r1-curation` + wire `G6` native import picker & 3-step Import dialog |
-| `/memory` | `MP-UI2-05` | Pending (classic: `memory-inspector.ts`, `memory-entity-lenses.ts`) | Needs `G2` (`MP-UI2-BG-02`) for "Chats behind this" |
-| `/sources` | `MP-UI2-08` | Pending (classic: `files-vault-workspace.ts`, `document-roots.ts`) | Needs `G3` (`MP-UI2-BG-03`) native folder/file picker |
-| `/settings` | `MP-UI2-10` | Pending (classic: `settings-workspace.ts`, `health-workspace.ts`) | No backend blocker (PIN, backup/restore, diagnostics commands already exist) |
-| `/home` & `Ctrl+K` Search | `MP-UI2-11` | Pending (classic: `onboarding-workspace.ts`, `search-workspace.ts`) | Depends on Phases 1–2 so deep-links target live UI2 pages |
+| `/constellation` | `MP-R1-WP07` (`UI2-07`) | Done (map, list, review staged, aside; `G2` "Chats behind this" merged in #257; Settings map display name in UI2 Settings) | — |
+| `/archive` | `MP-UI2-06` | Done (merged in #261, superseding #215; 3-step Import dialog on the `G6` native picker `pick_import_source`) | — |
+| `/memory` | `MP-UI2-05` | Done (merged in #257; "Chats behind this" on `G2`) | — |
+| `/sources` | `MP-UI2-08` | Done (merged in #261; add folder/file on the `G3` native picker `pick_document_source`, from #255) | — |
+| `/settings` | `MP-UI2-10` | Done (merged in #261) | — |
+| `/home` & `Ctrl+K` Search | `MP-UI2-11` | Done (merged in #261; Home carries the setup checklist) | — |
 | Cutover & Classic Removal | `MP-UI2-12` | Hard Cutover in Draft PR (soft cutover merged in `3ec310dc`; classic UI, feature flag and "Open classic interface" removed; UI2 is the only interface) | Full visual, a11y, parity, and owner qualification gate |
 
 ---

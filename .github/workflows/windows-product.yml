@@ -129,6 +129,9 @@ jobs:
     - name: Typecheck
       run: npm run typecheck
       if: steps.slot.outputs.native == 'true'
+    - name: Visual Settings scroll and footer regression
+      run: node scripts/verify-settings-render.mjs
+      if: steps.slot.outputs.native == 'true'
     - name: Qualify bundled SQLite runtime
       run: cargo test -p mind-place-state bundled_sqlite_version_is_supported -- --nocapture
       if: steps.slot.outputs.native == 'true'

@@ -119,8 +119,13 @@ test("cold unlock loads the native library before starting derived indexing, onc
     await delay(10);
     assert.equal(commands.filter(command => command === "refresh_archive_index").length, 1);
     assert.ok(commands.indexOf("list_conversations") < commands.indexOf("refresh_archive_index"));
-    root.querySelector<HTMLAnchorElement>('[data-ui2-nav="archive"], a[href="#/archive"]')?.click();
+    const archive = root.querySelector<HTMLButtonElement>('[data-ui2-route="/archive"]');
+    assert.ok(archive, "the Archive destination is reachable from the shell");
+    const listsBefore = commands.filter(command => command === "list_conversations").length;
+    archive.click();
     await delay(20);
+    assert.ok(commands.filter(command => command === "list_conversations").length > listsBefore,
+      "Archive reads the library again, so the once-per-epoch rule is really exercised");
     assert.equal(commands.filter(command => command === "refresh_archive_index").length, 1,
       "later library reads never start a second refresh");
   } finally { dom.window.close(); }
