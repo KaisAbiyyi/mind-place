@@ -23,6 +23,11 @@ export interface Ui2SignInToastHandle {
   repaint(): void;
   /** One status check now (tests and the first paint use this). */
   refresh(): Promise<void>;
+  /**
+   * While on Connections the page shows waiting sign-ins itself and polls on
+   * its own, so the toast hides and stops asking; leaving resumes it.
+   */
+  setSuppressed(suppressed: boolean): void;
   destroy(): void;
 }
 
@@ -47,9 +52,12 @@ export function createUi2SignInToast(options: Ui2SignInToastOptions): Ui2SignInT
   el.dataset.ui2Toast = "sign-in";
   el.hidden = true;
   const text = doc.createElement("span");
+  // Explicit separator so the text reads "... allow it · Review", not "allow itReview".
+  const separator = doc.createElement("span");
+  separator.setAttribute("aria-hidden", "true");
   const action = doc.createElement("span");
   action.className = "ui2-toast-action";
-  el.append(createUi2Icon(doc, "info", 16), text, action);
+  el.append(createUi2Icon(doc, "info", 16), text, separator, action);
   el.addEventListener("click", () => options.onReview());
 
   // A separate live region keeps the announcement polite without making the
@@ -63,6 +71,17 @@ export function createUi2SignInToast(options: Ui2SignInToastOptions): Ui2SignInT
   let alive = true;
   let inFlight = false;
   let timer: number | undefined;
+  let suppressed = false;
+  const intervalMs = options.intervalMs ?? UI2_SIGN_IN_WATCH_MS;
+
+  function startTimer(): void {
+    if (win && timer === undefined) timer = win.setInterval(() => void refresh(), intervalMs);
+  }
+
+  function stopTimer(): void {
+    if (timer !== undefined) win?.clearInterval(timer);
+    timer = undefined;
+  }
 
   function message(): string {
     return waiting.count === 1 && waiting.app
@@ -71,14 +90,16 @@ export function createUi2SignInToast(options: Ui2SignInToastOptions): Ui2SignInT
   }
 
   function repaint(): void {
-    el.hidden = waiting.count === 0;
+    el.hidden = suppressed || waiting.count === 0;
     if (waiting.count === 0) {
       text.textContent = "";
+      separator.textContent = "";
       action.textContent = "";
       el.removeAttribute("aria-label");
       return;
     }
     text.textContent = message();
+    separator.textContent = " · ";
     action.textContent = i18n.t("conn.remote.review");
     el.setAttribute("aria-label", message() + ". " + i18n.t("conn.remote.bannerV"));
   }
@@ -88,11 +109,11 @@ export function createUi2SignInToast(options: Ui2SignInToastOptions): Ui2SignInT
     waiting = next;
     if (!changed) return;
     repaint();
-    live.textContent = next.count > 0 ? message() : "";
+    live.textContent = next.count > 0 && !suppressed ? message() : "";
   }
 
   async function refresh(): Promise<void> {
-    if (!alive || inFlight) return;
+    if (!alive || inFlight || suppressed) return;
     inFlight = true;
     try {
       const status = await invoke<{ running?: unknown; waiting?: unknown } | null>("get_cloud_gateway_status");
@@ -112,7 +133,7 @@ export function createUi2SignInToast(options: Ui2SignInToastOptions): Ui2SignInT
     }
   }
 
-  if (win) timer = win.setInterval(() => void refresh(), options.intervalMs ?? UI2_SIGN_IN_WATCH_MS);
+  startTimer();
   void refresh();
 
   return {
@@ -120,10 +141,22 @@ export function createUi2SignInToast(options: Ui2SignInToastOptions): Ui2SignInT
     live,
     repaint,
     refresh,
+    setSuppressed(next: boolean) {
+      if (!alive || next === suppressed) return;
+      suppressed = next;
+      if (suppressed) {
+        stopTimer();
+        live.textContent = "";
+        repaint();
+        return;
+      }
+      repaint();
+      startTimer();
+      void refresh();
+    },
     destroy() {
       alive = false;
-      if (timer !== undefined) win?.clearInterval(timer);
-      timer = undefined;
+      stopTimer();
       waiting = { count: 0, app: null };
       el.remove();
       live.remove();

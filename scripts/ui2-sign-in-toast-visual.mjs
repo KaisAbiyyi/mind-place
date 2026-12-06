@@ -94,6 +94,7 @@ async function main() {
               topbarTop: Math.round(topbar.top),
               toastInView: toast.top >= 0 && toast.bottom <= window.innerHeight && toast.left >= 0 && toast.right <= window.innerWidth,
               toastText: document.querySelector('[data-ui2-toast="sign-in"]').textContent,
+              toastBorder: getComputedStyle(document.querySelector('[data-ui2-toast="sign-in"]')).borderTopWidth,
               overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
             };
           });
@@ -105,13 +106,15 @@ async function main() {
           assert.equal(audit.topbarTop, 0, `top bar stays put ${tag}`);
           assert.equal(audit.toastInView, true, `toast visible without scrolling back ${tag}`);
           assert.equal(audit.overflowPx, 0, `horizontal overflow ${tag}`);
-          assert.match(audit.toastText, locale === "id" ? /Work Gemini menunggu izinmu.*Tinjau/ : /Work Gemini is waiting for you to allow it.*Review/);
+          assert.equal(audit.toastText, locale === "id" ? "Work Gemini menunggu izinmu · Tinjau" : "Work Gemini is waiting for you to allow it · Review");
+          assert.equal(audit.toastBorder, "0px", `no native button border ${tag}`);
           const filename = `toast-${theme}-${locale}-${viewport.name}.png`;
           await page.screenshot({ path: path.join(outDir, filename) });
           results.push({ filename, theme, locale, viewport: viewport.name, audit });
           if (theme === "light" && locale === "en" && viewport.name === "wide") {
             await page.locator('[data-ui2-toast="sign-in"]').click();
             assert.equal(await page.evaluate(() => location.hash), "#ui2=%2Fconnections", "toast opens Connections");
+            assert.equal(await page.locator('[data-ui2-toast="sign-in"]').isHidden(), true, "toast hides on Connections");
           }
           await ctx.close();
         }
