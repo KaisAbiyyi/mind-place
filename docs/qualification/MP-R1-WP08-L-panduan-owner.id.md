@@ -101,7 +101,7 @@ npm run dev
 > **Kompilasi pertama juga bagian dari uji.** Bagian desktop gateway (`src-tauri`) belum pernah dikompilasi oleh agen maupun CI Draft. Kalau `npm run dev` gagal dikompilasi, hentikan di sini. Tulis `FAIL` di bagian "Kompilasi" pada template, lalu salin **hanya** baris `error[E....]` beserta nama berkas dan nomor barisnya (tanpa path pribadi). Itu dikirim ke unit perbaikan cloud.
 
 - [ ] App terbuka dalam keadaan terkunci. Buat vault baru dengan **PIN uji** yang kamu ketik sendiri (bukan PIN arsip aslimu).
-- [ ] Masukkan **satu obrolan uji** ke arsip sementara ini dengan cara yang biasa kamu pakai (misalnya Arsip > Impor dari ekspor kecil yang kamu buat khusus untuk uji). Obrolan itu hanya berisi frasa uji buatanmu, misalnya `kata uji wp08: jeruk-biru-42`. **Jangan memakai obrolan asli.**
+- [ ] Masukkan **satu obrolan uji** ke arsip sementara ini dengan cara yang biasa kamu pakai (pada SHA ini belum ada layar impor arsip di antarmuka baru; pakai ekspor ChatGPT kecil buatanmu sendiri lewat cara impor yang sudah kamu kenal, atau minta agen menyiapkannya). Obrolan itu hanya berisi frasa uji buatanmu, misalnya `kata uji wp08: jeruk-biru-42`. **Jangan memakai obrolan asli.**
 
 ---
 
@@ -109,7 +109,7 @@ npm run dev
 
 Kontrol remote gateway hanya ada di antarmuka baru (pratinjau).
 
-- [ ] Kalau app masih memakai antarmuka lama, buka DevTools (klik kanan > *Inspect*, hanya ada di build `npm run dev`). Di tab *Console*, jalankan baris berikut, lalu muat ulang (Ctrl+R) dan buka kunci lagi:
+- [ ] Kalau app masih memakai antarmuka lama, buka DevTools (klik kanan > *Inspect*, hanya ada di build `npm run dev`). Di tab *Console*, jalankan baris berikut, lalu tekan **Kunci** dan buka kunci lagi. **Jangan** muat ulang (Ctrl+R): halaman yang dimuat ulang saat app masih terbuka kuncinya akan menolak PIN yang benar ("Mind Place could not unlock"). Kalau itu terjadi, tutup app sepenuhnya lalu jalankan lagi. Untuk mengetik di Console, ketik dulu `allow pasting` kalau Chrome DevTools memblokir tempel:
 
 ```text
 localStorage.setItem("mind_place.ui2.shell.preview", "enabled")
@@ -200,6 +200,7 @@ Kerjakan berurutan. **Catat fakta teknis (C) sebelum mencabut akses (E)**, karen
 Sama seperti Langkah 6, dengan perbedaan berikut:
 
 - [ ] Di "Tambah aplikasi web", pilih **Gemini**.
+- [ ] **Catatan (2026-12-06):** di run L pertama, Gemini berhenti di "Verify the URL and try again" karena metadata tidak punya `registration_endpoint`. Sejak SHA dengan amandemen D2, metadata menampilkan `registration_endpoint` yang **selalu menolak**. Isi tetap Client ID dan Client secret di *Additional settings*. Kalau Gemini masih menolak URL, catat pesan persisnya sebagai bukti risiko (a).
 - [ ] Di pengaturan konektor MCP aplikasi Gemini, pilih opsi **Pre-registered** (client ID dan secret statis), lalu isi alamat server, ID aplikasi, dan rahasia. Kalau aplikasi Gemini **hanya** menawarkan pendaftaran otomatis (DCR) dan tidak bisa memakai client ID statis, hentikan sel ini dan catat `PROVIDER_BLOCKED` dengan bukti berupa nama opsi yang tersedia, tanpa data akun (risiko (a)). Fallback DCR hanya dibangun jika owner menyetujuinya setelah uji ini.
 - [ ] **Risiko (b): penting.** Setelah kamu menekan **Izinkan**, buka fakta teknis. Kalau "kembali mengambil kuncinya" tetap **Tidak**, berarti aplikasi Gemini berhenti setelah callback dan tidak pernah memanggil `/token`. Catat `PROVIDER_BLOCKED` dengan bukti ini. **Jangan** mencari jalan pintas. Kalau `/token` **Ya** tetapi "permintaan kuncinya ditolak" juga **Ya**, itu bukan risiko (b) melainkan risiko (f) (rahasia atau cara ditolak).
 - [ ] **Risiko (d):** catat alamat kembali yang dipakai Gemini persis seperti tampil. Setelah itu implementasi akan mengusulkan penyempitan aturan `/r/*` ke alamat tersebut. Keputusannya ada di owner.
