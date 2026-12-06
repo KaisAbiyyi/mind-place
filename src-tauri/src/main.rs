@@ -494,6 +494,22 @@ async fn resolve_memory_evidence_chats(
     }
 }
 
+/// MP-UI2-05: the archive chats behind one Constellation node (same rules as
+/// `resolve_memory_evidence_chats`). Desktop owner command, not in MCP.
+#[tauri::command]
+async fn resolve_curated_node_chats(
+    state: State<'_, AppState>,
+    node_key: String,
+) -> Result<Vec<MemoryEvidenceChat>, String> {
+    if node_key.len() > 256 {
+        return Ok(Vec::new());
+    }
+    match vaulted_blocking(&state, move |vault| vault.curated_node_chats(&node_key)).await? {
+        Some(chats) => Ok(chats),
+        None => Err("MP_PRIVACY_REQUIRES_VAULT:This needs the encrypted vault".into()),
+    }
+}
+
 #[tauri::command]
 async fn refresh_archive_index(state: State<'_, AppState>) -> Result<IndexStats, String> {
     let vault = owner_vault(&state);
@@ -1839,6 +1855,7 @@ fn main() {
             list_memory_inspection,
             get_memory_inspection,
             resolve_memory_evidence_chats,
+            resolve_curated_node_chats,
             list_snapshots,
             export_markdown,
             get_asset,

@@ -88,6 +88,8 @@ interface RigOptions {
   goneNode?: boolean;
   decision?: "ok" | "fail";
   locale?: "en" | "id";
+  /** MP-UI2-05: answer for resolve_curated_node_chats (an Error is thrown). */
+  nodeChats?: unknown;
 }
 
 function rig(options: RigOptions = {}) {
@@ -117,6 +119,9 @@ function rig(options: RigOptions = {}) {
       case "reject_staged_generation":
         if (options.decision === "fail") throw new Error("MP_X");
         return (command === "publish_staged_generation" ? { items_applied: 6 } : undefined) as T;
+      case "resolve_curated_node_chats":
+        if (options.nodeChats === undefined || options.nodeChats instanceof Error) throw options.nodeChats ?? new Error("MP_PRIVACY_REQUIRES_VAULT");
+        return options.nodeChats as T;
       default:
         throw new Error(`unexpected ${command}`);
     }
@@ -522,3 +527,37 @@ test("the shell mounts the Constellation page for its destination and nothing el
 
 void SRC;
 void HASH;
+
+test("MP-UI2-05: the aside lists the chats behind an item, without any identifier, and hides the section when there are none", async () => {
+  const ARCHIVE_ID = `archive:v1:${"d".repeat(64)}`;
+  const r = rig({
+    nodeChats: [
+      { id: ARCHIVE_ID, provider: "chatgpt", title: "Capture host: Rust or Go?", captured_at: "2026-11-09T10:00:00Z", message_count: 12, evidence_kind: "cited" },
+      { id: "bad" }, // malformed rows are dropped, never guessed
+    ],
+  });
+  await r.settle();
+  r.nodeButton("Port to Rust")!.dispatchEvent(new r.dom.window.MouseEvent("click", { bubbles: true }));
+  await r.settle();
+  assert.ok(r.calls.some((c) => c.command === "resolve_curated_node_chats" && c.args.nodeKey === "sibambo/decision/rust-port"));
+  const aside = r.page.element.querySelector<HTMLElement>(".ui2-constellation-aside")!;
+  const section = aside.querySelector<HTMLElement>('[data-ui2-evidence="chats"]')!;
+  assert.ok(section, "the section is shown");
+  assert.match(section.textContent ?? "", /Chats behind this.*1 chat/s);
+  assert.match(section.textContent ?? "", /Capture host: Rust or Go\?.*ChatGPT · saved .*12 messages/s);
+  assert.equal(section.querySelectorAll(".ui2-list-row").length, 1);
+  assert.doesNotMatch(r.doc.body.innerHTML, /archive:v1:|src:v1:|cited/);
+  r.page.destroy();
+
+  for (const nodeChats of [[], new Error("MP_PRIVACY_REQUIRES_VAULT"), undefined, { not: "a list" }]) {
+    const empty = rig({ nodeChats });
+    await empty.settle();
+    empty.nodeButton("Port to Rust")!.dispatchEvent(new empty.dom.window.MouseEvent("click", { bubbles: true }));
+    await empty.settle();
+    const emptyAside = empty.page.element.querySelector<HTMLElement>(".ui2-constellation-aside")!;
+    assert.match(emptyAside.textContent ?? "", /Port to Rust/);
+    assert.equal(emptyAside.querySelector('[data-ui2-evidence="chats"]'), null, "nothing is guessed");
+    assert.doesNotMatch(emptyAside.textContent ?? "", /Chats behind this/);
+    empty.page.destroy();
+  }
+});

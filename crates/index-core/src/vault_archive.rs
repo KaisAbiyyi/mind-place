@@ -1697,11 +1697,30 @@ impl VaultCaptureStore {
     /// recorded under a foreign namespace is left out, exactly like an unknown
     /// one. Returns catalogue metadata only: no messages and no excerpt.
     pub fn memory_evidence_chats(&self, claim_id: &str) -> Result<Vec<MemoryEvidenceChat>> {
+        self.evidence_chats(|authority| authority.memory_evidence_conversations(claim_id))
+    }
+
+    /// MP-UI2-05: the archive chats behind one accepted Constellation node,
+    /// with the same rules as `memory_evidence_chats` (see
+    /// `StateStore::curated_node_evidence_conversations`).
+    pub fn curated_node_chats(&self, node_key: &str) -> Result<Vec<MemoryEvidenceChat>> {
+        self.evidence_chats(|authority| authority.curated_node_evidence_conversations(node_key))
+    }
+
+    fn evidence_chats(
+        &self,
+        resolve: impl FnOnce(
+            &mind_place_state::StateStore,
+        ) -> std::result::Result<
+            Vec<mind_place_state::MemoryEvidenceConversation>,
+            mind_place_state::StateError,
+        >,
+    ) -> Result<Vec<MemoryEvidenceChat>> {
         crate::vault_import::refuse_reentrant_call()?;
         let _privacy = VaultWriterFence::privacy_reader(&self.root)
             .map_err(|_| IndexError::InvalidEvidence)?;
         let authority = self.open_state_store()?;
-        let wanted = authority.memory_evidence_conversations(claim_id)?;
+        let wanted = resolve(&authority)?;
         let _writer =
             VaultWriterFence::writer(&self.root).map_err(|_| IndexError::InvalidEvidence)?;
         let db = self.connection()?;
@@ -2392,6 +2411,92 @@ mod privacy_capture_race_tests {
         assert!(
             archive
                 .memory_evidence_chats("claim:bg02")
+                .unwrap()
+                .is_empty(),
+            "a redacted chat answers like an unknown one"
+        );
+    }
+
+    #[test]
+    fn ui2_05_constellation_node_resolves_to_its_visible_chat_and_hides_it_after_redaction() {
+        use mind_place_state::{
+            AssertionSource, CnfRecord, CuratedNodeKind, CurationProfile, EvidenceSpan,
+            NewCurationGeneration, NewTopic,
+        };
+        let (_home, _gate, _lease, _manifest, _recovery, archive, admin, source) = fixture();
+        let saved = archive
+            .save(synthetic_capture("Synthetic chat behind a node"))
+            .unwrap();
+        let state = archive.open_state_store().unwrap();
+        state
+            .create_topic(&NewTopic {
+                id: "topic:ui205",
+                slug: "ui205",
+                name: "Synthetic topic",
+                parent_topic_id: None,
+                is_project: false,
+                work_status: None,
+                description: None,
+            })
+            .unwrap();
+        state
+            .create_staged_generation(&NewCurationGeneration {
+                id: "gen:ui205",
+                topic_id: "topic:ui205",
+                run_id: "run:ui205",
+                profile: CurationProfile::Detailed,
+                asserted_by: AssertionSource::Model,
+                model_id: Some("synthetic-model"),
+                base_generation_id: None,
+            })
+            .unwrap();
+        state
+            .append_staged_ops(
+                "gen:ui205",
+                "shard-00",
+                &[CnfRecord::Upsert {
+                    key: "ui205/fact/synthetic".into(),
+                    kind: CuratedNodeKind::Fact,
+                    title: "Synthetic node".into(),
+                    summary: "About a synthetic node".into(),
+                    body: None,
+                    attrs: Default::default(),
+                    aliases: vec![],
+                    evidence: vec![EvidenceSpan {
+                        src: source.clone(),
+                        msg: 1,
+                        span: [0, 12],
+                        sha: format!("b3:{}", "c".repeat(64)),
+                        quote: None,
+                    }],
+                    confidence: Some(0.9),
+                    base_rev: 0,
+                }],
+            )
+            .unwrap();
+        state.publish_generation("gen:ui205").unwrap();
+
+        let chats = archive.curated_node_chats("ui205/fact/synthetic").unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, saved.id);
+        assert_eq!(chats[0].title, "Synthetic chat behind a node");
+        let json = serde_json::to_string(&chats).unwrap();
+        assert!(
+            !json.contains("src:v1:"),
+            "no source identifiers in the answer"
+        );
+        assert!(archive
+            .curated_node_chats("ui205/fact/unknown")
+            .unwrap()
+            .is_empty());
+        assert!(archive.curated_node_chats("not a key").unwrap().is_empty());
+
+        state
+            .redact_source(&admin, &source, "Synthetic owner redaction")
+            .unwrap();
+        assert!(
+            archive
+                .curated_node_chats("ui205/fact/synthetic")
                 .unwrap()
                 .is_empty(),
             "a redacted chat answers like an unknown one"
