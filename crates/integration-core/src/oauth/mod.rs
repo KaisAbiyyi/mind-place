@@ -52,7 +52,10 @@ pub const MAX_PENDING: usize = 16;
 pub const MAX_PENDING_PER_CLIENT: usize = 4;
 pub const MAX_CODES: usize = 256;
 pub const MAX_TOKENS: usize = 4096;
-pub const MAX_STATE_PARAM_LEN: usize = 512;
+/// Opaque client `state`, echoed back unchanged. The Gemini app sends about
+/// 1000 characters (Gate L, 2026-12-06), so this matches the transport's
+/// per-parameter bound; at most `MAX_PENDING` are held at once.
+pub const MAX_STATE_PARAM_LEN: usize = 2048;
 pub const MAX_SCOPE_PARAM_LEN: usize = 256;
 
 /// Client class (D3, T8). Decides the redirect allow-list and refresh rotation.
