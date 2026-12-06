@@ -1,0 +1,55 @@
+/* MP-UI2-11: Global Search dialog. Layout only, tokens only. */
+
+.ui2-search-status {
+  margin: var(--s0);
+  font-size: var(--t-sm);
+  color: var(--fg-2);
+}
+
+.ui2-search-status:empty {
+  display: none;
+}
+
+.ui2-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+
+.ui2-search-results:empty {
+  display: none;
+}
+
+.ui2-search-group {
+  background: var(--surface);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--r);
+  overflow: hidden;
+}
+
+.ui2-search-group-label {
+  padding: var(--s2) var(--s4);
+  background: var(--sunken);
+  border-bottom: var(--hairline) solid var(--line);
+  font-size: var(--t-xs);
+  font-weight: var(--w-medium);
+  color: var(--fg-2);
+}
+
+.ui2-search-option {
+  cursor: pointer;
+}
+
+/* The active row (keyboard or pointer) uses the row hover surface and the focus ring. */
+.ui2-search-option[aria-selected="true"] {
+  background: var(--sunken);
+  outline: var(--ring-w) solid var(--focus-ring);
+  outline-offset: calc(var(--ring-w) * -1);
+}
+
+.ui2-search-note {
+  margin: var(--s0);
+  padding: var(--s3) var(--s4);
+  font-size: var(--t-sm);
+  color: var(--fg-2);
+}

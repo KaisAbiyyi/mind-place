@@ -16,6 +16,8 @@ export interface Ui2PageHandle {
 export interface Ui2PageContext {
   readonly doc: Document;
   readonly i18n: Ui2I18nController;
+  /** Optional: go to another destination by its static path (never a record ID). */
+  navigate?(path: string): void;
 }
 
 export type Ui2PageFactory = (context: Ui2PageContext) => Ui2PageHandle;
