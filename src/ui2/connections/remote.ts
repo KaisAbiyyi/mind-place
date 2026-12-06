@@ -112,10 +112,7 @@ export interface RemoteDeps {
   clipboard?: ClipboardWriter;
 }
 
-export interface RemoteSection extends ConnectionsSection {
-  /** Page-level notice shown while a sign-in waits; empty otherwise. */
-  readonly banner: HTMLElement;
-}
+export type RemoteSection = ConnectionsSection;
 
 /**
  * Connections > Advanced: let Claude and Gemini reach your memory
@@ -129,8 +126,6 @@ export interface RemoteSection extends ConnectionsSection {
 export function createRemoteSection(deps: RemoteDeps): RemoteSection {
   const { doc, i18n, invoke } = deps;
   const root = doc.createElement("div");
-  const banner = doc.createElement("div");
-  banner.hidden = true;
 
   let alive = true;
   let open = false;
@@ -227,32 +222,6 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
 
   function className(value: AppClass): string {
     return i18n.t(value === "gemini_app" ? "conn.remote.gemini" : "conn.remote.claude");
-  }
-
-  function renderBanner(): void {
-    banner.hidden = signIns.length === 0;
-    if (signIns.length === 0) {
-      banner.replaceChildren();
-      return;
-    }
-    banner.replaceChildren(
-      createUi2Banner(doc, {
-        tone: "warn",
-        title:
-          signIns.length === 1
-            ? i18n.t("conn.remote.bannerOne", { app: signIns[0].client_name })
-            : i18n.t("conn.remote.bannerMany", { n: signIns.length }),
-        message: i18n.t("conn.remote.bannerV"),
-        actionLabel: i18n.t("conn.remote.review"),
-        onAction: () => {
-          open = true;
-          render();
-          const target = root.querySelector<HTMLElement>("[data-remote-focus='waiting']");
-          target?.scrollIntoView?.({ block: "center" });
-          target?.focus();
-        },
-      }),
-    );
   }
 
   function renderSetup(body: HTMLElement): void {
@@ -649,7 +618,6 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       open = disclosure.open;
     });
     root.replaceChildren(disclosure);
-    renderBanner();
     // An open two-step confirmation keeps its buttons across a background refresh.
     if (keep && root.contains(keep) && keep.closest(".ui2-inline-confirm-box")) keep.focus();
     else restoreFocus(saved);
@@ -714,7 +682,10 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
     const wasRunning = status?.running === true;
     const fingerprint = JSON.stringify([next, waiting.map((item) => item.id), next?.running ? apps : null]);
     status = next;
+    const hadSignIns = signIns.length > 0;
     signIns = next?.running ? waiting : [];
+    // The shell's toast sends the owner here; the waiting sign-in must be in view.
+    if (!hadSignIns && signIns.length > 0) open = true;
     if (!status?.running) listChanges = null;
     if (wasRunning && !status?.running) {
       // Stopped by lock, sharing off or a closed helper: consent is asked again.
@@ -865,7 +836,6 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
 
   return {
     element: root,
-    banner,
     rebuild: render,
     destroy() {
       alive = false;
@@ -885,7 +855,6 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       opaque.clear();
       confirmations.clear();
       root.replaceChildren();
-      banner.replaceChildren();
     },
   };
 }

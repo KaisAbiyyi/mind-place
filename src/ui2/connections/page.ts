@@ -28,8 +28,8 @@ export function createConnectionsPage(deps: ConnectionsPageDeps): Ui2PageHandle 
     lead.textContent = i18n.t("conn.lead");
   };
   paintLead();
-  // One page notice while a remote sign-in waits for the owner (empty otherwise).
-  root.append(lead, remote.banner, capture.element, aiAccess.element);
+  // A waiting remote sign-in is announced by the shell's toast on every page.
+  root.append(lead, capture.element, aiAccess.element);
 
   // A language change repaints text in place; sections keep their state, so a
   // key that was just issued is not lost by switching language.

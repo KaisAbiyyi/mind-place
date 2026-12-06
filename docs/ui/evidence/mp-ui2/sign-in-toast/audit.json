@@ -1,0 +1,182 @@
+[
+  {
+    "filename": "toast-light-en-wide.png",
+    "theme": "light",
+    "locale": "en",
+    "viewport": "wide",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini is waiting for you to allow itReview",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-light-en-laptop.png",
+    "theme": "light",
+    "locale": "en",
+    "viewport": "laptop",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini is waiting for you to allow itReview",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-light-en-narrow.png",
+    "theme": "light",
+    "locale": "en",
+    "viewport": "narrow",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini is waiting for you to allow itReview",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-light-id-wide.png",
+    "theme": "light",
+    "locale": "id",
+    "viewport": "wide",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini menunggu izinmuTinjau",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-light-id-laptop.png",
+    "theme": "light",
+    "locale": "id",
+    "viewport": "laptop",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini menunggu izinmuTinjau",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-light-id-narrow.png",
+    "theme": "light",
+    "locale": "id",
+    "viewport": "narrow",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini menunggu izinmuTinjau",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-dark-en-wide.png",
+    "theme": "dark",
+    "locale": "en",
+    "viewport": "wide",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini is waiting for you to allow itReview",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-dark-en-laptop.png",
+    "theme": "dark",
+    "locale": "en",
+    "viewport": "laptop",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini is waiting for you to allow itReview",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-dark-en-narrow.png",
+    "theme": "dark",
+    "locale": "en",
+    "viewport": "narrow",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini is waiting for you to allow itReview",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-dark-id-wide.png",
+    "theme": "dark",
+    "locale": "id",
+    "viewport": "wide",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini menunggu izinmuTinjau",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-dark-id-laptop.png",
+    "theme": "dark",
+    "locale": "id",
+    "viewport": "laptop",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini menunggu izinmuTinjau",
+      "overflowPx": 0
+    }
+  },
+  {
+    "filename": "toast-dark-id-narrow.png",
+    "theme": "dark",
+    "locale": "id",
+    "viewport": "narrow",
+    "audit": {
+      "documentScrolls": false,
+      "columnScrolled": true,
+      "sidebarTop": 0,
+      "topbarTop": 0,
+      "toastInView": true,
+      "toastText": "Work Gemini menunggu izinmuTinjau",
+      "overflowPx": 0
+    }
+  }
+]

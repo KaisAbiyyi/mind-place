@@ -6,6 +6,7 @@ import {
 } from "../ui-kit/index.js";
 import { UI2_SHELL_DESTINATIONS, readUi2Hash, ui2HashForPath, resolveUi2Route, type Ui2ResolvedRoute } from "./routes.js";
 import type { Ui2PageHandle, Ui2PageMap } from "./page.js";
+import { createUi2SignInToast, type Ui2SignInToastHandle } from "./sign-in-toast.js";
 
 export interface Ui2ShellOptions {
   onLock(): void | Promise<void>;
@@ -13,6 +14,11 @@ export interface Ui2ShellOptions {
   i18n?: Ui2I18nController;
   /** Pages that replace the "not ready" placeholder for a destination's root path. */
   pages?: Ui2PageMap;
+  /**
+   * Epoch-fenced native call used only to ask whether a remote sign-in waits.
+   * When given, a toast on every page announces it and opens Connections.
+   */
+  watchSignIns?: Invoke;
 }
 
 export interface Ui2ShellHandle {
@@ -51,6 +57,7 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
   // At most one live page: the one for the destination the owner is on.
   // Leaving the destination destroys it, so secrets a page holds never outlive it.
   let livePage: { destination: string; handle: Ui2PageHandle } | undefined;
+  let signInToast: Ui2SignInToastHandle | undefined;
 
   function destroyLivePage(): void {
     livePage?.handle.destroy();
@@ -353,6 +360,10 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       body: i18n.t("shell.searchUnavailableBody"),
     }));
     shell.append(searchDialog.backdrop);
+    if (signInToast) {
+      signInToast.repaint();
+      shell.append(signInToast.element, signInToast.live);
+    }
     if (focus === "heading") heading.focus();
     else if (focus === "language" || activeControl === "language") {
       focusAfterRender('[data-ui2-seg-value="' + i18n.getLocale() + '"]');
@@ -364,6 +375,14 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
   win.addEventListener("hashchange", onHashChange);
   win.addEventListener("resize", onResize);
   root.replaceChildren(shell);
+  if (options.watchSignIns) {
+    signInToast = createUi2SignInToast({
+      doc,
+      i18n,
+      invoke: options.watchSignIns,
+      onReview: () => navigate("/connections"),
+    });
+  }
   render();
 
   return {
@@ -378,6 +397,8 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
       win.removeEventListener("hashchange", onHashChange);
       win.removeEventListener("resize", onResize);
       searchDialog?.destroy();
+      signInToast?.destroy();
+      signInToast = undefined;
       destroyLivePage();
       shell.remove();
       doc.documentElement.lang = previousDocumentLanguage;

@@ -93,7 +93,7 @@ function rig(options: RigOptions = {}) {
   const i18n = createI18nController({ initialLocale: options.locale ?? "en", storage: { getItem: () => null, setItem: () => {} } });
   const written: string[] = [];
   const section = createRemoteSection({ doc, i18n, invoke, clipboard: { writeText: async (value) => void written.push(value) } });
-  doc.getElementById("root")!.append(section.banner, section.element);
+  doc.getElementById("root")!.append(section.element);
   const settle = async () => {
     for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
   };
@@ -201,18 +201,14 @@ test("a Gemini app without a secret is registered in public mode and shows no se
   r.section.destroy();
 });
 
-test("a waiting sign-in raises one page notice; Allow approves, Deny is two-step, no request id is shown", async () => {
+test("a waiting sign-in opens the section; Allow approves, Deny is two-step, no request id is shown", async () => {
   const r = rig({ running: true, waiting: [{ id: REQ, client_name: "My Claude", class: "claude" }, { id: `${REQ}2`, client_name: "Work Gemini", class: "gemini_app" }] });
   await r.settle();
-  assert.match(r.section.banner.textContent ?? "", /2 sign-ins are waiting for you/);
-  assert.equal(r.section.banner.hidden, false);
+  assert.equal(r.section.element.querySelector("details")!.open, true, "the shell toast sends the owner here");
   assert.ok(!r.doc.body.innerHTML.includes(REQ), "request ids never reach the page");
-  r.buttons().find((b) => b.textContent === "Review")!.click();
-  assert.equal(r.section.element.querySelector("details")!.open, true);
   r.button("Allow")!.click();
   await r.settle();
   assert.deepEqual(r.calls.find((c) => c.command === "approve_cloud_sign_in")!.args, { requestId: REQ });
-  assert.match(r.section.banner.textContent ?? "", /Work Gemini is waiting for you to allow it/);
   r.button("Deny")!.click();
   assert.equal(r.calls.some((c) => c.command === "deny_cloud_sign_in"), false, "first click only asks");
   assert.match(r.section.element.textContent ?? "", /Deny this sign-in from Work Gemini\?/);
@@ -220,7 +216,6 @@ test("a waiting sign-in raises one page notice; Allow approves, Deny is two-step
   confirm.click();
   await r.settle();
   assert.deepEqual(r.calls.find((c) => c.command === "deny_cloud_sign_in")!.args, { requestId: `${REQ}2` });
-  assert.equal(r.section.banner.hidden, true);
   r.section.destroy();
 });
 
