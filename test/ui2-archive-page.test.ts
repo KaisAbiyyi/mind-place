@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import type { Capture, CaptureSnapshot, Conversation, ConversationSummary, Message } from "../src/contracts.js";
 import type { Invoke } from "../src/reader.js";
 import { createArchivePage } from "../src/ui2/chats/page.js";
 import { createI18nController } from "../src/ui2/i18n/index.js";
-import { mountUi2Shell } from "../src/ui2/shell/shell.js";
+import { fenceUi2EpochInvoke, mountUi2Shell } from "../src/ui2/shell/shell.js";
 import { createUi2Pages } from "../src/ui2/shell/pages.js";
 import type { Ui2PageDetail } from "../src/ui2/shell/page.js";
 
@@ -68,6 +69,8 @@ interface RigOptions {
   readGate?: Promise<void>;
   clipboard?: "ok" | "reject" | "missing";
   withShellHooks?: boolean;
+  /** Extra command handlers (import commands and status). */
+  extra?: Record<string, (args: Record<string, unknown>) => Promise<unknown> | unknown>;
 }
 
 function rig(options: RigOptions = {}) {
@@ -108,8 +111,11 @@ function rig(options: RigOptions = {}) {
       case "export_markdown":
         if (options.failExport) throw new Error("MP_X");
         return (options.exportResult ?? { path: "", markdown: "# Synthetic export" }) as T;
-      default:
+      default: {
+        const handler = options.extra?.[command];
+        if (handler) return (await handler(args)) as T;
         throw new Error(`unexpected ${command}`);
+      }
     }
   };
   const i18n = createI18nController({ initialLocale: "en", storage: { getItem: () => null, setItem: () => {} } });
@@ -198,19 +204,327 @@ test("a provider found only in the archive gets its own chip", async () => {
   r.page.destroy();
 });
 
-test("Import is shown but unavailable, says why, and never calls an import command", async () => {
-  const r = rig({ summaries: [summary(1)] });
+const TOKEN = "f".repeat(64);
+const SELECTION = "sel:v1:" + "a".repeat(48);
+
+function inspection(over: Record<string, unknown> = {}) {
+  return {
+    provider: "chatgpt", kind: "zip", files: 3, bytes: 5 * 1024 * 1024, storedBytes: 0,
+    candidates: [{ path: "conversations.json", bytes: 4096 }], sourceToken: TOKEN, ...over,
+  };
+}
+
+function receipt(over: Record<string, unknown> = {}) {
+  return {
+    provider: "chatgpt", alreadyComplete: false, resumed: false, recordsScanned: 12, imported: 12,
+    deduplicated: 0, rawOnly: 0, rejected: 0, sourceRemoved: 0, rawBytesPreserved: 5000, indexSynced: true, ...over,
+  };
+}
+
+function importRig(extra: RigOptions["extra"] = {}, over: RigOptions = {}) {
+  return rig({
+    summaries: [summary(1)],
+    extra: {
+      get_security_status: () => ({ configured: true, locked: false, epoch: 3, retry_after_ms: 0, vault_mode: "encrypted" }),
+      pick_import_source: () => ({ selections: [{ selection: SELECTION, label: "chatgpt-export.zip" }] }),
+      inspect_import_source: () => inspection(),
+      start_import: () => receipt(),
+      cancel_import: () => true,
+      ...extra,
+    },
+    ...over,
+  });
+}
+
+const dialogEl = (r: ReturnType<typeof rig>) => r.doc.querySelector<HTMLElement>(".ui2-imp")!;
+const dialogButton = (r: ReturnType<typeof rig>, label: string) =>
+  [...dialogEl(r).querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label);
+const passField = (r: ReturnType<typeof rig>) => dialogEl(r).querySelector<HTMLInputElement>('input[type="password"]')!;
+
+async function toReview(r: ReturnType<typeof rig>, kind = "chatgpt", continueLabel = "Continue") {
+  await r.settle();
+  r.page.element.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')!.click();
+  dialogEl(r).querySelector<HTMLButtonElement>(`[data-ui2-import-kind="${kind}"]`)!.click();
+  dialogEl(r).querySelector<HTMLButtonElement>("[data-ui2-import-pick]")!.click();
+  await r.settle();
+  dialogButton(r, continueLabel)!.click();
+  await r.settle();
+}
+
+function typePass(r: ReturnType<typeof rig>, value: string) {
+  const input = passField(r);
+  input.value = value;
+  input.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
+}
+
+test("Import opens a three-step dialog and runs the native trio with no paths, tokens or codes on screen", async () => {
+  const r = importRig();
   await r.settle();
   const importButton = r.button("Import")!;
-  assert.ok(importButton, "the drawn Import button is present");
-  assert.equal(importButton.disabled, true);
-  const hintId = importButton.getAttribute("aria-describedby")!;
-  const hint = r.doc.getElementById(hintId)!;
-  assert.match(hint.textContent ?? "", /not available in this version yet/);
-  assert.match(hint.textContent ?? "", /ChatGPT or Gemini export/);
+  assert.equal(importButton.disabled, false);
   importButton.click();
+  const dlg = dialogEl(r);
+  assert.equal(dlg.closest(".ui2-backdrop")?.hasAttribute("hidden"), false);
+  assert.match(dlg.textContent ?? "", /Import conversations/);
+  assert.match(dlg.querySelector(".ui2-imp-steps")!.textContent ?? "", /1 Choose.*2 Review.*3 Import/);
+  assert.equal(dlg.querySelector('[aria-current="step"]')!.textContent, "1 Choose");
+  const kinds = [...dlg.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+  assert.deepEqual(kinds.map((k) => k.querySelector(".ui2-list-row-title")!.textContent), ["ChatGPT export", "Claude export", "Gemini (Google Takeout)"]);
+  assert.equal(kinds[0]!.getAttribute("aria-checked"), "true");
+  assert.equal(dialogButton(r, "Continue")!.disabled, true, "Continue waits for a file");
+  assert.match(dlg.textContent ?? "", /The file itself is never changed/);
+
+  dlg.querySelector<HTMLButtonElement>("[data-ui2-import-pick]")!.click();
   await r.settle();
-  assert.equal(r.calls.filter((c) => /import|selection|inspect/.test(c.command)).length, 0);
+  assert.deepEqual(r.calls.find((c) => c.command === "pick_import_source")!.args, { provider: "chatgpt", mode: "zip", multiple: false });
+  assert.match(dlg.querySelector(".ui2-imp-picked")!.textContent ?? "", /chatgpt-export\.zip/);
+  assert.ok(dialogButton(r, "Change"));
+  dialogButton(r, "Continue")!.click();
+  await r.settle();
+
+  // Review
+  assert.equal(dlg.querySelector('[aria-current="step"]')!.textContent, "2 Review");
+  assert.deepEqual(r.calls.find((c) => c.command === "inspect_import_source")!.args, { provider: "chatgpt", selection: SELECTION });
+  const text = dlg.textContent ?? "";
+  assert.match(text, /Review before importing/);
+  assert.match(text, /5 MB export, 3 files/);
+  assert.match(text, /keeps the original export exactly as it is/);
+  assert.match(text, /Stored encrypted/);
+  assert.match(text, /encrypted archive on this computer/);
+  assert.match(text, /Anything missing is marked, never invented/);
+  const go = dialogButton(r, "Import")!;
+  assert.equal(go.disabled, true, "Import waits for the passphrase");
+  typePass(r, "synthetic-pass");
+  assert.equal(go.disabled, false);
+  go.click();
+  await r.settle();
+
+  const start = r.calls.find((c) => c.command === "start_import")!;
+  assert.deepEqual(start.args, { provider: "chatgpt", selection: SELECTION, sourceToken: TOKEN, credential: "synthetic-pass" });
+  assert.equal(dlg.querySelector('[aria-current="step"]')!.textContent, "3 Import");
+  assert.match(dlg.textContent ?? "", /Import finished.*12 conversations added/s);
+  assert.equal(r.calls.filter((c) => c.command === "list_conversations").length, 2, "the list refreshes after importing");
+
+  // Never on screen: selection tokens, the inspection token, member paths, codes, the passphrase.
+  const html = r.doc.body.innerHTML;
+  for (const banned of [SELECTION, TOKEN, "conversations.json", "synthetic-pass", "E_IMPORT", "MP_"]) {
+    assert.equal(html.includes(banned), false, `default view must not show ${banned}`);
+  }
+  assert.equal(dlg.querySelector<HTMLInputElement>('input[type="password"]'), null);
+  dialogButton(r, "Done")!.click();
+  assert.equal(dlg.closest(".ui2-backdrop")?.hasAttribute("hidden"), true);
+  r.page.destroy();
+  assert.equal(r.doc.querySelector(".ui2-imp"), null, "the dialog leaves with the page");
+});
+
+test("every import call goes through the page's invoke, which the shell fences by epoch", async () => {
+  const r = importRig();
+  await toReview(r);
+  typePass(r, "synthetic-pass");
+  dialogButton(r, "Import")!.click();
+  await r.settle();
+  const commands = r.calls.map((c) => c.command);
+  for (const cmd of ["pick_import_source", "inspect_import_source", "start_import", "get_security_status"]) {
+    assert.ok(commands.includes(cmd), `${cmd} went through the provided invoke`);
+  }
+  r.page.destroy();
+
+
+  // The modules never reach Tauri on their own: no global or package invoke.
+  for (const file of ["src/ui2/chats/import-dialog.ts", "src/ui2/chats/page.ts"]) {
+    const source = readFileSync(file, "utf8");
+    assert.doesNotMatch(source, /@tauri-apps|__TAURI__|window\.invoke/, `${file} only uses the injected invoke`);
+  }
+});
+
+test("a lock during the import is refused by the epoch fence and shown in plain words", async () => {
+  let current = true;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const base = importRig({ start_import: async () => { await gate; return receipt(); } });
+  base.page.destroy();
+  // Rebuild the page with the shell's fence around the same fake backend.
+  const calls: string[] = [];
+  const backend: Invoke = async <T>(command: string, args: Record<string, unknown> = {}) => {
+    calls.push(command);
+    switch (command) {
+      case "list_conversations": return [] as T;
+      case "get_security_status": return { vault_mode: "legacy" } as T;
+      case "pick_import_source": return { selections: [{ selection: SELECTION, label: "export.zip" }] } as T;
+      case "inspect_import_source": return inspection() as T;
+      case "start_import": await gate; return receipt() as T;
+      default: throw new Error(`unexpected ${command} ${JSON.stringify(args)}`);
+    }
+  };
+  const doc = base.doc;
+  const i18n = createI18nController({ initialLocale: "en", storage: { getItem: () => null, setItem: () => {} } });
+  const page = createArchivePage({ doc, i18n, invoke: fenceUi2EpochInvoke(backend, () => current) });
+  doc.getElementById("root")!.replaceChildren(page.element);
+  const settle = base.settle;
+  await settle();
+  [...page.element.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Import")!.click();
+  const dlg = doc.querySelector<HTMLElement>(".ui2-imp")!;
+  dlg.querySelector<HTMLButtonElement>("[data-ui2-import-pick]")!.click();
+  await settle();
+  [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Continue")!.click();
+  await settle();
+  assert.doesNotMatch(dlg.textContent ?? "", /Stored encrypted/, "no encrypted claim on a legacy archive");
+  const input = dlg.querySelector<HTMLInputElement>('input[type="password"]')!;
+  input.value = "synthetic-pass";
+  input.dispatchEvent(new base.dom.window.Event("input", { bubbles: true }));
+  [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Import")!.click();
+  await settle();
+  assert.match(dlg.textContent ?? "", /Importing your conversations/);
+  current = false; // the owner locks while the import runs
+  release();
+  await settle();
+  assert.match(dlg.textContent ?? "", /Import did not finish.*Mind Place locked/s);
+  assert.doesNotMatch(doc.body.innerHTML, /MP_UI_SESSION_EXPIRED/);
+  // Once locked, the fence refuses any further call before it reaches the backend.
+  const before = calls.length;
+  [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Back")!.click();
+  await settle();
+  assert.equal(calls.length, before, "nothing reaches the backend after the lock");
+  page.destroy();
+});
+
+test("Cancel stops a running import through cancel_import and says it is safe to run again", async () => {
+  let fail!: (e: Error) => void;
+  const r = importRig({
+    start_import: () => new Promise((_, reject) => { fail = reject; }),
+    cancel_import: () => { fail(new Error("E_IMPORT_CANCELLED: Import cancelled")); return true; },
+  });
+  await toReview(r);
+  typePass(r, "synthetic-pass");
+  dialogButton(r, "Import")!.click();
+  await r.settle();
+  assert.match(dialogEl(r).textContent ?? "", /You can close this window/);
+  dialogButton(r, "Stop import")!.click();
+  await r.settle();
+  assert.ok(r.calls.some((c) => c.command === "cancel_import"));
+  assert.match(dialogEl(r).textContent ?? "", /Import stopped.*Running it again later is safe/s);
+  assert.doesNotMatch(r.doc.body.innerHTML, /E_IMPORT/);
+  r.page.destroy();
+});
+
+test("a wrong passphrase returns to Review with the reason, and the field is emptied", async () => {
+  let tries = 0;
+  const r = importRig({
+    start_import: () => {
+      tries += 1;
+      if (tries === 1) throw new Error("MP_SECURITY_INVALID_CREDENTIALS:invalid credentials");
+      return receipt({ alreadyComplete: true });
+    },
+  });
+  await toReview(r);
+  typePass(r, "wrong-pass");
+  dialogButton(r, "Import")!.click();
+  await r.settle();
+  const dlg = dialogEl(r);
+  assert.equal(dlg.querySelector('[aria-current="step"]')!.textContent, "2 Review");
+  assert.match(dlg.textContent ?? "", /That passphrase is not right\. Nothing was imported\./);
+  assert.equal(passField(r).value, "");
+  assert.equal(dialogButton(r, "Import")!.disabled, true);
+  typePass(r, "synthetic-pass");
+  dialogButton(r, "Import")!.click();
+  await r.settle();
+  assert.match(dlg.textContent ?? "", /already in your archive/);
+  assert.doesNotMatch(r.doc.body.innerHTML, /MP_SECURITY|wrong-pass|synthetic-pass/);
+  r.page.destroy();
+});
+
+test("refusals from the picker are plain words: OneDrive, network drive, busy", async () => {
+  const cases: Array<[string, RegExp]> = [
+    ["E_IMPORT_REPARSE: reparse point", /synced folder, such as OneDrive/],
+    ["E_IMPORT_NETWORK: network path", /network drive/],
+    ["E_IMPORT_BUSY: busy", /already open/],
+    ["E_SOMETHING_NEW: future", /Something went wrong/],
+  ];
+  for (const [error, words] of cases) {
+    const r = importRig({ pick_import_source: () => { throw new Error(error); } });
+    await r.settle();
+    r.button("Import")!.click();
+    dialogEl(r).querySelector<HTMLButtonElement>("[data-ui2-import-pick]")!.click();
+    await r.settle();
+    const alert = dialogEl(r).querySelector('[role="alert"]')!;
+    assert.match(alert.textContent ?? "", words);
+    assert.doesNotMatch(r.doc.body.innerHTML, /E_IMPORT|E_SOMETHING/);
+    assert.equal(dialogButton(r, "Continue")!.disabled, true);
+    r.page.destroy();
+  }
+});
+
+test("closing the picker without choosing changes nothing; an export without conversations cannot be imported", async () => {
+  let pickResult: unknown = { selections: [] };
+  const r = importRig({ pick_import_source: () => pickResult, inspect_import_source: () => inspection({ candidates: [] }) });
+  await r.settle();
+  r.button("Import")!.click();
+  dialogEl(r).querySelector<HTMLButtonElement>("[data-ui2-import-pick]")!.click();
+  await r.settle();
+  assert.equal(dialogButton(r, "Continue")!.disabled, true);
+  assert.equal(dialogEl(r).querySelector('[role="alert"]'), null);
+  pickResult = { selections: [{ selection: SELECTION, label: "photos.zip" }] };
+  dialogEl(r).querySelector<HTMLButtonElement>("[data-ui2-import-pick]")!.click();
+  await r.settle();
+  dialogButton(r, "Continue")!.click();
+  await r.settle();
+  assert.match(dialogEl(r).textContent ?? "", /No conversations were found in this file/);
+  assert.equal(passField(r), null, "no passphrase is asked for when there is nothing to import");
+  assert.equal(dialogButton(r, "Import")!.disabled, true);
+  r.page.destroy();
+});
+
+test("a Claude export in several parts is picked together and imported with one confirmation, with a result per part", async () => {
+  const sel2 = "sel:v1:" + "b".repeat(48);
+  const r = importRig({
+    pick_import_source: () => ({ selections: [
+      { selection: SELECTION, label: "claude-part-1.zip" },
+      { selection: sel2, label: "claude-part-2.zip" },
+    ] }),
+    inspect_import_source: (args) => inspection({ provider: "claude", sourceToken: args.selection === SELECTION ? TOKEN : "e".repeat(64) }),
+    start_import_batch: () => [
+      { selection: SELECTION, ok: true, receipt: receipt({ imported: 1, deduplicated: 2 }), error: null, needsConfirmationAgain: false },
+      { selection: sel2, ok: false, receipt: null, error: "E_IMPORT_AUTH_EXPIRED: expired", needsConfirmationAgain: true },
+    ],
+  });
+  await r.settle();
+  r.button("Import")!.click();
+  dialogEl(r).querySelector<HTMLButtonElement>('[data-ui2-import-kind="claude"]')!.click();
+  assert.match(dialogEl(r).textContent ?? "", /Choose files…/);
+  dialogEl(r).querySelector<HTMLButtonElement>("[data-ui2-import-pick]")!.click();
+  await r.settle();
+  assert.equal(r.calls.find((c) => c.command === "pick_import_source")!.args.multiple, true);
+  dialogButton(r, "Continue")!.click();
+  await r.settle();
+  assert.equal(r.calls.filter((c) => c.command === "inspect_import_source").length, 2);
+  assert.match(dialogEl(r).textContent ?? "", /10 MB export, 6 files/);
+  typePass(r, "synthetic-pass");
+  dialogButton(r, "Import")!.click();
+  await r.settle();
+  const batch = r.calls.find((c) => c.command === "start_import_batch")!;
+  assert.deepEqual(batch.args, {
+    provider: "claude",
+    parts: [{ selection: SELECTION, sourceToken: TOKEN }, { selection: sel2, sourceToken: "e".repeat(64) }],
+    credential: "synthetic-pass",
+  });
+  assert.equal(r.calls.some((c) => c.command === "start_import"), false);
+  const text = dialogEl(r).textContent ?? "";
+  assert.match(text, /claude-part-1\.zip.*1 conversation added.*2 were already in your archive/s);
+  assert.match(text, /claude-part-2\.zip.*confirmation expired/s);
+  assert.doesNotMatch(r.doc.body.innerHTML, /E_IMPORT|sel:v1:/);
+  r.page.destroy();
+});
+
+test("the Import dialog speaks Indonesian when the app does", async () => {
+  const r = importRig();
+  r.i18n.setLocale("id");
+  await toReview(r, "chatgpt", "Lanjut");
+  const text = dialogEl(r).textContent ?? "";
+  assert.match(text, /Impor percakapan/);
+  assert.match(text, /Tinjau sebelum impor/);
+  assert.match(text, /Disimpan terenkripsi/);
+  assert.match(text, /Frasa sandi/);
+  assert.equal(dialogEl(r).querySelector('[aria-current="step"]')!.textContent, "2 Tinjau");
   r.page.destroy();
 });
 

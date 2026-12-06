@@ -4,6 +4,7 @@ import type { Ui2PageContext, Ui2PageHandle } from "../shell/page.js";
 import { createUi2Button } from "../ui-kit/index.js";
 import { createArchiveList } from "./archive-list.js";
 import { createChatReader, type ChatReaderHandle } from "./chat-reader.js";
+import { createImportDialog } from "./import-dialog.js";
 
 export interface ArchivePageDeps extends Ui2PageContext {
   invoke: Invoke;
@@ -17,8 +18,8 @@ const CONNECTIONS_PATH = "/connections";
  * MP-UI2-06: the Archive destination. A list of everything saved or imported,
  * and a reader that looks like a chat app. Metadata sits behind Info.
  *
- * Importing needs a native file picker command that does not exist yet, so the
- * Import button is shown but unavailable, and says why. Nothing here pretends to import.
+ * Import opens a three-step dialog over the native picker and import commands
+ * (see import-dialog.ts). All calls go through the shell's epoch-fenced invoke.
  */
 export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
   const { doc, i18n, invoke, clipboard } = deps;
@@ -32,9 +33,6 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
   head.className = "ui2-chats-head";
   const lead = doc.createElement("p");
   lead.className = "ui2-lead";
-  const importHint = doc.createElement("p");
-  importHint.className = "ui2-chats-note";
-  importHint.id = "ui2-archive-import-hint";
   let importButton: HTMLButtonElement | undefined;
 
   const list = createArchiveList({
@@ -44,21 +42,30 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
     onRetry: () => { void loadList(); },
     ...(deps.navigate ? { onSetup: () => deps.navigate?.(CONNECTIONS_PATH) } : {}),
   });
-  listView.append(head, importHint, list.element);
+  listView.append(head, list.element);
 
   function paintHead(): void {
     lead.textContent = i18n.t("arch.lead");
-    importHint.textContent = i18n.t("arch.importUnavailable");
     importButton = createUi2Button(doc, {
-      label: i18n.t("action.import"), variant: "primary", icon: "plus", disabled: true,
+      label: i18n.t("action.import"),
+      variant: "primary",
+      icon: "plus",
+      onClick: () => importDialog.open(importButton ?? null),
     });
-    importButton.setAttribute("aria-describedby", importHint.id);
+    importButton.setAttribute("aria-haspopup", "dialog");
     head.replaceChildren(lead, importButton);
   }
+  let alive = true;
+  const importDialog = createImportDialog({
+    doc,
+    host: root,
+    i18n,
+    invoke,
+    onImported: () => { if (alive) void loadList(); },
+  });
   paintHead();
   root.append(listView);
 
-  let alive = true;
   let listVersion = 0;
   let reader: ChatReaderHandle | undefined;
   let openedId: string | null = null;
@@ -103,6 +110,7 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
 
   const unsubscribe = i18n.subscribe(() => {
     paintHead();
+    importDialog.rebuild();
     list.rebuild();
     reader?.rebuild();
   });
@@ -115,6 +123,7 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
       alive = false;
       listVersion += 1;
       unsubscribe();
+      importDialog.destroy();
       reader?.destroy();
       reader = undefined;
       list.destroy();

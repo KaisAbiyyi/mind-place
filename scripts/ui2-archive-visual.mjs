@@ -1,7 +1,7 @@
 // MP-UI2-06: visual evidence for the Archive page and chat reader, rendered inside
 // the real UI2 shell (real tokens, primitives, shell CSS) with a mocked native layer
 // and synthetic data only. Output: docs/ui/evidence/mp-ui2-06/.
-// Usage: node scripts/ui2-archive-visual.mjs [outDir]  (CHROMIUM_PATH optional)
+// Usage: node scripts/ui2-archive-visual.mjs [outDir]  (CHROMIUM_PATH or UI2_PW_CHANNEL=msedge optional)
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -101,6 +101,15 @@ const PAGE_HTML = `<!DOCTYPE html>
         case "list_snapshots": return snapshots;
         case "get_asset": return { mime_type: "image/png", data_url: picture };
         case "export_markdown": return { path: "", markdown: "# Synthetic export" };
+        // Import (MP-UI2-06): synthetic picker, inspection and receipt. No file is read.
+        case "get_security_status": return { configured: true, locked: false, epoch: 1, retry_after_ms: 0, vault_mode: "encrypted" };
+        case "pick_import_source": return { selections: [{ selection: "synthetic-selection", label: "chatgpt-export-2026-11-04.zip" }] };
+        case "inspect_import_source":
+          return { provider: "chatgpt", kind: "zip", files: 214, bytes: 48 * 1024 * 1024, storedBytes: 0, candidates: [{ path: "conversations.json", bytes: 1 }], sourceToken: "synthetic" };
+        case "start_import":
+          await new Promise((resolve) => { window.__releaseImport = resolve; });
+          return { provider: "chatgpt", alreadyComplete: false, resumed: false, recordsScanned: 1290, imported: 1284, deduplicated: 4, rawOnly: 2, rejected: 0, sourceRemoved: 0, rawBytesPreserved: 1, indexSynced: true };
+        case "cancel_import": return true;
         default: return undefined;
       }
     };
@@ -155,6 +164,7 @@ const base = `http://127.0.0.1:${port}/__archive.html`;
 const browser = await chromium.launch({
   headless: true,
   ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
+  ...(process.env.UI2_PW_CHANNEL ? { channel: process.env.UI2_PW_CHANNEL } : {}),
 });
 const written = [];
 try {
@@ -176,6 +186,25 @@ try {
           written.push(file);
         };
         await shot("archive", false);
+        // Import dialog: Choose (file picked), Review (with the passphrase), Import (running, then done).
+        await page.locator('button[aria-haspopup="dialog"]').click();
+        await page.waitForSelector(".ui2-imp");
+        await page.locator(".ui2-imp [data-ui2-import-pick]").click();
+        await page.waitForSelector(".ui2-imp .ui2-imp-picked");
+        await shot("import-choose", false);
+        await page.locator(".ui2-imp button.ui2-btn-primary").click();
+        await page.waitForSelector('.ui2-imp input[type="password"]');
+        await page.locator('.ui2-imp input[type="password"]').fill("synthetic");
+        await shot("import-review", false);
+        await page.locator(".ui2-imp button.ui2-btn-primary").click();
+        await page.waitForSelector('.ui2-imp .ui2-imp-text[role="status"]');
+        if (vp.name === "laptop") await shot("import-running", false);
+        await page.evaluate(() => window.__releaseImport());
+        await page.waitForSelector(".ui2-imp .ui2-imp-results");
+        await shot("import-done", false);
+        await page.locator(".ui2-imp button.ui2-btn-primary").click();
+        await page.waitForSelector(".ui2-imp", { state: "hidden" });
+        await page.waitForSelector("button.ui2-list-row");
         // The chat reader (a partial copy, with a picture and provider labels in the raw text).
         await page.locator("button.ui2-list-row").first().click();
         await page.waitForSelector("img.ui2-chats-image", { timeout: 30000 });

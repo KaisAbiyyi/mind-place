@@ -345,3 +345,94 @@
     max-width: 92%;
   }
 }
+
+/* Import dialog (MP-UI2-06). Guide: steps strip, kind list with dots, picked items. */
+.ui2-imp-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  margin: var(--s0);
+  padding: var(--s0);
+  list-style: none;
+  font-size: var(--t-xs);
+  color: var(--fg-3);
+}
+
+.ui2-imp-step-current {
+  color: var(--fg);
+  font-weight: var(--w-semibold);
+}
+
+.ui2-imp-kinds {
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--r);
+  overflow: hidden;
+}
+
+.ui2-imp-kind {
+  justify-content: flex-start;
+}
+
+.ui2-imp-dot {
+  flex: none;
+  width: var(--s4);
+  height: var(--s4);
+  border-radius: var(--r-pill);
+  border: var(--hairline) solid var(--line-strong);
+  display: grid;
+  place-items: center;
+}
+
+.ui2-imp-dot-on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.ui2-imp-wide {
+  width: 100%;
+  justify-content: center;
+}
+
+.ui2-imp-picked {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  margin: var(--s0);
+  padding: var(--s0);
+  list-style: none;
+}
+
+.ui2-imp-item {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  min-width: 0;
+  padding: var(--s3) var(--s4);
+  background: var(--sunken);
+  border-radius: var(--r-sm);
+}
+
+.ui2-imp-item span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ui2-imp-text {
+  margin: var(--s0);
+  font-size: var(--t-base);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.ui2-imp-strong {
+  font-weight: var(--w-semibold);
+}
+
+.ui2-imp-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+}
