@@ -14,26 +14,10 @@ const HTML = `<!doctype html>
 <style>html,body{margin:0;min-height:100%}</style></head>
 <body><div id="app"></div>
 <script type="module">
-  // Match the real main.ts CSS load order before the opt-in v2 chunk.
+  // Match the real main.ts CSS load order before the lazily loaded UI2 chunk.
   import "katex/dist/katex.min.css";
-  import "/src/style.css";
-  import "/src/knowledge-os.css";
-  import "/src/library-workspace.css";
-  import "/src/memory-inspector.css";
-  import "/src/conversation-archive.css";
-  import "/src/providers-workspace.css";
-  import "/src/memory-entity-lenses.css";
-  import "/src/hive-workspace.css";
-  import "/src/files-vault-workspace.css";
-  import "/src/health-workspace.css";
-  import "/src/workspace-integration.css";
+  import "/src/base.css";
   import "/src/security.css";
-  import "/src/ui-tokens.css";
-  import "/src/ui-primitives.css";
-  import "/src/ui-shell.css";
-  import "/src/search-workspace.css";
-  import "/src/settings-workspace.css";
-  import "/src/onboarding-workspace.css";
   import { createI18nController } from "/src/ui2/i18n/index.ts";
   import { mountUi2Shell, ensureUi2Styles } from "/src/ui2/shell/entry.ts";
   await ensureUi2Styles();
@@ -42,8 +26,7 @@ const HTML = `<!doctype html>
   const locale = params.get("locale") || "en";
   const i18n = createI18nController({ initialLocale: locale });
   const root = document.getElementById("app");
-  window.__shell = mountUi2Shell(root, { i18n, onLock() { window.__locked = true; },
-    onSwitchClassic() { window.__classicRequested = true; } });
+  window.__shell = mountUi2Shell(root, { i18n, onLock() { window.__locked = true; } });
 </script></body></html>`;
 
 const entryPlugin = {

@@ -1,4 +1,7 @@
-// Visual smoke of the real, merged Settings shell at multiple viewports (Edge on Windows).
+// Visual smoke of the real UI2 Settings page inside the production app shell at
+// multiple viewports (Edge on Windows). Since the MP-UI2-12 hard cutover UI2 is
+// the only interface; this keeps the native "Visual Settings scroll and footer
+// regression" step checking scroll reachability and the sticky top bar.
 // This uses a synthetic native invoke surface, never an owner's archive or browser profile.
 import assert from 'node:assert/strict';
 import { chromium, expect } from '@playwright/test';
@@ -47,63 +50,62 @@ try {
     stage = `settings-${width}x${height}`;
     await page.waitForTimeout(100);
     await page.evaluate(async () => {
-      const { mountReader } = await import('/src/reader.ts');
+      // index.html already loaded main.ts and its CSS; replace its (non-Tauri)
+      // fail-closed screen with the real application on a synthetic invoke.
+      const { mountApplication } = await import('/src/app.ts');
+      document.body.innerHTML = '<div id="app"></div>';
       const root = document.querySelector('#app');
       const invoke = async (command) => {
-        if (command === 'list_conversations' || command === 'list_document_roots' || command === 'list_local_mcp_clients') return [];
+        if (command === 'get_security_status') return { configured: true, locked: false, epoch: 1, retry_after_ms: 0, vault_mode: 'legacy' };
+        if (command === 'list_conversations' || command === 'list_document_roots' || command === 'list_local_mcp_clients' || command === 'list_memory_inspection') return [];
+        if (command === 'refresh_archive_index') return {};
         if (command === 'get_local_mcp_status') return { running: false, endpoint: '' };
-        if (command === 'get_hosted_tunnel_status') return { running: false, tunnel_id: null, connection_verified: false };
+        if (command === 'get_cloud_gateway_status') return { running: false, waiting: false };
         if (command === 'get_setup') return {
-          archive_path: 'D:\\MindPlace\\archive', extension_path: 'D:\\extension', host_path: 'D:\\native-host.exe',
+          archive_path: 'D:\MindPlace\archive', extension_path: 'D:\extension', host_path: 'D:\native-host.exe',
           extension_id: 'synthetic-extension', native_host_name: 'host', platform: 'Windows',
           registered_browsers: [], legacy_available: false,
         };
-        throw new Error('unexpected native command ' + command);
+        // Anything else fails like an unavailable native command; pages must handle it.
+        throw new Error('MP_SYNTHETIC_UNAVAILABLE:' + command);
       };
-      const handle = mountReader({ root, invoke });
-      await handle.ready;
+      await mountApplication({ root, invoke, clipboard: { writeText: async () => {} } });
     });
-    // Exercise the public navigation path: the sidebar opens the wizard, not the dialog.
-    await page.locator('#knowledge-os-nav [data-route="setup-onboarding"]').click();
-    await expect(page.locator('.onboarding-workspace')).toBeVisible();
-    await expect(page.locator('#setup-dialog')).not.toBeVisible();
-    await page.locator('.onboarding-workspace button[data-step="providers"]').click();
-    await page.getByRole('button', { name: 'Open full capture settings', exact: true }).click();
-    await page.waitForSelector('#settings-panel-archive [data-action="import-generic"]');
+    await expect(page.locator('.ui2-shell')).toBeVisible();
+    // Route straight to Settings; the narrow layouts hide the sidebar behind a menu.
+    await page.evaluate(() => { location.hash = '#/settings'; });
+    await expect(page.locator('#ui2-main .ui2-h1').first()).toBeVisible();
     const result = await page.evaluate(() => {
-      const dialog = document.querySelector('#setup-dialog');
-      const content = document.querySelector('#setup-content');
-      const panel = document.querySelector('#settings-panel-archive');
+      const column = document.querySelector('.ui2-shell-main-column');
+      const main = document.querySelector('#ui2-main');
+      const topbar = document.querySelector('.ui2-shell-topbar');
+      const lock = document.querySelector('[data-ui2-control="lock"]');
       for (let i = 0; i < 25; i++) {
         const p = document.createElement('p');
-        p.textContent = `Long overflow qualification paragraph ${i}: ${'Document controls must remain reachable. '.repeat(9)}`;
-        panel.append(p);
+        p.textContent = `Long overflow qualification paragraph ${i}: ${'Settings controls must remain reachable. '.repeat(9)}`;
+        main.append(p);
       }
-      const footer = dialog.querySelector('.dialog-footer');
-      const header = dialog.querySelector('.dialog-header');
-      content.scrollTop = content.scrollHeight;
-      const cr = content.getBoundingClientRect();
-      const fr = footer.getBoundingClientRect();
-      const hr = header.getBoundingClientRect();
+      const last = document.createElement('button');
+      last.type = 'button';
+      last.dataset.qualification = 'last-control';
+      last.textContent = 'Qualification end';
+      main.append(last);
+      column.scrollTop = column.scrollHeight;
+      const tr = topbar.getBoundingClientRect();
+      const lr = last.getBoundingClientRect();
+      const lockRect = lock.getBoundingClientRect();
       return {
-        dialogOpen: dialog.hasAttribute('open'),
-        headerVisible: hr.top >= -1 && hr.bottom <= innerHeight + 1,
-        footerVisible: fr.top >= -1 && fr.bottom <= innerHeight + 1,
-        scrollable: content.scrollHeight > content.clientHeight && content.scrollTop > 0,
-        noHorizontalOverflow: dialog.scrollWidth <= dialog.clientWidth + 1,
-        scrollAreaAboveFooter: cr.bottom <= fr.top + 1,
-        archiveTabSelected: document.querySelector('#settings-tab-archive')?.getAttribute('aria-selected') === 'true',
-        genericImportReachable: !!document.querySelector('#settings-panel-archive [data-action="import-generic"]'),
+        settingsOpen: location.hash === '#/settings',
+        topbarVisible: tr.top >= -1 && tr.bottom <= innerHeight + 1,
+        lockVisible: lockRect.width > 0 && lockRect.top >= -1 && lockRect.bottom <= innerHeight + 1,
+        scrollable: column.scrollHeight > column.clientHeight && column.scrollTop > 0,
+        noHorizontalOverflow: document.documentElement.scrollWidth <= innerWidth + 1 && column.scrollWidth <= column.clientWidth + 1,
+        lastControlBelowTopbar: lr.top >= tr.bottom - 1 && lr.bottom <= innerHeight + 1,
       };
     });
-    // A DOM node alone is not reachability: normal Playwright clicks must scroll to
-    // the real import button and execute its safe no-file validation, then close via Done.
-    await page.locator('#settings-panel-archive [data-action="import-generic"]').click();
-    await expect(page.locator('[data-generic-status]')).toHaveText('Choose a JSON, Markdown or HTML file first.');
-    await page.locator('#setup-dialog .dialog-footer [data-action="close-setup"]').click();
-    await expect(page.locator('#setup-dialog')).not.toBeVisible();
-    await expect(page.locator('.onboarding-workspace')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Open full capture settings', exact: true })).toBeFocused();
+    // A DOM node alone is not reachability: a normal Playwright click must reach the last control.
+    await page.locator('[data-qualification="last-control"]').click();
+    await expect(page.locator('[data-qualification="last-control"]')).toBeFocused();
     results.push({ viewport: `${width}x${height}`, ...result });
     assert.ok(Object.values(result).every(Boolean), `Settings visual regression at ${width}x${height}: ${JSON.stringify(result)}`);
   }
