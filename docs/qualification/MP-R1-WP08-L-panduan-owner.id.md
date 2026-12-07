@@ -2,7 +2,7 @@
 
 Panduan ini untuk gate **L** di MP-ADR-018 ("Gates and evidence", bagian L). Kamu menjalankannya sendiri dengan tangan, di **Windows x64**, pada **arsip sementara** yang terpisah dari arsip aslimu.
 
-- **Status saat dokumen ini dibuat:** `NOT_RUN`. Belum ada laporan dari owner.
+- **Status:** **LULUS** (keputusan owner, 2026-12-06) pada `22a0e3b`. Hasil, temuan, dan catatan untuk WP berikutnya: [`MP-R1-WP08-L-hasil.md`](MP-R1-WP08-L-hasil.md).
 - **Urutan gate:** C (uji sintetis) → IR (review independen pada SHA yang lulus C) → **L (panduan ini)**. Jalankan L hanya pada SHA yang sudah lulus C dan sudah direview IR. Gate yang satu tidak menggantikan gate yang lain, dan CI hosted tidak pernah menggantikan L.
 - **Dua sel wajib (D4):** **Claude** dan **aplikasi Gemini**. Kalau salah satu diblokir oleh Anthropic atau Google (paket, wilayah, fitur, perilaku protokol), tulis `PROVIDER_BLOCKED` beserta buktinya. Sel itu tidak boleh ditandai PASS, dihapus, atau diganti klien lain tanpa keputusan owner.
 - **Aturan agen (D7):** agen tidak pernah membuka, mengendalikan, atau masuk ke claude.ai, Gemini, Tailscale, atau akun apa pun. Semua langkah di bawah dilakukan oleh kamu sendiri. Agen tidak pernah meminta atau menyimpan PIN, secret, atau nama tailnet.

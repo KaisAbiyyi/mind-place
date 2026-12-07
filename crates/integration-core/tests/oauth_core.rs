@@ -6,7 +6,7 @@ use mind_place_integration::oauth::{
     pkce_s256, AuthorizeError, AuthorizeRequest, Budget, ClientClass, ClientMode, ConnectionFacts,
     ConsentOutcome, GatewayHost, LimitDecision, LimitKey, Limits, ManualClock, OAuthCore,
     RegisteredClient, TokenAuthMethod, TokenError, TokenRequest, TokenResponse, Window,
-    ACCESS_TOKEN_TTL_MS, AUTH_CODE_TTL_MS, REFRESH_TOKEN_TTL_MS,
+    ACCESS_TOKEN_TTL_MS, AUTH_CODE_TTL_MS, MAX_STATE_PARAM_LEN, REFRESH_TOKEN_TTL_MS,
 };
 use mind_place_integration::ClientAuthority;
 use mind_place_security::SecurityGate;
@@ -338,6 +338,35 @@ fn c3_redirect_not_on_the_class_allow_list_never_redirects() {
     // The allowed forms work.
     h.connect(&gemini, GEMINI_CB);
     h.connect(&claude, CLAUDE_CB);
+}
+
+#[test]
+fn long_opaque_state_from_the_gemini_app_is_accepted_and_echoed() {
+    let h = Harness::new();
+    let gemini = h.register(ClientClass::GeminiApp, ClientMode::Confidential);
+    // Gate L (2026-12-06): the Gemini app sends a ~1000-character state.
+    let long = "AMskz5-_".repeat(125);
+    let mut request = h.authorize_req(&gemini, GEMINI_CB);
+    request.state = Some(long.clone());
+    let handle = h
+        .core
+        .authorize(&h.state, &h.security, &request)
+        .expect("a Gemini-sized state must not be refused");
+    h.core.approve(&h.state, &h.security, &handle.id).unwrap();
+    let ConsentOutcome::Redirect(url) = handle.outcome.borrow().clone() else {
+        panic!("approval must redirect");
+    };
+    assert!(
+        url.contains(&format!("&state={long}")),
+        "state is echoed unchanged"
+    );
+
+    let mut too_long = h.authorize_req(&gemini, GEMINI_CB);
+    too_long.state = Some("a".repeat(MAX_STATE_PARAM_LEN + 1));
+    assert_eq!(
+        h.core.authorize(&h.state, &h.security, &too_long).err(),
+        Some(AuthorizeError::NoRedirect("invalid_request"))
+    );
 }
 
 #[test]
