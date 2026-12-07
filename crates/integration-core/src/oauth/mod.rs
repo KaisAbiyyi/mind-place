@@ -740,13 +740,14 @@ impl OAuthCore {
     /// request, code, access token and refresh token, and resets rate
     /// counters. Tripped breakers stay tripped (only the owner resets them).
     pub fn revoke_all(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.clear();
-        } else {
-            // Poisoned: replace the contents wholesale.
-            self.inner.clear_poison();
-            if let Ok(mut inner) = self.inner.lock() {
-                *inner = Inner::default();
+        match self.inner.lock() {
+            Ok(mut inner) => inner.clear(),
+            Err(poisoned) => {
+                // Poisoned: replace the contents wholesale. The error already
+                // holds the guard, so use it; locking again here would
+                // deadlock this thread.
+                *poisoned.into_inner() = Inner::default();
+                self.inner.clear_poison();
             }
         }
         if let Ok(mut limiter) = self.limiter.lock() {
@@ -1413,6 +1414,47 @@ mod tests {
         ] {
             assert!(GatewayHost::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn revoke_all_recovers_from_a_poisoned_lock() {
+        let core = Arc::new(OAuthCore::new(
+            GatewayHost::parse("machine.tailnet-name.ts.net").unwrap(),
+            Arc::new(ManualClock::default()),
+            Limits::default(),
+        ));
+        core.inner.lock().unwrap().access.insert(
+            "synthetic".to_owned(),
+            Access {
+                client_state_id: "client".to_owned(),
+                credential_hash: "hash".to_owned(),
+                family: 1,
+                epoch: 1,
+                expires_ms: 1,
+            },
+        );
+        let holder = core.clone();
+        let poisoner = std::thread::spawn(move || {
+            let _guard = holder.inner.lock().unwrap();
+            panic!("poison the state lock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(core.inner.is_poisoned());
+
+        // On its own thread, so a relock deadlock fails the test instead of
+        // hanging the run.
+        let (done, finished) = std::sync::mpsc::channel();
+        let revoker = core.clone();
+        std::thread::spawn(move || {
+            revoker.revoke_all();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("revoke_all hung or panicked on a poisoned lock");
+
+        assert!(!core.inner.is_poisoned());
+        assert_eq!(core.live_counts(), (0, 0, 0, 0));
     }
 
     #[test]
