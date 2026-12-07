@@ -798,6 +798,9 @@ fn cloud_tier_raw_reads_cannot_split_a_secret_past_the_mask() {
             "{snippet}"
         );
         assert!(!snippet.contains("snippet withheld"), "{snippet}");
+        // The reply says text was changed: at least the key and the link.
+        let reported = content["secret_shield"]["masked"].as_u64().unwrap();
+        assert!(reported >= 2, "query {query}: {reported}");
         hit = hits[0].clone();
     }
 

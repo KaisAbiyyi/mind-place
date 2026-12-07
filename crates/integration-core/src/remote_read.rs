@@ -10,7 +10,7 @@
 //!
 //! Masking itself lives in [`crate::secret_shield`]; the owner's per-client
 //! read grants remain the real boundary.
-use crate::{IntegrationError, Result};
+use crate::{secret_shield, IntegrationError, Result};
 use mind_place_index::{FetchGranularity, FetchRequest, QueryTerm};
 
 /// Largest `budget.max_bytes` a cloud `memory_fetch` may ask for (the local
@@ -18,13 +18,10 @@ use mind_place_index::{FetchGranularity, FetchRequest, QueryTerm};
 /// cursor contract (same request, same budget) stays exact.
 pub const CLOUD_MAX_FETCH_BYTES: usize = 64 * 1024;
 
-/// Target length of a cloud search snippet, in bytes of masked text (a mask
-/// marker cut by the window is kept whole, so a snippet may run a few bytes
-/// over).
+/// Target length of a cloud search snippet, in bytes of masked text. A mask
+/// marker cut by the window is kept whole, so a snippet may run over by less
+/// than one marker at each end (plus the ellipses), never more.
 pub const REMOTE_SNIPPET_BYTES: usize = 240;
-
-/// The start of every Secret-Shield marker.
-const MARKER_OPEN: &str = "[masked";
 
 /// Refuses cloud fetches the local tier would allow: a whole-revision read,
 /// or a byte budget above [`CLOUD_MAX_FETCH_BYTES`]. Refused like any other
@@ -127,25 +124,27 @@ fn floor_boundary(text: &str, mut at: usize) -> usize {
     at
 }
 
-/// The `[` of the marker that `at` falls strictly inside, if any.
-fn enclosing_marker(text: &str, at: usize) -> Option<usize> {
+/// The byte range of the exact Secret-Shield marker that `at` falls strictly
+/// inside, if any. Only whole marker literals count: message text is
+/// untrusted, and a look-alike such as an unclosed `[masked` must not move a
+/// window, or it could stretch a snippet to the whole message.
+fn enclosing_marker(text: &str, at: usize) -> Option<(usize, usize)> {
     let open = text[..at].rfind('[')?;
-    (text[open..].starts_with(MARKER_OPEN) && !text[open..at].contains(']')).then_some(open)
+    let marker = secret_shield::MARKERS
+        .iter()
+        .find(|marker| text[open..].starts_with(*marker))?;
+    let close = open + marker.len();
+    (at < close).then_some((open, close))
 }
 
 /// If `start` falls inside a marker, moves it back to the marker's `[`.
 fn widen_start_to_marker(text: &str, start: usize) -> usize {
-    enclosing_marker(text, start).unwrap_or(start)
+    enclosing_marker(text, start).map_or(start, |(open, _)| open)
 }
 
 /// If `end` falls inside a marker, moves it forward past the marker's `]`.
 fn widen_end_to_marker(text: &str, end: usize) -> usize {
-    match enclosing_marker(text, end) {
-        Some(_) => text[end..]
-            .find(']')
-            .map_or(text.len(), |close| end + close + 1),
-        None => end,
-    }
+    enclosing_marker(text, end).map_or(end, |(_, close)| close)
 }
 
 #[cfg(test)]
@@ -208,13 +207,43 @@ mod tests {
             "b ".repeat(200)
         );
         let snippet = masked_snippet(&masked, &q("zzz"));
-        let opens = snippet.matches(MARKER_OPEN).count();
+        let opens = snippet.matches("[masked").count();
         let whole = snippet.matches(MASK_PRIVATE_URL).count();
         assert_eq!(opens, whole, "{snippet}");
         // Start inside a marker: widened back to its bracket.
         let text = format!("x {MASK_SECRET} y");
         assert_eq!(widen_start_to_marker(&text, 6), 2);
         assert_eq!(widen_end_to_marker(&text, 6), 2 + MASK_SECRET.len());
+    }
+
+    #[test]
+    fn marker_look_alikes_never_stretch_a_snippet() {
+        let filler = "b ".repeat(40_000);
+        let lead = "a ".repeat(REMOTE_SNIPPET_BYTES / 2 - 4);
+        // Untrusted text can hold an unclosed or unknown "[masked", before
+        // the window, across either of its edges, or closed far away.
+        for text in [
+            format!("[masked {filler}"),
+            format!("{lead}[masked private {filler}"),
+            format!("{lead}[masked private {filler}] end"),
+            format!("[masked {filler}espresso {filler}"),
+        ] {
+            for query in ["zzz", "espresso"] {
+                let snippet = masked_snippet(&text, &q(query));
+                assert!(
+                    snippet.len() <= REMOTE_SNIPPET_BYTES + 8,
+                    "{query}: {} bytes",
+                    snippet.len()
+                );
+            }
+        }
+        // Every real marker is still kept whole.
+        for marker in secret_shield::MARKERS {
+            let text = format!("x {marker} y");
+            let inside = 2 + marker.len() / 2;
+            assert_eq!(widen_start_to_marker(&text, inside), 2, "{marker}");
+            assert_eq!(widen_end_to_marker(&text, inside), 2 + marker.len());
+        }
     }
 
     #[test]

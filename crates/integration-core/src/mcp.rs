@@ -546,7 +546,8 @@ pub fn dispatch(
             // the reader knows text was changed.
             let mut payload = payload;
             if matches!(caller, Authenticated::Cloud { .. }) {
-                // `memory_fetch` already masked before slicing; keep its count.
+                // `memory_search` and `memory_fetch` already masked before
+                // cutting; keep their count.
                 let earlier = payload
                     .pointer("/secret_shield/masked")
                     .and_then(Value::as_u64)

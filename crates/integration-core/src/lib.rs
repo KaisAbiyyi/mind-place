@@ -510,15 +510,25 @@ impl<'a> IntegrationCore<'a> {
                     let request: RetrievalRequest = serde_json::from_value(call.arguments.clone())
                         .map_err(|_| IntegrationError::InvalidArguments)?;
                     let mut found = self.index.retrieve_scoped(&request, &mut *visible, scope)?;
+                    let mut shielded = None;
                     if disclosure == Disclosure::Remote {
                         // The index snippet is cut and highlighted from
                         // unmasked text, so a secret could slip through in
                         // pieces. Replace it with one cut from the masked
                         // whole message.
                         let mut check = || self.check_index(lease, &mut authorize_read);
-                        self.mask_remote_snippets(&mut found.hits, &request.queries, &mut check)?;
+                        shielded = Some(self.mask_remote_snippets(
+                            &mut found.hits,
+                            &request.queries,
+                            &mut check,
+                        )?);
                     }
-                    serde_json::to_value(found).map_err(|_| IntegrationError::Serialization)?
+                    let mut value =
+                        serde_json::to_value(found).map_err(|_| IntegrationError::Serialization)?;
+                    if let Some(masked) = shielded {
+                        value["secret_shield"] = serde_json::json!({"masked": masked});
+                    }
+                    value
                 }
                 ToolName::MemoryFetch => {
                     let request: FetchRequest = serde_json::from_value(call.arguments.clone())
@@ -723,12 +733,13 @@ impl<'a> IntegrationCore<'a> {
     /// and verified once; only the hit messages are masked and kept. A hit
     /// whose message cannot be read back keeps no snippet at all
     /// ([`REMOTE_SNIPPET`]); a failed authority or lease check fails the call.
+    /// Returns how many replacements masking made in the hit messages.
     fn mask_remote_snippets(
         &self,
         hits: &mut [mind_place_index::RetrievalHit],
         queries: &[mind_place_index::QueryTerm],
         check: &mut impl FnMut() -> mind_place_index::Result<()>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         use std::collections::{BTreeMap, BTreeSet};
         type Revision = (String, String, String);
         let mut wanted: BTreeMap<Revision, BTreeSet<String>> = BTreeMap::new();
@@ -743,6 +754,7 @@ impl<'a> IntegrationCore<'a> {
                 .insert(hit.message_id.clone());
         }
         let mut masked: BTreeMap<(Revision, String), String> = BTreeMap::new();
+        let mut replaced = 0usize;
         for (revision, message_ids) in wanted {
             let (source_id, archive_id, snapshot_id) = &revision;
             let read = match self.archive {
@@ -769,7 +781,8 @@ impl<'a> IntegrationCore<'a> {
             };
             for message in capture.messages {
                 if message_ids.contains(&message.id) {
-                    let (text, _) = secret_shield::mask_text(&message.text);
+                    let (text, count) = secret_shield::mask_text(&message.text);
+                    replaced += count;
                     masked.insert((revision.clone(), message.id), text);
                 }
             }
@@ -789,7 +802,7 @@ impl<'a> IntegrationCore<'a> {
                 None => REMOTE_SNIPPET.to_owned(),
             };
         }
-        Ok(())
+        Ok(replaced)
     }
 
     fn check_index(

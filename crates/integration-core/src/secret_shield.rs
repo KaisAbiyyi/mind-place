@@ -26,6 +26,10 @@ pub const MASK_SECRET: &str = "[masked secret]";
 pub const MASK_PRIVATE_KEY: &str = "[masked private key]";
 pub const MASK_PRIVATE_URL: &str = "[masked private link]";
 
+/// Every exact marker a rule can leave in text (`[masked]` is the one the
+/// rules that keep a prefix write).
+pub(crate) const MARKERS: [&str; 4] = ["[masked]", MASK_SECRET, MASK_PRIVATE_KEY, MASK_PRIVATE_URL];
+
 struct Rule {
     pattern: Regex,
     replacement: &'static str,
@@ -72,9 +76,9 @@ fn rules() -> &'static [Rule] {
                     r"|(?:sk|rk|pk)_live_[A-Za-z0-9]{20,}",
                     r"|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}",
                     r"|mpc_v1_[A-Za-z0-9_\-]{16,}",
-                    // Mind Place's own gateway OAuth tokens: access, refresh,
-                    // authorization code and consent ticket.
-                    r"|mpg_(?:at|rt|ac|cn)_v1_[A-Za-z0-9_\-]{16,}",
+                    // Mind Place's own gateway OAuth secrets: access, refresh,
+                    // authorization code, consent ticket and client secret.
+                    r"|mpg_(?:at|rt|ac|cn|cs)_v1_[A-Za-z0-9_\-]{16,}",
                     r")"
                 ),
                 MASK_SECRET,
@@ -167,6 +171,7 @@ mod tests {
             ("mpg_rt", "_v1_AbCdEfGhIjKlMnOpQrSt-_0123"),
             ("mpg_ac", "_v1_AbCdEfGhIjKlMnOpQrSt"),
             ("mpg_cn", "_v1_AbCdEfGhIjKlMnOpQrSt"),
+            ("mpg_cs", "_v1_0123456789abcdef0123456789abcdef"),
             ("eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
         ] {
             let secret = format!("{prefix}{rest}");
