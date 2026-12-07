@@ -37,6 +37,12 @@ export interface ChooseChatsOptions {
   parent?: HTMLElement;
   /** Called once after access was saved or removed, so the host can refresh. */
   onSaved?: () => void;
+  /**
+   * The app reads through the remote gateway (Claude or Gemini on the web).
+   * Chats it may read leave this computer for that AI provider, so the dialog
+   * says so in plain words on both steps (MP-ADR-018 Amendment 1).
+   */
+  remote?: boolean;
 }
 
 const PAGE_SIZE = 25;
@@ -91,6 +97,19 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
   const lead = doc.createElement("p");
   lead.className = "ui2-lead";
   lead.textContent = i18n.t("grants.lead", { app });
+
+  // Remote apps only: the plain-words notice that allowed chats are sent to
+  // the AI provider, with best-effort hiding of passwords and keys.
+  const remoteNotice = (): HTMLElement[] =>
+    options.remote
+      ? [
+          createUi2Banner(doc, {
+            tone: "neutral",
+            title: i18n.t("grants.remoteNoticeTitle", { app }),
+            message: i18n.t("grants.remoteNoticeBody", { app }),
+          }),
+        ]
+      : [];
 
   const search = createUi2Field(doc, {
     label: i18n.t("grants.search"),
@@ -261,7 +280,16 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
   }
 
   function renderChoose(): void {
-    body.replaceChildren(lead, search.element, summary, chooseMessage, listHost, moreButton, removeAll.element);
+    body.replaceChildren(
+      lead,
+      ...remoteNotice(),
+      search.element,
+      summary,
+      chooseMessage,
+      listHost,
+      moreButton,
+      removeAll.element,
+    );
     footer.replaceChildren(cancelButton, reviewButton);
     updateChrome();
   }
@@ -287,7 +315,7 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
     intro.textContent = i18n.t("grants.reviewBody", { app });
     const reviewMessage = doc.createElement("div");
     reviewMessage.hidden = true;
-    const sections: HTMLElement[] = [head, intro];
+    const sections: HTMLElement[] = [head, intro, ...remoteNotice()];
     const section = (key: "grants.willAllow" | "grants.willRemove", rows: GrantableChat[]) => {
       if (rows.length === 0) return;
       const line = doc.createElement("p");

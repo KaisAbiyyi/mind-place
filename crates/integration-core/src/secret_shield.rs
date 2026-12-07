@@ -12,7 +12,8 @@
 //!
 //! Raw reads are also masked before they are cut: `memory_fetch` runs
 //! [`mask_text`] over each whole message ahead of the client's budget and
-//! cursor, and `memory_search` withholds its snippet.
+//! cursor, and `memory_search` cuts its snippet from the masked whole
+//! message, never from the index's own (unmasked) snippet.
 //!
 //! Masking never lengthens a string without bound (each match becomes a short
 //! marker) and never touches object keys, numbers or booleans, so the reply
@@ -71,6 +72,9 @@ fn rules() -> &'static [Rule] {
                     r"|(?:sk|rk|pk)_live_[A-Za-z0-9]{20,}",
                     r"|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}",
                     r"|mpc_v1_[A-Za-z0-9_\-]{16,}",
+                    // Mind Place's own gateway OAuth tokens: access, refresh,
+                    // authorization code and consent ticket.
+                    r"|mpg_(?:at|rt|ac|cn)_v1_[A-Za-z0-9_\-]{16,}",
                     r")"
                 ),
                 MASK_SECRET,
@@ -159,6 +163,10 @@ mod tests {
             ("hf", "_AbCdEfGhIjKlMnOpQrStUvWxYz012345"),
             ("sk_live", "_AbCdEfGhIjKlMnOpQrSt"),
             ("mpc_v1", "_AbCdEfGhIjKlMnOpQrSt"),
+            ("mpg_at", "_v1_AbCdEfGhIjKlMnOpQrSt"),
+            ("mpg_rt", "_v1_AbCdEfGhIjKlMnOpQrSt-_0123"),
+            ("mpg_ac", "_v1_AbCdEfGhIjKlMnOpQrSt"),
+            ("mpg_cn", "_v1_AbCdEfGhIjKlMnOpQrSt"),
             ("eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
         ] {
             let secret = format!("{prefix}{rest}");

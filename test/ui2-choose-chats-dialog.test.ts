@@ -20,7 +20,9 @@ interface Call {
   args: Record<string, unknown>;
 }
 
-function setup(options: { chats?: GrantableChat[]; failList?: boolean; failSave?: boolean; locale?: "en" | "id" } = {}) {
+function setup(
+  options: { chats?: GrantableChat[]; failList?: boolean; failSave?: boolean; locale?: "en" | "id"; remote?: boolean } = {},
+) {
   const dom = new JSDOM("<!doctype html><body><button id=\"opener\">open</button></body>", {
     pretendToBeVisual: true,
   });
@@ -57,6 +59,7 @@ function setup(options: { chats?: GrantableChat[]; failList?: boolean; failSave?
     invoke,
     client: { id: "client:v1:abc", displayName: "Claude Code" },
     opener,
+    remote: options.remote,
     onSaved: () => {
       saved += 1;
     },
@@ -177,4 +180,30 @@ test("Indonesian copy ships with English, product names stay untranslated, Escap
   assert.doesNotMatch(text, /Choose chats|chats allowed|Pilih chat/);
   dialog.dialog.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   assert.equal(dialog.isOpen(), false);
+});
+
+test("remote apps get a plain-words notice on both steps, in English and Indonesian; local apps do not", async () => {
+  for (const [locale, title, body] of [
+    ["en", /The chats you allow are sent to Claude Code's AI provider/, /cannot catch everything/],
+    ["id", /Obrolan yang kamu izinkan dikirim ke penyedia AI Claude Code/, /tidak bisa menangkap semuanya/],
+  ] as const) {
+    const { doc, tick, dialog } = setup({ remote: true, locale });
+    await tick();
+    const chooseText = dialog.dialog.textContent ?? "";
+    assert.match(chooseText, title);
+    assert.match(chooseText, body);
+    assert.doesNotMatch(chooseText, /\{app\}/);
+    doc.querySelectorAll<HTMLButtonElement>("[role=switch]")[1]!.click();
+    const review = [...doc.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      /Review changes|Tinjau/.test(b.textContent ?? ""),
+    );
+    assert.ok(review, "review button");
+    review.click();
+    assert.match(dialog.dialog.textContent ?? "", title);
+    dialog.close();
+  }
+  const local = setup();
+  await local.tick();
+  assert.doesNotMatch(local.dialog.dialog.textContent ?? "", /AI provider/);
+  local.dialog.close();
 });

@@ -2,7 +2,7 @@
 //! All fetches are resolved from a stable indexed source+snapshot, never from
 //! arbitrary filesystem paths or transient FTS row IDs.
 use crate::{verify_snapshot, CaptureArchiveReader, IndexError, IndexStore, Result};
-use mind_place_archive::{ArchiveStore, Conversation};
+use mind_place_archive::{ArchiveStore, Conversation, Message};
 use mind_place_state::{canonical_source_id, SourceDescriptor, SourceKey};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -398,24 +398,15 @@ impl IndexStore {
             message_index: start,
             byte_offset: 0,
         });
-        // Each selected message is viewed once, on first use.
-        let mut viewed = std::collections::BTreeMap::<usize, String>::new();
-        let mut text_of = |index: usize| -> std::borrow::Cow<'_, str> {
-            match view {
-                Some(view) => std::borrow::Cow::Owned(
-                    viewed
-                        .entry(index)
-                        .or_insert_with(|| view(&messages[index].text))
-                        .clone(),
-                ),
-                None => std::borrow::Cow::Borrowed(messages[index].text.as_str()),
-            }
-        };
+        // Each selected message is viewed once, on first use, and borrowed
+        // from this cache afterwards (no per-lookup copy).
+        let mut viewed: Vec<Option<String>> = vec![None; end - start];
         if cursor.message_index < start
             || cursor.message_index > end
             || (cursor.message_index == end && cursor.byte_offset != 0)
             || (cursor.message_index < end
-                && !text_of(cursor.message_index).is_char_boundary(cursor.byte_offset))
+                && !viewed_text(messages, &mut viewed, start, cursor.message_index, view)
+                    .is_char_boundary(cursor.byte_offset))
         {
             return Err(IndexError::InvalidQuery);
         }
@@ -444,7 +435,7 @@ impl IndexStore {
                 break;
             }
             let message = &messages[cursor.message_index];
-            let text = text_of(cursor.message_index);
+            let text = viewed_text(messages, &mut viewed, start, cursor.message_index, view);
             let remaining = &text[cursor.byte_offset..];
             let available = cap - used;
             let mut take = remaining.len().min(available);
@@ -500,6 +491,22 @@ impl IndexStore {
             truncation_reason: if truncated { reason } else { None },
             next_cursor: truncated.then_some(cursor),
         })
+    }
+}
+
+/// The text of selected message `index`: the original, or (with a view) the
+/// viewed whole message, computed on first use and cached in `viewed`, which
+/// holds one slot per message in `start..start + viewed.len()`.
+fn viewed_text<'a>(
+    messages: &'a [Message],
+    viewed: &'a mut [Option<String>],
+    start: usize,
+    index: usize,
+    view: Option<TextView<'_>>,
+) -> &'a str {
+    match view {
+        Some(view) => viewed[index - start].get_or_insert_with(|| view(&messages[index].text)),
+        None => &messages[index].text,
     }
 }
 

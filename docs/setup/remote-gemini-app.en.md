@@ -1,6 +1,6 @@
 # Connect the Gemini app to Mind Place
 
-The Gemini app can read your Mind Place **curated memory** (topics, notes, links and short quotes) through remote access, and it can search the **chats you choose to allow**. It can only read, and only after you allow each sign-in. Chats you did not allow stay invisible to it. Writing and bulk tools stay with apps on your own computer.
+The Gemini app can read your Mind Place **curated memory** (topics, notes, links and short quotes) through remote access, and it can search the **chats you choose to allow**. It can only read, and only after you allow each sign-in. Chats you did not allow stay invisible to it. Writing and bulk tools stay with apps on your own computer. Chat reads are one message or a few around it at a time (at most 64 KiB), and obvious secrets and private links are masked before text leaves your computer, best-effort: do not allow chats that hold secrets you would not share with Google.
 
 ## Before you start
 

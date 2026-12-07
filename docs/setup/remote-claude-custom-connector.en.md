@@ -25,10 +25,12 @@ Claude on the web can read your Mind Place **curated memory** (topics, notes, li
 - `topic_index`: the notes in one topic.
 - `curated_node`: one note with its links and short quotes.
 - `curated_edges`: the links between notes in one topic.
-- `memory_search`: search the chats you allowed. Nothing is found in a chat you did not allow.
-- `memory_fetch`: open one message, or a few around it, from an allowed chat.
+- `memory_search`: search the chats you allowed, with a short snippet per hit. Nothing is found in a chat you did not allow.
+- `memory_fetch`: open one message, or a few around it, from an allowed chat. A whole conversation cannot be read in one go, and each read returns at most 64 KiB of text.
 
-Obvious secrets in returned text (API keys, tokens, passwords, private keys, links to your own network) are replaced with "[masked …]" before they leave your computer.
+Claude is told to use the notes first for what is true now, and the chats for details the notes do not hold.
+
+Obvious secrets in returned text (API keys, tokens, passwords, private keys, links to your own network) are replaced with "[masked …]" before they leave your computer, including in search snippets. This is best-effort: do not allow chats that hold secrets you would not share with Anthropic.
 
 ## Stopping and locking
 

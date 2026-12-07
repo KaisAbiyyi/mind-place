@@ -160,75 +160,19 @@ impl Harness {
     /// into state (the owner API refuses it for cloud clients), to prove the
     /// tier, not the grant, decides.
     fn cloud_client(&self, slipped_curation_grant: bool) -> CloudClient {
-        let registered = self
-            .oauth
-            .register_client(
-                &self.state,
-                &self.security,
-                "Claude",
-                ClientClass::Claude,
-                ClientMode::Confidential,
-            )
-            .unwrap();
-        let id = registered.record.id.clone();
-        self.owner()
-            .grant_read_sources(&id, std::slice::from_ref(&self.source))
-            .unwrap();
+        let client = cloud_client_for(
+            &self.oauth,
+            &self.state,
+            &self.security,
+            std::slice::from_ref(&self.source),
+        );
         if slipped_curation_grant {
+            let id = client.registered.record.id.clone();
             assert!(self.owner().grant_curation_topic(&id, TOPIC).is_err());
             assert!(self.state.grant_client_curation_topic(&id, TOPIC).unwrap());
             assert!(self.state.client_has_curation_grant(&id).unwrap());
         }
-        let handle = self
-            .oauth
-            .authorize(
-                &self.state,
-                &self.security,
-                &AuthorizeRequest {
-                    response_type: Some("code".into()),
-                    client_id: Some(registered.client_id().into()),
-                    redirect_uri: Some(CLAUDE_CB.into()),
-                    code_challenge: pkce_s256(VERIFIER),
-                    code_challenge_method: Some("S256".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        self.oauth
-            .approve(&self.state, &self.security, &handle.id)
-            .unwrap();
-        let ConsentOutcome::Redirect(url) = handle.outcome.borrow().clone() else {
-            panic!("approval must redirect");
-        };
-        let code = url
-            .split("code=")
-            .nth(1)
-            .unwrap()
-            .split('&')
-            .next()
-            .unwrap();
-        let tokens = self
-            .oauth
-            .token(
-                &self.state,
-                &self.security,
-                &TokenRequest {
-                    grant_type: Some("authorization_code".into()),
-                    code: Some(Zeroizing::new(code.into())),
-                    redirect_uri: Some(CLAUDE_CB.into()),
-                    code_verifier: Some(Zeroizing::new(VERIFIER.into())),
-                    refresh_token: None,
-                    resource: None,
-                    client_id: Some(registered.client_id().into()),
-                    client_secret: registered.client_secret().map(|s| Zeroizing::new(s.into())),
-                    basic: None,
-                },
-            )
-            .unwrap();
-        CloudClient {
-            access: tokens.access_token().to_owned(),
-            registered,
-        }
+        client
     }
 
     fn call(
@@ -286,6 +230,74 @@ impl Harness {
 
     fn audit_len(&self, client_id: &str) -> usize {
         self.state.client_audit(client_id, 200).unwrap().len()
+    }
+}
+
+/// Registers a cloud client, grants it `sources` and signs it in through the
+/// real authorization-code flow. Works over a plaintext or a vault state.
+fn cloud_client_for(
+    oauth: &OAuthCore,
+    state: &StateStore,
+    security: &SecurityGate,
+    sources: &[String],
+) -> CloudClient {
+    let registered = oauth
+        .register_client(
+            state,
+            security,
+            "Claude",
+            ClientClass::Claude,
+            ClientMode::Confidential,
+        )
+        .unwrap();
+    ClientAuthority::new(state, security)
+        .grant_read_sources(&registered.record.id, sources)
+        .unwrap();
+    let handle = oauth
+        .authorize(
+            state,
+            security,
+            &AuthorizeRequest {
+                response_type: Some("code".into()),
+                client_id: Some(registered.client_id().into()),
+                redirect_uri: Some(CLAUDE_CB.into()),
+                code_challenge: pkce_s256(VERIFIER),
+                code_challenge_method: Some("S256".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    oauth.approve(state, security, &handle.id).unwrap();
+    let ConsentOutcome::Redirect(url) = handle.outcome.borrow().clone() else {
+        panic!("approval must redirect");
+    };
+    let code = url
+        .split("code=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let tokens = oauth
+        .token(
+            state,
+            security,
+            &TokenRequest {
+                grant_type: Some("authorization_code".into()),
+                code: Some(Zeroizing::new(code.into())),
+                redirect_uri: Some(CLAUDE_CB.into()),
+                code_verifier: Some(Zeroizing::new(VERIFIER.into())),
+                refresh_token: None,
+                resource: None,
+                client_id: Some(registered.client_id().into()),
+                client_secret: registered.client_secret().map(|s| Zeroizing::new(s.into())),
+                basic: None,
+            },
+        )
+        .unwrap();
+    CloudClient {
+        access: tokens.access_token().to_owned(),
+        registered,
     }
 }
 
@@ -697,7 +709,7 @@ fn cloud_tier_raw_reads_are_grant_scoped_masked_and_revocable() {
             json!({"name":"memory_fetch","arguments":{
                 "source_id": hit["source_id"], "archive_id": hit["archive_id"],
                 "snapshot_id": hit["snapshot_id"], "granularity": "message",
-                "message_id": hit["message_id"]
+                "message_id": hit["message_id"], "budget": {"max_latency_ms": 30000}
             }}),
         );
         assert_eq!(fetched.status, 200, "{:?}", fetched.body);
@@ -752,15 +764,40 @@ fn cloud_tier_raw_reads_cannot_split_a_secret_past_the_mask() {
     };
     let tail = &FAKE_KEY["sk-proj-".len()..];
 
-    // A query that hits inside the secret would put highlight marks in the
-    // middle of it, so remote search returns no snippet at all.
+    // A query that hits inside the secret or the private link would put
+    // highlight marks in the middle of it in an index snippet. The cloud
+    // snippet is cut from the masked whole message instead: it still gives
+    // the reader context, and holds only markers where the secrets were.
     let mut hit = serde_json::Value::Null;
-    for query in [tail, "proj", "192", "rate limiting"] {
+    for query in [tail, "proj", "192", "admin", "rate limiting"] {
         let content = call("memory_search", json!({"queries":[query]}));
         let hits = content["hits"].as_array().unwrap();
-        assert!(!hits.is_empty(), "{query}");
-        assert!(!content.to_string().contains(tail), "{content}");
-        assert!(!content.to_string().contains(".168.1.20"), "{content}");
+        assert!(!hits.is_empty(), "query {query} found nothing");
+        let encoded = content.to_string();
+        assert!(!encoded.contains(tail), "query {query} leaked the key");
+        assert!(
+            !encoded.contains(&tail[3..11]),
+            "query {query} leaked a key piece"
+        );
+        assert!(
+            !encoded.contains(".168.1.20"),
+            "query {query} leaked the link"
+        );
+        assert!(
+            !encoded.contains("/admin"),
+            "query {query} leaked the link path"
+        );
+        let snippet = hits[0]["snippet"].as_str().unwrap();
+        assert!(
+            snippet.contains("rate limiting"),
+            "query {query}: {snippet}"
+        );
+        assert!(snippet.contains(secret_shield::MASK_SECRET), "{snippet}");
+        assert!(
+            snippet.contains(secret_shield::MASK_PRIVATE_URL),
+            "{snippet}"
+        );
+        assert!(!snippet.contains("snippet withheld"), "{snippet}");
         hit = hits[0].clone();
     }
 
@@ -772,7 +809,8 @@ fn cloud_tier_raw_reads_cannot_split_a_secret_past_the_mask() {
         let mut arguments = json!({
             "source_id": hit["source_id"], "archive_id": hit["archive_id"],
             "snapshot_id": hit["snapshot_id"], "granularity": "message",
-            "message_id": hit["message_id"], "budget": {"max_bytes": 8}
+            "message_id": hit["message_id"],
+            "budget": {"max_bytes": 8, "max_latency_ms": 30000}
         });
         if !cursor.is_null() {
             arguments["cursor"] = cursor.clone();
@@ -899,4 +937,337 @@ fn cloud_tier_reads_curated_memory_through_the_envelope_scoped_and_masked() {
     assert!(local["result"]["structuredContent"]
         .get("secret_shield")
         .is_none());
+}
+
+/// Amendment 1 follow-up #4: the cloud tier refuses whole-revision fetches
+/// and byte budgets above 64 KiB, and says so in its listing.
+#[test]
+fn cloud_tier_fetch_is_bounded_tighter_than_local() {
+    let h = Harness::new();
+    let cloud = h.cloud_client(false);
+    let hit_reply = h.cloud(
+        &cloud.access,
+        true,
+        "tools/call",
+        json!({"name":"memory_search","arguments":{"queries":["rate limiting"]}}),
+    );
+    assert_eq!(hit_reply.status, 200, "{:?}", hit_reply.body);
+    let hit = hit_reply.body.unwrap()["result"]["structuredContent"]["hits"][0].clone();
+    let fetch = |granularity: &str, max_bytes: Option<u64>| {
+        let mut arguments = json!({
+            "source_id": hit["source_id"], "archive_id": hit["archive_id"],
+            "snapshot_id": hit["snapshot_id"], "granularity": granularity
+        });
+        if granularity != "revision" {
+            arguments["message_id"] = hit["message_id"].clone();
+        }
+        if let Some(max_bytes) = max_bytes {
+            arguments["budget"] = json!({"max_bytes": max_bytes, "max_estimated_tokens": 65536, "max_latency_ms": 30000});
+        }
+        h.cloud(
+            &cloud.access,
+            true,
+            "tools/call",
+            json!({"name":"memory_fetch","arguments":arguments}),
+        )
+    };
+    let cap = mind_place_integration::remote_read::CLOUD_MAX_FETCH_BYTES as u64;
+    for (granularity, max_bytes, status) in [
+        ("message", None, 200),
+        ("window", None, 200),
+        ("message", Some(cap), 200),
+        ("message", Some(cap + 1), 400),
+        ("revision", None, 400),
+        ("revision", Some(1024), 400),
+    ] {
+        let reply = fetch(granularity, max_bytes);
+        assert_eq!(
+            reply.status, status,
+            "{granularity} {max_bytes:?}: {:?}",
+            reply.body
+        );
+        if status != 200 {
+            assert!(!reply.body.unwrap().to_string().contains("rate limiting"));
+        }
+    }
+    // The same requests are still open on the local tier.
+    let local = h.local_curator();
+    let local_reply = h.call(
+        Tier::Local,
+        local.credential(),
+        true,
+        "tools/call",
+        json!({"name":"memory_fetch","arguments":{
+            "source_id": hit["source_id"], "archive_id": hit["archive_id"],
+            "snapshot_id": hit["snapshot_id"], "granularity": "revision",
+            "budget": {"max_bytes": cap + 1, "max_estimated_tokens": 65536, "max_latency_ms": 30000}
+        }}),
+    );
+    assert_eq!(local_reply.status, 200, "{:?}", local_reply.body);
+
+    // The listing states the bounds and sends a model to curated first.
+    let listed = h.cloud(&cloud.access, true, "tools/list", json!({}));
+    assert_eq!(listed.status, 200);
+    let tools = listed.body.unwrap()["result"]["tools"].clone();
+    let tool = |name: &str| {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let fetch_tool = tool("memory_fetch");
+    assert_eq!(
+        fetch_tool["inputSchema"]["properties"]["granularity"]["enum"],
+        json!(["message", "window"])
+    );
+    assert_eq!(
+        fetch_tool["inputSchema"]["properties"]["budget"]["properties"]["max_bytes"]["maximum"],
+        json!(cap)
+    );
+    let search_text = tool("memory_search")["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(search_text.contains("curated"), "{search_text}");
+    assert!(tool("topic_index")["description"]
+        .as_str()
+        .unwrap()
+        .contains("what is true now"));
+    // The local listing is unchanged.
+    let local_fetch = mcp::catalog()
+        .into_iter()
+        .find(|t| t["name"] == "memory_fetch")
+        .unwrap();
+    assert_eq!(
+        local_fetch["inputSchema"]["properties"]["granularity"]["enum"],
+        json!(["message", "window", "revision"])
+    );
+}
+
+/// IR finding #3b: a grant revoked or rotated while a client pages through a
+/// message closes the very next page, with no partial text.
+#[test]
+fn cloud_tier_grant_revoke_or_rotation_mid_paging_fails_the_next_page_closed() {
+    let h = Harness::new();
+    let hidden = h.seed_curated();
+    let cloud = h.cloud_client(false);
+    let id = cloud.registered.record.id.clone();
+    let hit_reply = h.cloud(
+        &cloud.access,
+        true,
+        "tools/call",
+        json!({"name":"memory_search","arguments":{"queries":["rate limiting"]}}),
+    );
+    let hit = hit_reply.body.unwrap()["result"]["structuredContent"]["hits"][0].clone();
+    let page = |cursor: &Value| {
+        let mut arguments = json!({
+            "source_id": hit["source_id"], "archive_id": hit["archive_id"],
+            "snapshot_id": hit["snapshot_id"], "granularity": "message",
+            "message_id": hit["message_id"],
+            "budget": {"max_bytes": 16, "max_latency_ms": 30000}
+        });
+        if !cursor.is_null() {
+            arguments["cursor"] = cursor.clone();
+        }
+        h.cloud(
+            &cloud.access,
+            true,
+            "tools/call",
+            json!({"name":"memory_fetch","arguments":arguments}),
+        )
+    };
+    let first_page = |label: &str| {
+        let reply = page(&Value::Null);
+        assert_eq!(reply.status, 200, "{label}: {:?}", reply.body);
+        let content = reply.body.unwrap()["result"]["structuredContent"].clone();
+        let cursor = content["next_cursor"].clone();
+        assert!(
+            !cursor.is_null(),
+            "{label}: one page cannot hold the message"
+        );
+        cursor
+    };
+    let assert_closed = |label: &str, cursor: &Value| {
+        let reply = page(cursor);
+        assert_eq!(reply.status, 400, "{label}: {:?}", reply.body);
+        let body = reply.body.unwrap().to_string();
+        assert!(!body.contains("segments"), "{label}: {body}");
+        assert!(!body.contains("rate"), "{label}: {body}");
+        assert!(!body.contains("rotation"), "{label}: {body}");
+    };
+
+    // Revoke between page one and page two.
+    let cursor = first_page("revoke");
+    h.owner().revoke_all_read_sources(&id).unwrap();
+    assert_closed("revoke", &cursor);
+
+    // Grant again: paging works. Then rotate the grant to another chat.
+    h.owner()
+        .grant_read_sources(&id, std::slice::from_ref(&h.source))
+        .unwrap();
+    let cursor = first_page("regrant");
+    let second = page(&cursor);
+    assert_eq!(second.status, 200, "{:?}", second.body);
+    h.owner().revoke_all_read_sources(&id).unwrap();
+    h.owner()
+        .grant_read_sources(&id, std::slice::from_ref(&hidden))
+        .unwrap();
+    assert_closed("rotate", &cursor);
+}
+
+/// IR finding #3a: a granted chat that the owner later redacts gives no
+/// search hits on the cloud tier, even before the index is rebuilt, and a
+/// fetch of it fails closed with no text.
+#[cfg(feature = "vault-mcp")]
+#[test]
+fn cloud_tier_redacted_granted_source_has_no_hits_and_fetch_fails_closed() {
+    use mind_place_index::vault_archive::VaultCaptureStore;
+    use mind_place_index::{QueryTerm, RetrievalRequest};
+    use mind_place_security::vault::CryptoVault;
+    use sha2::Digest;
+
+    const GONE: &str = "123e4567-e89b-12d3-a456-426614174011";
+    const KEPT: &str = "123e4567-e89b-12d3-a456-426614174012";
+    let capture = |id: &str, title: &str, text: &str| -> Capture {
+        serde_json::from_value(json!({
+            "schema_version": 1, "provider": "chatgpt", "conversation_id": id,
+            "source_url": format!("https://chatgpt.com/c/{id}"), "title": title,
+            "captured_at": "2026-12-05T10:00:00Z", "capture_method": "manual-dom",
+            "completeness": "partial", "warnings": [],
+            "messages": [{"id": "m-1", "role": "user", "text": text,
+                "format": "plain", "attachments": []}]
+        }))
+        .unwrap()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let security = SecurityGate::open(temp.path().join("security.json")).unwrap();
+    security
+        .initialize(b"synthetic-cloud-vault-secret")
+        .unwrap();
+    let lease = security.require_unlocked().unwrap();
+    let (vault, _recovery, manifest) = CryptoVault::provision(&security, lease).unwrap();
+    let root = temp.path().join("vault");
+    manifest.persist_new(&root).unwrap();
+    let archive = VaultCaptureStore::open(&root, vault, &security, lease).unwrap();
+    archive
+        .save(capture(
+            GONE,
+            "Forgotten plan",
+            "violet harbour plan to forget",
+        ))
+        .unwrap();
+    archive
+        .save(capture(KEPT, "Kept plan", "violet harbour plan to keep"))
+        .unwrap();
+    let state = archive.open_state_store().unwrap();
+    let index = archive.open_index_store().unwrap();
+    index
+        .sync_vault_with_check(&archive, &state, || Ok(()))
+        .unwrap();
+    let source_of = |word: &str| {
+        index
+            .retrieve(&RetrievalRequest {
+                queries: vec![QueryTerm::Text(word.into())],
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .hits[0]
+            .clone()
+    };
+    let gone_hit = source_of("forget");
+    let kept = source_of("keep").source_id;
+    let oauth = OAuthCore::new(
+        GatewayHost::parse("machine.example-tailnet.ts.net").unwrap(),
+        Arc::new(ManualClock::default()),
+        Limits::default(),
+    );
+    let cloud = cloud_client_for(
+        &oauth,
+        &state,
+        &security,
+        &[gone_hit.source_id.clone(), kept.clone()],
+    );
+    let core = IntegrationCore::new_vault(&archive, &index, &security);
+    let auth = oauth.authenticator(&security);
+    let call = |name: &str, arguments: Value| {
+        mcp::dispatch(
+            &core,
+            &state,
+            Tier::Cloud(&auth),
+            &cloud.access,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name": name, "arguments": arguments,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": mcp::MODERN,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }}),
+            mcp::MODERN,
+            Some("tools/call"),
+            Some(name),
+        )
+    };
+    let fetch_gone = || {
+        call(
+            "memory_fetch",
+            json!({
+                "source_id": gone_hit.source_id, "archive_id": gone_hit.archive_id,
+                "snapshot_id": gone_hit.snapshot_id, "granularity": "message",
+                "message_id": gone_hit.message_id, "budget": {"max_latency_ms": 30000}
+            }),
+        )
+    };
+    let hits_for = |query: &str| {
+        let reply = call("memory_search", json!({"queries": [query]}));
+        assert_eq!(reply.status, 200, "{query}: {:?}", reply.body);
+        let body = reply.body.unwrap();
+        (
+            body["result"]["structuredContent"]["hits"]
+                .as_array()
+                .unwrap()
+                .clone(),
+            body.to_string(),
+        )
+    };
+
+    // Before the redaction both granted chats answer, with masked snippets.
+    assert_eq!(hits_for("violet").0.len(), 2);
+    let before = fetch_gone();
+    assert_eq!(before.status, 200, "{:?}", before.body);
+    assert!(before.body.unwrap().to_string().contains("forget"));
+
+    let admin = ClientAuthority::new(&state, &security)
+        .issue("Owner", &[ClientCapability::Admin])
+        .unwrap();
+    let admin_hash = format!("{:x}", sha2::Sha256::digest(admin.credential().as_bytes()));
+    state
+        .redact_source(&admin_hash, &gone_hit.source_id, "Owner redaction")
+        .unwrap();
+    // Index deliberately not rebuilt.
+    let (hits, body) = hits_for("violet");
+    assert_eq!(hits.len(), 1, "{body}");
+    assert_eq!(hits[0]["source_id"], kept.as_str());
+    assert!(
+        !body.contains("Forgotten") && !body.contains("forget"),
+        "{body}"
+    );
+    let (hits, body) = hits_for("forget");
+    assert!(hits.is_empty(), "{body}");
+    // The fetch fails closed with no text. It is refused as revoked access
+    // (403), not as an unknown id (400): this client held the grant, so it
+    // already knew the chat exists, and the shared client-read rule
+    // (MP-7MCP-02) refuses a direct reference to a granted-then-redacted
+    // source before any archive byte is read. Ungranted ids still look
+    // unknown (see `cloud_tier_raw_reads_are_grant_scoped_masked_and_revocable`).
+    let after = fetch_gone();
+    assert_eq!(after.status, 403, "{:?}", after.body);
+    let body = after.body.unwrap().to_string();
+    assert!(
+        !body.contains("forget") && !body.contains("segments"),
+        "{body}"
+    );
 }

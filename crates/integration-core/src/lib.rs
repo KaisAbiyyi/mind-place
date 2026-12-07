@@ -21,6 +21,7 @@ pub mod funnel;
 pub mod mcp;
 pub mod oauth;
 pub mod output_boundary;
+pub mod remote_read;
 pub mod secret_shield;
 pub mod transport;
 pub use clients::{ClientAuthority, IssuedClient, CREDENTIAL_PREFIX};
@@ -36,7 +37,8 @@ pub use curation_write::{
     MAX_SUBMIT_RECORDS,
 };
 
-/// Shown in place of a search snippet on the cloud tier.
+/// Shown in place of a cloud search snippet when the message cannot be read
+/// back from the archive to cut a masked one (the hit itself is still valid).
 const REMOTE_SNIPPET: &str = "[snippet withheld: open the message with memory_fetch]";
 
 /// Where a read's reply goes. `Remote` replies leave for a hosted model.
@@ -509,17 +511,22 @@ impl<'a> IntegrationCore<'a> {
                         .map_err(|_| IntegrationError::InvalidArguments)?;
                     let mut found = self.index.retrieve_scoped(&request, &mut *visible, scope)?;
                     if disclosure == Disclosure::Remote {
-                        // A snippet is cut and highlighted before it can be
-                        // masked, so a secret could slip through in pieces.
-                        for hit in &mut found.hits {
-                            hit.snippet = REMOTE_SNIPPET.to_owned();
-                        }
+                        // The index snippet is cut and highlighted from
+                        // unmasked text, so a secret could slip through in
+                        // pieces. Replace it with one cut from the masked
+                        // whole message.
+                        let mut check = || self.check_index(lease, &mut authorize_read);
+                        self.mask_remote_snippets(&mut found.hits, &request.queries, &mut check)?;
                     }
                     serde_json::to_value(found).map_err(|_| IntegrationError::Serialization)?
                 }
                 ToolName::MemoryFetch => {
                     let request: FetchRequest = serde_json::from_value(call.arguments.clone())
                         .map_err(|_| IntegrationError::InvalidArguments)?;
+                    if disclosure == Disclosure::Remote {
+                        // No whole-revision reads and a smaller byte cap.
+                        remote_read::check_cloud_fetch(&request)?;
+                    }
                     if let Some(granted) = scope {
                         // Indistinguishable from an unknown source id.
                         if granted.binary_search(&request.source_id).is_err() {
@@ -708,6 +715,80 @@ impl<'a> IntegrationCore<'a> {
         self.security.validate_lease(lease)?;
         authorize_read()?;
         self.security.validate_lease(lease)?;
+        Ok(())
+    }
+
+    /// Cloud tier: sets each hit's snippet to one cut from the masked whole
+    /// message (see [`remote_read::masked_snippet`]). Each revision is read
+    /// and verified once; only the hit messages are masked and kept. A hit
+    /// whose message cannot be read back keeps no snippet at all
+    /// ([`REMOTE_SNIPPET`]); a failed authority or lease check fails the call.
+    fn mask_remote_snippets(
+        &self,
+        hits: &mut [mind_place_index::RetrievalHit],
+        queries: &[mind_place_index::QueryTerm],
+        check: &mut impl FnMut() -> mind_place_index::Result<()>,
+    ) -> Result<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+        type Revision = (String, String, String);
+        let mut wanted: BTreeMap<Revision, BTreeSet<String>> = BTreeMap::new();
+        for hit in hits.iter() {
+            wanted
+                .entry((
+                    hit.source_id.clone(),
+                    hit.archive_id.clone(),
+                    hit.snapshot_id.clone(),
+                ))
+                .or_default()
+                .insert(hit.message_id.clone());
+        }
+        let mut masked: BTreeMap<(Revision, String), String> = BTreeMap::new();
+        for (revision, message_ids) in wanted {
+            let (source_id, archive_id, snapshot_id) = &revision;
+            let read = match self.archive {
+                ArchiveSource::Legacy(archive) => self.index.read_verified_capture(
+                    archive,
+                    source_id,
+                    archive_id,
+                    snapshot_id,
+                    &mut *check,
+                ),
+                #[cfg(feature = "vault-mcp")]
+                ArchiveSource::Vault(archive) => self.index.read_verified_vault_capture(
+                    archive,
+                    source_id,
+                    archive_id,
+                    snapshot_id,
+                    &mut *check,
+                ),
+            };
+            let capture = match read {
+                Ok(verified) => verified.conversation.capture,
+                Err(IndexError::Revoked) => return Err(IndexError::Revoked.into()),
+                Err(_) => continue,
+            };
+            for message in capture.messages {
+                if message_ids.contains(&message.id) {
+                    let (text, _) = secret_shield::mask_text(&message.text);
+                    masked.insert((revision.clone(), message.id), text);
+                }
+            }
+        }
+        check()?;
+        for hit in hits.iter_mut() {
+            let key = (
+                (
+                    hit.source_id.clone(),
+                    hit.archive_id.clone(),
+                    hit.snapshot_id.clone(),
+                ),
+                hit.message_id.clone(),
+            );
+            hit.snippet = match masked.get(&key) {
+                Some(text) => remote_read::masked_snippet(text, queries),
+                None => REMOTE_SNIPPET.to_owned(),
+            };
+        }
         Ok(())
     }
 

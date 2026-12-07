@@ -25,7 +25,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tauri::State;
 
+/// Also the tick of the Allow/Deny sign-in notices, so it must stay well
+/// under the short consent window some apps (Gemini) allow.
 const WATCH_INTERVAL: Duration = Duration::from_millis(250);
+const _: () = assert!(WATCH_INTERVAL.as_millis() <= 1000);
 /// How long a start waits for a previous session's Funnel cleanup (two
 /// bounded CLI calls) before giving up.
 const CLEANUP_WAIT: Duration = Duration::from_secs(25);

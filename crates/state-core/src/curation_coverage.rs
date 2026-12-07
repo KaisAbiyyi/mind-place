@@ -848,11 +848,13 @@ impl StateStore {
         let mut out = Vec::new();
         let mut truncated = page_full;
         for topic in topics {
-            let (counts, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
-            let active = nodes
+            let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
+            let active_ids: HashSet<String> = nodes
                 .iter()
                 .filter(|node| node.status == CuratedNodeStatus::Active)
-                .count();
+                .map(|node| node.id.clone())
+                .collect();
+            let active = active_ids.len();
             if active == 0 {
                 continue;
             }
@@ -860,12 +862,15 @@ impl StateStore {
                 truncated = true;
                 break;
             }
+            // The same edges `curated_edges` lists: both ends Active.
+            let active_edges =
+                visible_topic_edges(&db, &topic.id, &active_ids, granted.as_ref())?.len();
             out.push(CuratedTopicEntry {
                 topic_id: topic.id,
                 topic_slug: topic.slug,
                 topic_title: topic.name,
                 active_nodes: active,
-                active_edges: counts.active_edges,
+                active_edges,
             });
         }
         Ok(CuratedTopicsResponse {
@@ -875,8 +880,11 @@ impl StateStore {
     }
 
     /// One visible published node with its visible links and cited evidence.
-    /// An unknown, hidden, retired or ungranted node fails with
-    /// `InvalidValue`, so the reply never reveals that it exists.
+    /// Only `Active` nodes are read ("what is true now", MP-ADR-018
+    /// Amendment 1 layer 1), matching `curated_topics`: an unknown, hidden,
+    /// superseded, retired or ungranted node fails with `InvalidValue`, so the
+    /// reply never reveals that it exists. Links to superseded nodes are not
+    /// listed either.
     pub fn curated_node_read(
         &self,
         request: &CuratedNodeReadRequest,
@@ -893,7 +901,7 @@ impl StateStore {
         let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
         let visible_ids: HashSet<String> = nodes
             .iter()
-            .filter(|node| node.status != CuratedNodeStatus::Retired)
+            .filter(|node| node.status == CuratedNodeStatus::Active)
             .map(|node| node.id.clone())
             .collect();
         let key_by_id: BTreeMap<&str, &str> = nodes
@@ -902,7 +910,7 @@ impl StateStore {
             .collect();
         let node = nodes
             .iter()
-            .filter(|node| node.status != CuratedNodeStatus::Retired)
+            .filter(|node| node.status == CuratedNodeStatus::Active)
             .find(|node| {
                 node.canonical_key == request.key || node.aliases.iter().any(|a| a == &request.key)
             })
@@ -970,7 +978,8 @@ impl StateStore {
         })
     }
 
-    /// Visible active edges of one topic, paged.
+    /// Visible active edges of one topic between `Active` nodes, paged. An
+    /// edge touching a superseded or retired node is not listed.
     pub fn curated_edges(
         &self,
         request: &CuratedEdgesRequest,
@@ -987,7 +996,7 @@ impl StateStore {
         let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
         let visible_ids: HashSet<String> = nodes
             .iter()
-            .filter(|node| node.status != CuratedNodeStatus::Retired)
+            .filter(|node| node.status == CuratedNodeStatus::Active)
             .map(|node| node.id.clone())
             .collect();
         let key_by_id: BTreeMap<&str, &str> = nodes
