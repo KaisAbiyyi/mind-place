@@ -216,7 +216,16 @@ fn stop_session(state: &AppState, expected: Option<u64>) {
 
 /// Stops the session when either half dies, without any UI polling.
 fn watch_session(state: AppState, session_id: u64) {
-    std::thread::spawn(move || loop {
+    std::thread::spawn(move || {
+        // MP-R1-WP09: Allow/Deny notifications for this session's sign-ins.
+        let mut notices = crate::sign_in_notice::Notices::default();
+        watch_loop(&state, session_id, &mut notices);
+        notices.clear();
+    });
+}
+
+fn watch_loop(state: &AppState, session_id: u64, notices: &mut crate::sign_in_notice::Notices) {
+    loop {
         std::thread::sleep(WATCH_INTERVAL);
         // Clone the turn under the gateway lock, then check `mcp` without it
         // (never hold both here: the start path takes `mcp` then `gateway`).
@@ -230,12 +239,15 @@ fn watch_session(state: AppState, session_id: u64) {
                 _ => break,
             }
         };
-        let dead = dead || !local_mcp_matches(&state, &turn);
+        let dead = dead || !local_mcp_matches(state, &turn);
         if dead || state.security.status().locked {
-            stop_session(&state, Some(session_id));
+            stop_session(state, Some(session_id));
             break;
         }
-    });
+        if let Some(core) = current_oauth(state) {
+            notices.tick(state, &core);
+        }
+    }
 }
 
 #[tauri::command]

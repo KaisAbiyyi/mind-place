@@ -59,9 +59,12 @@ pub use curated_graph::{
     REVIEW_SAMPLE_SIZE,
 };
 pub use curation_coverage::{
-    PublishedEdgeHead, PublishedNodeHead, PublishedTopicSnapshot, TopicCoverageCounts,
-    TopicCoverageSummary, TopicIndexEntry, TopicIndexRequest, TopicIndexResponse,
-    TopicSourceMember, DEFAULT_TOPIC_INDEX_LIMIT, MAX_TOPIC_INDEX_LIMIT,
+    CuratedEdgeView, CuratedEdgesRequest, CuratedEdgesResponse, CuratedEvidenceExcerpt,
+    CuratedNodeLink, CuratedNodeReadRequest, CuratedNodeReadResponse, CuratedNodeView,
+    CuratedTopicEntry, CuratedTopicsRequest, CuratedTopicsResponse, PublishedEdgeHead,
+    PublishedNodeHead, PublishedTopicSnapshot, TopicCoverageCounts, TopicCoverageSummary,
+    TopicIndexEntry, TopicIndexRequest, TopicIndexResponse, TopicSourceMember,
+    DEFAULT_TOPIC_INDEX_LIMIT, MAX_TOPIC_INDEX_LIMIT,
 };
 pub use curation_runs::{
     curation_run_generation_id, CurationRunRecord, CurationRunStage, CurationRunStageReceipt,

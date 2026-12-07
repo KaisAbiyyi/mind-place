@@ -4,9 +4,10 @@
 //! clients only.
 use mind_place_integration::oauth::{
     pkce_s256, AuthorizeError, AuthorizeRequest, Budget, ClientClass, ClientMode, ConnectionFacts,
-    ConsentOutcome, GatewayHost, LimitDecision, LimitKey, Limits, ManualClock, OAuthCore,
-    RegisteredClient, TokenAuthMethod, TokenError, TokenRequest, TokenResponse, Window,
-    ACCESS_TOKEN_TTL_MS, AUTH_CODE_TTL_MS, MAX_STATE_PARAM_LEN, REFRESH_TOKEN_TTL_MS,
+    ConsentDecision, ConsentOutcome, GatewayHost, LimitDecision, LimitKey, Limits, ManualClock,
+    OAuthCore, RegisteredClient, TokenAuthMethod, TokenError, TokenRequest, TokenResponse, Window,
+    ACCESS_TOKEN_TTL_MS, AUTH_CODE_TTL_MS, CONSENT_NOTICE_PREFIX, MAX_STATE_PARAM_LEN,
+    PENDING_TTL_MS, REFRESH_TOKEN_TTL_MS,
 };
 use mind_place_integration::ClientAuthority;
 use mind_place_security::SecurityGate;
@@ -16,7 +17,8 @@ use zeroize::Zeroizing;
 
 const HOST: &str = "machine.example-tailnet.ts.net";
 const CLAUDE_CB: &str = "https://claude.ai/api/mcp/auth_callback";
-const GEMINI_CB: &str = "https://oauth-redirect.googleusercontent.com/r/app-id-example-com";
+const GEMINI_CB: &str =
+    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-example1";
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
 struct Harness {
@@ -1034,4 +1036,161 @@ fn changes_counter_moves_when_the_app_list_may_change() {
         .revoke_client(&h.state, &h.security, &conf.record.id)
         .unwrap();
     assert!(h.core.changes() > after_token, "revoke moves it");
+}
+
+/// MP-R1-WP09: the quick-action sign-in notification. One ticket per pending
+/// request, bound to that request and the unlock epoch, single use, expires
+/// with the request, fails closed when locked or after an epoch change, and
+/// carries only the owner-given app name (T13, T15).
+#[test]
+fn consent_notice_is_bound_single_use_and_fails_closed() {
+    let h = Harness::new();
+    let client = h.register(ClientClass::GeminiApp, ClientMode::Confidential);
+    let other = h.register(ClientClass::Claude, ClientMode::Confidential);
+    let ask = |c: &RegisteredClient, cb: &str| {
+        h.core
+            .authorize(&h.state, &h.security, &h.authorize_req(c, cb))
+            .unwrap()
+    };
+
+    // Allow through the notification: exactly the bound request is approved.
+    let first = ask(&client, GEMINI_CB);
+    let bystander = ask(&other, CLAUDE_CB);
+    let notice = h.core.consent_notice(&h.security, &first.id).unwrap();
+    assert!(notice.ticket.starts_with(CONSENT_NOTICE_PREFIX));
+    assert_eq!(notice.app_name, "Synthetic client");
+    assert_eq!(notice.expires_in_ms, PENDING_TTL_MS);
+    let shown = format!("{notice:?}");
+    assert!(!shown.contains(notice.ticket.as_str()));
+    assert!(!shown.contains(&first.id));
+    // A second notice for the same request is refused.
+    assert!(h.core.consent_notice(&h.security, &first.id).is_err());
+    h.core
+        .resolve_consent_notice(
+            &h.state,
+            &h.security,
+            &notice.ticket,
+            ConsentDecision::Allow,
+        )
+        .unwrap();
+    let ConsentOutcome::Redirect(url) = first.outcome.borrow().clone() else {
+        panic!("allow must redirect");
+    };
+    assert!(url.contains("code=mpg_ac_v1_"));
+    assert_eq!(*bystander.outcome.borrow(), ConsentOutcome::Waiting);
+    // Single use: the same ticket never acts twice.
+    assert!(h
+        .core
+        .resolve_consent_notice(&h.state, &h.security, &notice.ticket, ConsentDecision::Deny)
+        .is_err());
+
+    // Deny through the notification.
+    let notice = h.core.consent_notice(&h.security, &bystander.id).unwrap();
+    h.core
+        .resolve_consent_notice(&h.state, &h.security, &notice.ticket, ConsentDecision::Deny)
+        .unwrap();
+    let ConsentOutcome::Redirect(url) = bystander.outcome.borrow().clone() else {
+        panic!("deny must redirect");
+    };
+    assert!(url.contains("error=access_denied"));
+
+    // Unknown, malformed and forged tickets do nothing.
+    let waiting = ask(&client, GEMINI_CB);
+    let _notice = h.core.consent_notice(&h.security, &waiting.id).unwrap();
+    for forged in [
+        "",
+        "mpg_cn_v1_",
+        "mpg_ac_v1_0000",
+        &format!("{CONSENT_NOTICE_PREFIX}{}", "0".repeat(43)),
+    ] {
+        assert!(h
+            .core
+            .resolve_consent_notice(&h.state, &h.security, forged, ConsentDecision::Allow)
+            .is_err());
+    }
+    assert_eq!(*waiting.outcome.borrow(), ConsentOutcome::Waiting);
+
+    // Decided in the app first: the notification can no longer act.
+    let notice = h.core.consent_notice(&h.security, &waiting.id).err();
+    assert!(notice.is_some(), "already issued");
+    h.core.deny(&h.security, &waiting.id).unwrap();
+
+    let decided = ask(&client, GEMINI_CB);
+    let notice = h.core.consent_notice(&h.security, &decided.id).unwrap();
+    h.core.approve(&h.state, &h.security, &decided.id).unwrap();
+    assert!(h
+        .core
+        .resolve_consent_notice(&h.state, &h.security, &notice.ticket, ConsentDecision::Deny)
+        .is_err());
+
+    // Expires with the request.
+    let late = ask(&client, GEMINI_CB);
+    let notice = h.core.consent_notice(&h.security, &late.id).unwrap();
+    h.clock.advance(PENDING_TTL_MS);
+    assert!(h
+        .core
+        .resolve_consent_notice(
+            &h.state,
+            &h.security,
+            &notice.ticket,
+            ConsentDecision::Allow
+        )
+        .is_err());
+    assert_eq!(*late.outcome.borrow(), ConsentOutcome::Closed);
+
+    // Locked: refused while locked, and dead after unlock (new epoch).
+    let locked = ask(&client, GEMINI_CB);
+    let notice = h.core.consent_notice(&h.security, &locked.id).unwrap();
+    h.security.lock();
+    assert!(h
+        .core
+        .resolve_consent_notice(
+            &h.state,
+            &h.security,
+            &notice.ticket,
+            ConsentDecision::Allow
+        )
+        .is_err());
+    assert!(h.core.consent_notice(&h.security, &locked.id).is_err());
+    h.security.unlock(b"synthetic-wp8-oauth").unwrap();
+    assert!(h
+        .core
+        .resolve_consent_notice(
+            &h.state,
+            &h.security,
+            &notice.ticket,
+            ConsentDecision::Allow
+        )
+        .is_err());
+    assert_eq!(*locked.outcome.borrow(), ConsentOutcome::Closed);
+
+    // revoke_all (stop, helper exit) kills the ticket with its request.
+    let stopped = ask(&client, GEMINI_CB);
+    let notice = h.core.consent_notice(&h.security, &stopped.id).unwrap();
+    h.core.revoke_all();
+    assert!(h
+        .core
+        .resolve_consent_notice(
+            &h.state,
+            &h.security,
+            &notice.ticket,
+            ConsentDecision::Allow
+        )
+        .is_err());
+    // A disabled client's request cannot be approved through a notice.
+    let disabled = ask(&client, GEMINI_CB);
+    let notice = h.core.consent_notice(&h.security, &disabled.id).unwrap();
+    ClientAuthority::new(&h.state, &h.security)
+        .set_enabled(&client.record.id, false)
+        .unwrap();
+    assert!(h
+        .core
+        .resolve_consent_notice(
+            &h.state,
+            &h.security,
+            &notice.ticket,
+            ConsentDecision::Allow
+        )
+        .is_err());
+    assert_eq!(*disabled.outcome.borrow(), ConsentOutcome::Closed);
 }

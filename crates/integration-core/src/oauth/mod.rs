@@ -47,6 +47,8 @@ pub const REFRESH_TOKEN_TTL_MS: u64 = 24 * 3_600_000;
 pub const ACCESS_TOKEN_PREFIX: &str = "mpg_at_v1_";
 pub const REFRESH_TOKEN_PREFIX: &str = "mpg_rt_v1_";
 pub const AUTH_CODE_PREFIX: &str = "mpg_ac_v1_";
+/// MP-R1-WP09: opaque one-time ticket behind a Windows sign-in notification.
+pub const CONSENT_NOTICE_PREFIX: &str = "mpg_cn_v1_";
 
 pub const MAX_PENDING: usize = 16;
 pub const MAX_PENDING_PER_CLIENT: usize = 4;
@@ -357,6 +359,34 @@ pub struct PendingRequestView {
     pub waiting_ms: u64,
 }
 
+/// MP-R1-WP09: what a quick-action sign-in notification may carry. Only the
+/// owner-given app name is meant to be shown (T15); the ticket is an opaque,
+/// single-use handle kept in process memory for the Allow/Deny action and is
+/// never displayed, logged or put on a command line.
+pub struct ConsentNotice {
+    pub ticket: Zeroizing<String>,
+    pub app_name: String,
+    /// Time left before the request (and so the ticket) expires.
+    pub expires_in_ms: u64,
+}
+
+impl std::fmt::Debug for ConsentNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsentNotice")
+            .field("ticket", &"..")
+            .field("app_name", &self.app_name)
+            .field("expires_in_ms", &self.expires_in_ms)
+            .finish()
+    }
+}
+
+/// The owner's quick action on a sign-in notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsentDecision {
+    Allow,
+    Deny,
+}
+
 /// What the browser waiting on `/authorize` gets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsentOutcome {
@@ -430,6 +460,10 @@ struct Pending {
     epoch: u64,
     created_ms: u64,
     sender: watch::Sender<ConsentOutcome>,
+    /// MP-R1-WP09: hash of the one notification ticket issued for this
+    /// request, if any. It lives and dies with the request (expiry, lock,
+    /// epoch change, revoke, approve, deny).
+    notice_ticket: Option<String>,
 }
 
 struct Code {
@@ -933,6 +967,7 @@ impl OAuthCore {
                 epoch: lease.epoch(),
                 created_ms: now,
                 sender,
+                notice_ticket: None,
             },
         );
         drop(inner);
@@ -1018,6 +1053,76 @@ impl OAuthCore {
         self.note(&pending.client_state_id, |f| f.approved = true);
         let _ = pending.sender.send(ConsentOutcome::Redirect(url));
         Ok(())
+    }
+
+    /// MP-R1-WP09: issue the single notification ticket for one pending
+    /// request. Fails closed while locked, for an unknown or expired request,
+    /// and when a ticket was already issued for it (one notification per
+    /// request, so a second toast can never carry a second live ticket).
+    pub fn consent_notice(&self, security: &SecurityGate, id: &str) -> Result<ConsentNotice> {
+        let lease = security.require_unlocked()?;
+        let now = self.now();
+        let ticket = random_token(CONSENT_NOTICE_PREFIX)?;
+        let mut inner = self.inner()?;
+        inner.purge(now, Some(lease.epoch()));
+        let pending = inner
+            .pending
+            .get_mut(id)
+            .ok_or(IntegrationError::AccessDenied)?;
+        if pending.notice_ticket.is_some() || pending.epoch != lease.epoch() {
+            return Err(IntegrationError::AccessDenied);
+        }
+        pending.notice_ticket = Some(sha256_hex(&ticket));
+        let notice = ConsentNotice {
+            app_name: pending.client_name.clone(),
+            expires_in_ms: pending
+                .created_ms
+                .saturating_add(PENDING_TTL_MS)
+                .saturating_sub(now),
+            ticket,
+        };
+        drop(inner);
+        security.validate_lease(lease)?;
+        Ok(notice)
+    }
+
+    /// MP-R1-WP09: the owner pressed Allow or Deny on a notification. The
+    /// ticket is consumed first (single use), then the decision goes through
+    /// the ordinary [`approve`](Self::approve) / [`deny`](Self::deny) path,
+    /// which re-checks the unlock lease and epoch itself. Fails closed while
+    /// locked, after an epoch change, after expiry, for a reused or unknown
+    /// ticket, and when the request was already decided in the app.
+    pub fn resolve_consent_notice(
+        &self,
+        state: &StateStore,
+        security: &SecurityGate,
+        ticket: &str,
+        decision: ConsentDecision,
+    ) -> Result<()> {
+        let lease = security.require_unlocked()?;
+        let now = self.now();
+        if !ticket.starts_with(CONSENT_NOTICE_PREFIX) {
+            return Err(IntegrationError::AccessDenied);
+        }
+        let hash = sha256_hex(ticket);
+        let mut inner = self.inner()?;
+        inner.purge(now, Some(lease.epoch()));
+        let epoch = lease.epoch();
+        let id = inner
+            .pending
+            .iter_mut()
+            .find(|(_, p)| p.epoch == epoch && p.notice_ticket.as_deref() == Some(hash.as_str()))
+            .map(|(id, p)| {
+                p.notice_ticket = Some(String::new());
+                id.clone()
+            })
+            .ok_or(IntegrationError::AccessDenied)?;
+        drop(inner);
+        security.validate_lease(lease)?;
+        match decision {
+            ConsentDecision::Allow => self.approve(state, security, &id),
+            ConsentDecision::Deny => self.deny(security, &id),
+        }
     }
 
     /// The waiting browser gave up (listener deadline): drop the request so

@@ -21,6 +21,7 @@ pub mod funnel;
 pub mod mcp;
 pub mod oauth;
 pub mod output_boundary;
+pub mod secret_shield;
 pub mod transport;
 pub use clients::{ClientAuthority, IssuedClient, CREDENTIAL_PREFIX};
 pub use curation_gate::{
@@ -103,6 +104,22 @@ pub enum ToolName {
     ContextBuild,
     CurationPlan,
     TopicIndex,
+    /// MP-R1-WP09: curated layer only (cloud-tier safe).
+    CuratedTopics,
+    CuratedNode,
+    CuratedEdges,
+}
+
+impl ToolName {
+    /// Tools that read only the accepted curated layer (never raw archive or
+    /// index bytes). These are the only tools the cloud tier may list or call
+    /// (MP-ADR-018, main plan: the cloud tier reads the curated layer only).
+    pub fn is_curated_read(self) -> bool {
+        matches!(
+            self,
+            Self::TopicIndex | Self::CuratedTopics | Self::CuratedNode | Self::CuratedEdges
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -278,6 +295,45 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "include_summaries": {"type": "boolean"},
                     "include_superseded": {"type": "boolean"},
                     "kind": {"enum": ["topic", "entity", "concept", "decision", "fact", "question", "task", "event", "artifact"]},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+                }
+            }),
+        },
+        ToolDefinition {
+            name: ToolName::CuratedTopics,
+            description: "List the topics that have accepted curated notes you may read, with node and link counts. Curated layer only; no raw chats.",
+            input_schema: json!({
+                "type": "object",
+                "required": [],
+                "additionalProperties": false,
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+                }
+            }),
+        },
+        ToolDefinition {
+            name: ToolName::CuratedNode,
+            description: "Read one accepted curated node (by canonical key or alias) in a topic: title, summary, body, links to other nodes, and the short cited evidence excerpts with their source references. Obvious secrets in text are masked on remote connections.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["topic", "key"],
+                "additionalProperties": false,
+                "properties": {
+                    "topic": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 512}
+                }
+            }),
+        },
+        ToolDefinition {
+            name: ToolName::CuratedEdges,
+            description: "List accepted curated links between nodes in a topic (from, relation, to) with their source references.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["topic"],
+                "additionalProperties": false,
+                "properties": {
+                    "topic": {"type": "string", "minLength": 1, "maxLength": 256},
                     "offset": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500}
                 }
@@ -494,6 +550,36 @@ impl<'a> IntegrationCore<'a> {
                         .topic_index(&request, scope)
                         .map_err(curation_gate::map_coverage_error)?;
                     serde_json::to_value(index).map_err(|_| IntegrationError::Serialization)?
+                }
+                ToolName::CuratedTopics => {
+                    let state = state.ok_or(IntegrationError::InvalidRequest)?;
+                    let request: mind_place_state::CuratedTopicsRequest =
+                        serde_json::from_value(call.arguments.clone())
+                            .map_err(|_| IntegrationError::InvalidArguments)?;
+                    let topics = state
+                        .curated_topics(&request, scope)
+                        .map_err(curation_gate::map_coverage_error)?;
+                    serde_json::to_value(topics).map_err(|_| IntegrationError::Serialization)?
+                }
+                ToolName::CuratedNode => {
+                    let state = state.ok_or(IntegrationError::InvalidRequest)?;
+                    let request: mind_place_state::CuratedNodeReadRequest =
+                        serde_json::from_value(call.arguments.clone())
+                            .map_err(|_| IntegrationError::InvalidArguments)?;
+                    let node = state
+                        .curated_node_read(&request, scope)
+                        .map_err(curation_gate::map_coverage_error)?;
+                    serde_json::to_value(node).map_err(|_| IntegrationError::Serialization)?
+                }
+                ToolName::CuratedEdges => {
+                    let state = state.ok_or(IntegrationError::InvalidRequest)?;
+                    let request: mind_place_state::CuratedEdgesRequest =
+                        serde_json::from_value(call.arguments.clone())
+                            .map_err(|_| IntegrationError::InvalidArguments)?;
+                    let edges = state
+                        .curated_edges(&request, scope)
+                        .map_err(curation_gate::map_coverage_error)?;
+                    serde_json::to_value(edges).map_err(|_| IntegrationError::Serialization)?
                 }
             };
             self.check(lease, &mut authorize_read)?;

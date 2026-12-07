@@ -446,7 +446,7 @@ async fn c1_c13_discovery_full_flow_and_deadlines_over_a_real_socket() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    let expected: Vec<String> = mcp::catalog()
+    let expected: Vec<String> = mcp::cloud_catalog()
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
@@ -456,12 +456,24 @@ async fn c1_c13_discovery_full_flow_and_deadlines_over_a_real_socket() {
         mcp_post(
             Some(&tokens.access),
             "tools/call",
-            json!({"name":"memory_search","arguments":{"queries":["amber eclipse"]}}),
+            json!({"name":"curated_topics","arguments":{}}),
         ),
     )
     .await;
     assert_eq!(search.status, 200, "{search:?}");
     assert!(search.body.contains("_mp_boundary"));
+    // MP-R1-WP09: raw archive reads are refused on the cloud tier.
+    let raw = call(
+        addr,
+        mcp_post(
+            Some(&tokens.access),
+            "tools/call",
+            json!({"name":"memory_search","arguments":{"queries":["amber eclipse"]}}),
+        ),
+    )
+    .await;
+    assert_eq!(raw.status, 403, "{raw:?}");
+    assert!(!raw.body.contains("amber"));
 
     // Refresh (Claude: rotated).
     let body = form(&[
@@ -506,6 +518,15 @@ async fn c3_off_list_redirects_never_redirect_over_the_socket() {
             "https://oauth-redirect.googleusercontent.com/r/app",
         ),
         (&gemini, "https://oauth-redirect.googleusercontent.com/r"),
+        // Narrowed after Gate L: only /r/user_bound_custom-mcp-<id>.
+        (
+            &gemini,
+            "https://oauth-redirect.googleusercontent.com/r/app",
+        ),
+        (
+            &gemini,
+            "https://oauth-redirect.googleusercontent.com/a/app",
+        ),
         (&gemini, "https://evil.test/r/app"),
         (
             &gemini,
@@ -617,7 +638,7 @@ async fn c10_no_admin_or_write_surface_and_no_cross_tier_credentials() {
     )
     .await;
     let count = listed.json()["result"]["tools"].as_array().unwrap().len();
-    assert_eq!(count, mcp::catalog().len());
+    assert_eq!(count, mcp::cloud_catalog().len());
     for tool in mind_place_integration::write_tool_catalog() {
         let reply = call(
             addr,
@@ -930,7 +951,7 @@ async fn c12_no_secret_in_urls_logs_audit_or_files() {
         mcp_post(
             Some(refreshed_json["access_token"].as_str().unwrap()),
             "tools/call",
-            json!({"name":"memory_search","arguments":{"queries":["amber eclipse"]}}),
+            json!({"name":"curated_topics","arguments":{}}),
         ),
     )
     .await;

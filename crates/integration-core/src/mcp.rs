@@ -1,8 +1,8 @@
 //! MCP 2026-07-28 stateless and 2025-11-25 handshake-era wire projection.
 //! Only Phase 3B's credential-authorized read dispatcher may serve evidence.
 use crate::{
-    output_boundary, tool_catalog, write_tool_catalog, IntegrationCore, ToolBatch, ToolCall,
-    ToolName, WriteToolName,
+    output_boundary, secret_shield, tool_catalog, write_tool_catalog, IntegrationCore, ToolBatch,
+    ToolCall, ToolName, WriteToolName,
 };
 use mind_place_state::{ClientCapability, StateStore};
 use serde_json::{json, Value};
@@ -56,12 +56,42 @@ fn name(name: ToolName) -> &'static str {
         ToolName::ContextBuild => "context_build",
         ToolName::CurationPlan => "curation_plan",
         ToolName::TopicIndex => "topic_index",
+        ToolName::CuratedTopics => "curated_topics",
+        ToolName::CuratedNode => "curated_node",
+        ToolName::CuratedEdges => "curated_edges",
     }
 }
 
+/// The read tool a `tools/call` name stands for, if any.
+fn parse_read_tool(tool: &str) -> Option<ToolName> {
+    Some(match tool {
+        "memory_search" => ToolName::MemorySearch,
+        "memory_fetch" => ToolName::MemoryFetch,
+        "context_build" => ToolName::ContextBuild,
+        "curation_plan" => ToolName::CurationPlan,
+        "topic_index" => ToolName::TopicIndex,
+        "curated_topics" => ToolName::CuratedTopics,
+        "curated_node" => ToolName::CuratedNode,
+        "curated_edges" => ToolName::CuratedEdges,
+        _ => return None,
+    })
+}
+
 pub fn catalog() -> Vec<Value> {
+    read_catalog(|_| true)
+}
+
+/// MP-R1-WP09: the cloud tier lists only curated reads (topics, nodes, edges
+/// and their short evidence quotes). Raw archive search/fetch, context
+/// packing and curation plans stay on the local tier.
+pub fn cloud_catalog() -> Vec<Value> {
+    read_catalog(ToolName::is_curated_read)
+}
+
+fn read_catalog(include: impl Fn(ToolName) -> bool) -> Vec<Value> {
     tool_catalog()
         .into_iter()
+        .filter(|tool| include(tool.name))
         .map(|tool| {
             json!({
                 "name": name(tool.name),
@@ -209,20 +239,32 @@ fn still_authorized(
 /// The tool catalog for a tier. On the cloud tier the write catalog is never
 /// added and the curation grant is not even consulted.
 fn catalog_for(tier: Tier<'_>, has_curation_grant: impl FnOnce() -> bool) -> Vec<Value> {
-    let mut tools = catalog();
     match tier {
         Tier::Local => {
+            let mut tools = catalog();
             if has_curation_grant() {
                 tools.extend(write_catalog());
             }
+            tools
         }
-        Tier::Cloud(_) => {}
+        Tier::Cloud(_) => cloud_catalog(),
     }
-    tools
 }
 
 fn cloud_write_refused(id: Value) -> McpReply {
     McpReply::error(403, id, -32001, "Write not permitted")
+}
+
+fn cloud_tool_refused(id: Value) -> McpReply {
+    McpReply::error(403, id, -32001, "Tool not permitted")
+}
+
+/// MP-R1-WP09: on the cloud tier a raw read tool (memory search/fetch,
+/// context build, curation plan) is refused like a write: before any
+/// authority lookup, so a grant can never open it there.
+fn cloud_refuses_read_tool(tool: Option<&str>) -> bool {
+    tool.and_then(parse_read_tool)
+        .is_some_and(|tool| !tool.is_curated_read())
 }
 
 fn write_error(id: Value, error: crate::IntegrationError) -> McpReply {
@@ -329,6 +371,12 @@ pub fn dispatch(
     {
         return cloud_write_refused(id);
     }
+    if matches!(tier, Tier::Cloud(_))
+        && method == "tools/call"
+        && cloud_refuses_read_tool(params.get("name").and_then(Value::as_str))
+    {
+        return cloud_tool_refused(id);
+    }
 
     // Authentication is mandatory even for initialize, discovery, ping and
     // tools/list. No client ever identifies itself via untrusted request params.
@@ -405,14 +453,15 @@ pub fn dispatch(
                     Err(error) => return write_error(id, error),
                 }
             } else {
-                let tool = match tool_name {
-                    Some("memory_search") => ToolName::MemorySearch,
-                    Some("memory_fetch") => ToolName::MemoryFetch,
-                    Some("context_build") => ToolName::ContextBuild,
-                    Some("curation_plan") => ToolName::CurationPlan,
-                    Some("topic_index") => ToolName::TopicIndex,
-                    _ => return McpReply::error(404, id, -32602, "Unknown tool"),
+                let tool = match tool_name.and_then(parse_read_tool) {
+                    Some(tool) => tool,
+                    None => return McpReply::error(404, id, -32602, "Unknown tool"),
                 };
+                // Already refused above; kept explicit so a raw read can never
+                // run with a cloud principal.
+                if matches!(caller, Authenticated::Cloud { .. }) && !tool.is_curated_read() {
+                    return cloud_tool_refused(id);
+                }
                 let batch = ToolBatch {
                     calls: vec![ToolCall {
                         name: tool,
@@ -449,12 +498,26 @@ pub fn dispatch(
                     // no write path, so it never registers a plan.
                     crate::register_issued_plan(state, &client_id, &response.results[0].result);
                 }
-                let origin = match tool {
-                    ToolName::TopicIndex => output_boundary::ORIGIN_MEMORY_CLAIM,
-                    _ => output_boundary::ORIGIN_ARCHIVED_CAPTURE,
+                let origin = if tool.is_curated_read() {
+                    output_boundary::ORIGIN_MEMORY_CLAIM
+                } else {
+                    output_boundary::ORIGIN_ARCHIVED_CAPTURE
                 };
                 (name(tool), origin, response.results[0].result.clone())
             };
+            // MP-R1-WP09 Secret-Shield: nothing leaves the cloud tier with an
+            // obvious secret or private link in it. The count is reported so
+            // the reader knows text was changed.
+            let mut payload = payload;
+            if matches!(caller, Authenticated::Cloud { .. }) {
+                let masked = secret_shield::mask_value(&mut payload);
+                match payload.as_object_mut() {
+                    Some(object) => {
+                        object.insert("secret_shield".to_owned(), json!({"masked": masked}));
+                    }
+                    None => return McpReply::error(500, id, -32603, "Internal error"),
+                }
+            }
             // MP-SEC-11: the only place tool content leaves the server. Both the
             // text block and structuredContent carry the untrusted-data
             // envelope; a result that cannot be wrapped is never disclosed.

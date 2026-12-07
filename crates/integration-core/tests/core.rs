@@ -80,7 +80,7 @@ fn search() -> ToolCall {
 #[test]
 fn catalog_is_closed_read_only_and_machine_readable() {
     let tools = tool_catalog();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 8);
     assert_eq!(
         tools.iter().map(|tool| tool.name).collect::<Vec<_>>(),
         vec![
@@ -88,7 +88,10 @@ fn catalog_is_closed_read_only_and_machine_readable() {
             ToolName::MemoryFetch,
             ToolName::ContextBuild,
             ToolName::CurationPlan,
-            ToolName::TopicIndex
+            ToolName::TopicIndex,
+            ToolName::CuratedTopics,
+            ToolName::CuratedNode,
+            ToolName::CuratedEdges
         ]
     );
     for tool in tools {
