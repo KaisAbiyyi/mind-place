@@ -159,9 +159,12 @@ mod tests {
             let secret = format!("{prefix}{rest}");
             let secret = secret.as_str();
             let out = masked(&format!("my key is {secret} ok"));
-            assert!(!out.contains(secret), "{secret} -> {out}");
-            assert!(out.contains(MASK_SECRET), "{out}");
-            assert!(out.starts_with("my key is ") && out.ends_with(" ok"), "{out}");
+            assert!(!out.contains(secret), "shape {prefix} not masked");
+            assert!(out.contains(MASK_SECRET), "shape {prefix} has no marker");
+            assert!(
+                out.starts_with("my key is ") && out.ends_with(" ok"),
+                "shape {prefix} changed surrounding text"
+            );
         }
     }
 
@@ -181,9 +184,9 @@ mod tests {
             ),
             ("https://bob:s3cretpass@example.com/repo.git", "s3cretpass"),
         ];
-        for (input, secret) in cases {
+        for (index, (input, secret)) in cases.into_iter().enumerate() {
             let out = masked(input);
-            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(!out.contains(secret), "case {index} not masked");
         }
         assert_eq!(
             masked("https://api.example.com/v1?token=abcdef123456&x=1"),
