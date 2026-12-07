@@ -263,3 +263,33 @@ fn malformed_and_unknown_credentials_are_not_accepted() {
         .issue("Duplicates", &[Cap::Read, Cap::Read])
         .is_err());
 }
+
+#[test]
+fn hosted_tunnel_client_display_name_is_reserved_for_ephemeral_path() {
+    let f = Fixture::new();
+    f.unlock();
+    for reserved in [
+        mind_place_integration::clients::HOSTED_TUNNEL_CLIENT_NAME.to_owned(),
+        format!(
+            "  {}  ",
+            mind_place_integration::clients::HOSTED_TUNNEL_CLIENT_NAME.to_uppercase()
+        ),
+    ] {
+        assert!(f.owner().issue(&reserved, &[Cap::Read]).is_err());
+        assert!(f.owner().issue(&reserved, &[Cap::Admin]).is_err());
+    }
+    let ephemeral = f.owner().issue_ephemeral_hosted_tunnel().unwrap();
+    assert_eq!(
+        ephemeral.client.display_name,
+        mind_place_integration::clients::HOSTED_TUNNEL_CLIENT_NAME
+    );
+    assert_eq!(
+        f.state
+            .revoke_clients_by_display_name(
+                mind_place_integration::clients::HOSTED_TUNNEL_CLIENT_NAME,
+                &[]
+            )
+            .unwrap(),
+        vec![ephemeral.client.id]
+    );
+}
