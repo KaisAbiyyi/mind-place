@@ -300,7 +300,9 @@ test("MP-UI2-12: fresh install opens UI2 Home directly, then later unlocks keep 
     await delay(20);
     assert.ok(root.querySelector("#security-form"), "v2 Lock returns to native gate");
     assert.equal(root.querySelector(".ui2-shell"), null);
-    assert.equal(dom.window.document.documentElement.lang, "en", "Lock restores original gate document language");
+    // Since the UI2 security gate, the lock screen follows the saved language.
+    assert.equal(dom.window.document.documentElement.lang, "id", "gate keeps the saved language after Lock");
+    assert.equal(root.querySelector("#security-title")?.textContent, "Mind Place terkunci");
 
     // Third unlock keeps persisted ID locale in v2 shell.
     root.querySelector<HTMLInputElement>("#security-secret")!.value = "correct horse battery";
