@@ -19,6 +19,8 @@
 | Fake key shown masked (note, search snippet and fetched message) | | | |
 | Private link shown masked (note, search snippet and fetched message) | | | |
 | Search for the key's inner part / `admin`: snippet shows only markers | | | |
+| `.env` password line shown masked (fetched message) | | | |
+| Link with a password masked whole: no password, address or path left (fetched message) | | | |
 | Whole-conversation read (`revision`) refused | | | |
 | Read with `max_bytes` above 64 KiB refused; one message / small window works | | | |
 | Current fact answered from a curated note (informational) | | | |

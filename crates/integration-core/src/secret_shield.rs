@@ -18,7 +18,7 @@
 //! Masking never lengthens a string without bound (each match becomes a short
 //! marker) and never touches object keys, numbers or booleans, so the reply
 //! schema is unchanged.
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::Value;
 use std::sync::OnceLock;
 
@@ -32,31 +32,47 @@ pub(crate) const MARKERS: [&str; 4] = ["[masked]", MASK_SECRET, MASK_PRIVATE_KEY
 
 struct Rule {
     pattern: Regex,
-    replacement: &'static str,
+    replace: Replace,
+}
+
+#[derive(Clone, Copy)]
+enum Replace {
+    /// Every match is replaced with this template.
+    Match(&'static str),
+    /// Group 1 is the name and is kept; the other group that matched is the
+    /// value. The value is replaced only when [`needs_mask`] says so.
+    Value { min_chars: usize },
 }
 
 fn rules() -> &'static [Rule] {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let rule = |pattern: &str, replacement: &'static str| Rule {
+        let compile = |pattern: &str, replace: Replace| Rule {
             pattern: Regex::new(pattern).expect("static secret-shield pattern"),
-            replacement,
+            replace,
         };
+        let rule = |pattern: &str, template: &'static str| compile(pattern, Replace::Match(template));
+        // A marker left by an earlier rule counts as one piece of a value, so
+        // the space inside it does not end the value half way.
+        let marker = MARKERS.map(regex::escape).join("|");
         vec![
             // PEM private keys (any algorithm), including truncated blocks.
             rule(
                 r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
                 MASK_PRIVATE_KEY,
             ),
-            // Credentials embedded in a URL: scheme://user:pass@host
+            // Links to the owner's own network or machine, in any scheme and
+            // with any credentials in front of the host. Runs before the
+            // credentials rule, which would otherwise leave the host behind.
             rule(
-                r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://)[^\s/:@]{1,256}:[^\s/@]{1,256}@",
-                "${1}[masked]@",
-            ),
-            // Links to the owner's own network or machine.
-            rule(
-                r"(?i)\b(?:https?|wss?|ftp)://(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|\[(?:::1|f[cd][0-9a-f:]*|fe80:[0-9a-f:]*)\]|[a-z0-9\-]{1,63}(?:\.[a-z0-9\-]{1,63})*\.(?:local|localhost|internal|intranet|lan|home|corp|home\.arpa|ts\.net))(?::\d{1,5})?(?:[/?#][^\s<>\x22'`)\]]*)?",
+                r"(?i)\b[a-z][a-z0-9+.\-]{1,20}://(?:[^\s/]*@)?(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3}|\[(?:::1|f[cd][0-9a-f:]*|fe80:[0-9a-f:]*)\]|[a-z0-9\-]{1,63}(?:\.[a-z0-9\-]{1,63})*\.(?:local|localhost|internal|intranet|lan|home|corp|home\.arpa|ts\.net))(?::\d{1,5})?(?:[/?#][^\s<>\x22'`)\]]*)?",
                 MASK_PRIVATE_URL,
+            ),
+            // Credentials embedded in a URL: scheme://user:pass@host (the
+            // user may be empty).
+            rule(
+                r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://)[^\s/:@]{0,256}:[^\s/@]{1,256}@",
+                "${1}[masked]@",
             ),
             // Well-known token shapes (vendor prefixes).
             rule(
@@ -94,34 +110,73 @@ fn rules() -> &'static [Rule] {
                 "${1} [masked]",
             ),
             // Secret query parameters in any URL that survived the rules above.
-            rule(
-                r"(?i)([?&](?:access_token|refresh_token|id_token|token|api[_-]?key|apikey|key|sig|signature|client_secret|password|passwd|secret|auth)=)[^&#\s\x22'<>]{4,}",
-                "${1}[masked]",
+            compile(
+                &format!(
+                    r"(?i)([?&](?:access_token|refresh_token|id_token|token|api[_-]?key|apikey|key|sig|signature|client_secret|password|passwd|secret|auth)=)((?:{marker}|[^&#\s\x22'<>])+)"
+                ),
+                Replace::Value { min_chars: 4 },
             ),
-            // key = value / key: value assignments of obvious secret names.
-            rule(
-                r#"(?i)\b((?:api[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|pwd|passphrase|secret|token)["']?\s*[:=]\s*)["']?[^\s"',;&]{6,}["']?"#,
-                "${1}[masked]",
+            // key = value / key: value assignments of obvious secret names,
+            // also behind a prefix joined with `_` or `-` (`DB_PASSWORD`). A
+            // quoted value is taken whole; its closing quote may not run into
+            // a word, so an unclosed quote cannot pair with a later one.
+            compile(
+                &format!(
+                    r#"(?i)\b((?:[a-z0-9]*[_\-])*(?:api[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|pwd|passphrase|secret|token)["']?\s*[:=]\s*)(?:"((?:\\.|[^"\\\r\n])+)"\B|'((?:\\.|[^'\\\r\n])+)'\B|["']?((?:{marker}|[^\s"',;&])+)["']?)"#
+                ),
+                Replace::Value { min_chars: 6 },
             ),
         ]
     })
 }
 
+/// Whether a named value still holds something to hide. A value made only of
+/// markers and punctuation was masked by an earlier rule or pass: replacing it
+/// again would mangle the marker and count one secret twice. Letters or digits
+/// beside a marker get the whole value masked, so text that merely starts like
+/// a marker hides nothing.
+fn needs_mask(value: &str, min_chars: usize) -> bool {
+    let mut rest = value.to_owned();
+    for marker in MARKERS {
+        rest = rest.replace(marker, "");
+    }
+    if rest.len() == value.len() {
+        value.chars().count() >= min_chars
+    } else {
+        rest.chars().any(char::is_alphanumeric)
+    }
+}
+
 /// Masks obvious secrets in one string. Returns the masked text and the
-/// number of replacements made.
+/// number of replacements that changed it.
 pub fn mask_text(input: &str) -> (String, usize) {
     let mut text = input.to_owned();
     let mut count = 0usize;
     for rule in rules() {
-        let hits = rule.pattern.find_iter(&text).count();
-        if hits == 0 {
-            continue;
-        }
-        count += hits;
-        text = rule
+        let mut hits = 0usize;
+        let replaced = rule
             .pattern
-            .replace_all(&text, rule.replacement)
-            .into_owned();
+            .replace_all(&text, |found: &Captures<'_>| match rule.replace {
+                Replace::Match(template) => {
+                    hits += 1;
+                    let mut out = String::new();
+                    found.expand(template, &mut out);
+                    out
+                }
+                Replace::Value { min_chars } => {
+                    let value = found.iter().skip(2).flatten().next();
+                    if value.is_some_and(|value| needs_mask(value.as_str(), min_chars)) {
+                        hits += 1;
+                        format!("{}[masked]", &found[1])
+                    } else {
+                        found[0].to_owned()
+                    }
+                }
+            });
+        if hits > 0 {
+            count += hits;
+            text = replaced.into_owned();
+        }
     }
     (text, count)
 }
@@ -236,9 +291,150 @@ mod tests {
         }
     }
 
+    // The assertions below name a case by its index only, so a failure never
+    // prints a synthetic secret.
+
+    #[test]
+    fn masks_env_style_names_with_a_prefix() {
+        let value = concat!("wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY");
+        for (index, name) in [
+            "DB_PASSWORD",
+            "POSTGRES_PASSWORD",
+            "AWS_SECRET_ACCESS_KEY",
+            "GOOGLE_CLIENT_SECRET",
+            "MYSQL_ROOT_PWD",
+            "x-auth-token",
+            "App__Db__Password",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (out, count) = mask_text(&format!("export {name}={value} # ok"));
+            assert!(
+                out == format!("export {name}=[masked] # ok"),
+                "case {index}"
+            );
+            assert_eq!(count, 1, "case {index}");
+        }
+    }
+
+    #[test]
+    fn masks_private_links_that_carry_credentials_whole() {
+        for (index, link) in [
+            "http://admin:s3cretpass@192.168.1.20/router/config",
+            "postgres://app:s3cretpass@db.corp.internal:5432/main",
+            "redis://:s3cretpass@10.0.0.7:6379/0",
+            "mongodb://app:s3cr@tpass@localhost/main",
+            "ssh://root@nas.local/volume1",
+            "jdbc:postgresql://172.16.0.9/main",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (out, count) = mask_text(&format!("see {link} please"));
+            let kept = if link.starts_with("jdbc:") {
+                "jdbc:"
+            } else {
+                ""
+            };
+            assert!(
+                out == format!("see {kept}{MASK_PRIVATE_URL} please"),
+                "case {index}"
+            );
+            assert_eq!(count, 1, "case {index}");
+        }
+    }
+
+    #[test]
+    fn masks_a_url_password_with_an_empty_user() {
+        let out = masked("redis://:s3cretpassword@cache.example.com:6379/0");
+        assert!(out == "redis://[masked]@cache.example.com:6379/0");
+    }
+
+    #[test]
+    fn masks_a_quoted_value_whole() {
+        for (index, (input, expected)) in [
+            (
+                r#"password="correct horse battery staple" ok"#,
+                "password=[masked] ok",
+            ),
+            (
+                "PASSWORD: 'correct horse, battery; staple & more'",
+                "PASSWORD: [masked]",
+            ),
+            (
+                r#"{"client_secret": "ab \"cd\" ef, gh", "x": 1}"#,
+                r#"{"client_secret": [masked], "x": 1}"#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(masked(input) == expected, "case {index}");
+        }
+        // A quote that was never closed must not pair with a later one and
+        // swallow the next assignment's name.
+        let out = masked(r#"password=" then token="abcdefgh12345""#);
+        assert!(!out.contains("abcdefgh12345"));
+    }
+
+    #[test]
+    fn a_marker_is_never_masked_or_counted_again() {
+        let key = format!("{}{}", "sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123");
+        for (index, (input, expected)) in [
+            (format!("api_key={key}"), format!("api_key={MASK_SECRET}")),
+            (
+                format!("API_KEY=\"{key}\""),
+                format!("API_KEY=\"{MASK_SECRET}\""),
+            ),
+            (format!("token={key}."), format!("token={MASK_SECRET}.")),
+            (
+                format!("/cb?token={key}&x=1"),
+                format!("/cb?token={MASK_SECRET}&x=1"),
+            ),
+            (
+                "password=http://localhost/x".to_owned(),
+                format!("password={MASK_PRIVATE_URL}"),
+            ),
+            (
+                "password=hunter2hunter2".to_owned(),
+                "password=[masked]".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (out, count) = mask_text(&input);
+            assert!(out == expected, "case {index}");
+            assert_eq!(count, 1, "case {index}");
+            let mut again = Value::String(out);
+            assert_eq!(mask_value(&mut again), 0, "case {index}");
+            assert!(again == Value::String(expected), "case {index}");
+        }
+        // Text that only starts like a marker hides nothing.
+        for (index, input) in [
+            "password=[masked]hunter2hunter2",
+            r#"password="[masked secret] hunter2hunter2""#,
+            "/cb?token=[masked]hunter2hunter2",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!masked(input).contains("hunter2"), "case {index}");
+        }
+    }
+
     #[test]
     fn leaves_ordinary_text_and_public_links_alone() {
         for text in [
+            "max_tokens=128000",
+            "token_budget: 400000",
+            "primary_key=customer_id",
+            "SORT_KEY=created_at",
+            "has_password=false",
+            "password_policy: strict-mode",
+            "postgres://db.example.com/app",
+            "git clone ssh://git@github.com/owner/repo.git",
             "Decided to use SQLCipher for the vault.",
             "Read https://www.rust-lang.org/learn and https://github.com/owner/repo",
             "The token budget is 4000 tokens per shard.",
