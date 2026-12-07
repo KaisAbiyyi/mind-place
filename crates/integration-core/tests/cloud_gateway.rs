@@ -462,13 +462,15 @@ async fn c1_c13_discovery_full_flow_and_deadlines_over_a_real_socket() {
     .await;
     assert_eq!(search.status, 200, "{search:?}");
     assert!(search.body.contains("_mp_boundary"));
-    // MP-R1-WP09: raw archive reads are refused on the cloud tier.
+    // MP-R1-WP09: bulk context packing stays local-tier only; it is refused on
+    // the cloud tier (raw search and fetch are allowed there only inside the
+    // client's read grants).
     let raw = call(
         addr,
         mcp_post(
             Some(&tokens.access),
             "tools/call",
-            json!({"name":"memory_search","arguments":{"queries":["amber eclipse"]}}),
+            json!({"name":"context_build","arguments":{"queries":["amber eclipse"]}}),
         ),
     )
     .await;

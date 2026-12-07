@@ -107,6 +107,9 @@ impl Default for FetchRequest {
     }
 }
 
+/// Rewrites one whole message before it is sliced.
+pub type TextView<'a> = &'a dyn Fn(&str) -> String;
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct FetchSegment {
     pub message_index: usize,
@@ -197,6 +200,31 @@ impl IndexStore {
         check: impl FnMut() -> Result<()>,
     ) -> Result<FetchResponse> {
         self.fetch_generic_with_check(archive, request, check)
+    }
+
+    /// As `fetch_with_check`, over a rewritten view of each message. The view
+    /// is applied to the whole message before any byte is selected, so budgets
+    /// and cursors (which then refer to the viewed text) cannot cut inside
+    /// something the view removes.
+    pub fn fetch_viewed_with_check(
+        &self,
+        archive: &ArchiveStore,
+        request: &FetchRequest,
+        check: impl FnMut() -> Result<()>,
+        view: TextView<'_>,
+    ) -> Result<FetchResponse> {
+        self.fetch_selected_with_check(archive, request, check, Some(view))
+    }
+
+    #[cfg(feature = "sqlcipher-preview")]
+    pub fn fetch_vault_viewed_with_check(
+        &self,
+        archive: &crate::vault_archive::VaultCaptureStore,
+        request: &FetchRequest,
+        check: impl FnMut() -> Result<()>,
+        view: TextView<'_>,
+    ) -> Result<FetchResponse> {
+        self.fetch_selected_with_check(archive, request, check, Some(view))
     }
 
     #[cfg(feature = "sqlcipher-preview")]
@@ -303,7 +331,17 @@ impl IndexStore {
         &self,
         archive: &impl CaptureArchiveReader,
         request: &FetchRequest,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<FetchResponse> {
+        self.fetch_selected_with_check(archive, request, check, None)
+    }
+
+    fn fetch_selected_with_check(
+        &self,
+        archive: &impl CaptureArchiveReader,
+        request: &FetchRequest,
         mut check: impl FnMut() -> Result<()>,
+        view: Option<TextView<'_>>,
     ) -> Result<FetchResponse> {
         let started = Instant::now();
         let cap = request.budget.text_cap()?;
@@ -360,13 +398,24 @@ impl IndexStore {
             message_index: start,
             byte_offset: 0,
         });
+        // Each selected message is viewed once, on first use.
+        let mut viewed = std::collections::BTreeMap::<usize, String>::new();
+        let mut text_of = |index: usize| -> std::borrow::Cow<'_, str> {
+            match view {
+                Some(view) => std::borrow::Cow::Owned(
+                    viewed
+                        .entry(index)
+                        .or_insert_with(|| view(&messages[index].text))
+                        .clone(),
+                ),
+                None => std::borrow::Cow::Borrowed(messages[index].text.as_str()),
+            }
+        };
         if cursor.message_index < start
             || cursor.message_index > end
             || (cursor.message_index == end && cursor.byte_offset != 0)
             || (cursor.message_index < end
-                && !messages[cursor.message_index]
-                    .text
-                    .is_char_boundary(cursor.byte_offset))
+                && !text_of(cursor.message_index).is_char_boundary(cursor.byte_offset))
         {
             return Err(IndexError::InvalidQuery);
         }
@@ -395,7 +444,8 @@ impl IndexStore {
                 break;
             }
             let message = &messages[cursor.message_index];
-            let remaining = &message.text[cursor.byte_offset..];
+            let text = text_of(cursor.message_index);
+            let remaining = &text[cursor.byte_offset..];
             let available = cap - used;
             let mut take = remaining.len().min(available);
             while take > 0 && !remaining.is_char_boundary(take) {
@@ -416,11 +466,11 @@ impl IndexStore {
                 authored_at: message.authored_at.clone(),
                 byte_start: cursor.byte_offset,
                 byte_end: end_byte,
-                message_total_bytes: message.text.len(),
+                message_total_bytes: text.len(),
                 text: remaining[..take].to_string(),
             });
             used += take;
-            if end_byte == message.text.len() {
+            if end_byte == text.len() {
                 cursor.message_index += 1;
                 cursor.byte_offset = 0;
             } else {

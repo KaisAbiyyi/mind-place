@@ -20,9 +20,9 @@ Status: `NOT_RUN`. Evidence template: [`MP-R1-WP09-L-template-bukti.md`](MP-R1-W
 
 1. **Add** the app (setup guide). **Choose chats:** allow chat A only.
 2. **Connect.** The Windows notification must appear with only "<name> is waiting for you to allow it", **Allow** and **Deny**: no address, ID or code. Press **Allow on the notification**. Record whether it appeared and whether Allow worked.
-3. **Tools.** Ask the client which Mind Place tools it has. Expect only `curated_topics`, `topic_index`, `curated_node` and `curated_edges`. `memory_search`, `memory_fetch`, `context_build` or `curation_plan` must not be listed. If the client tries one of them anyway, it must fail.
+3. **Tools.** Ask the client which Mind Place tools it has. Expect `curated_topics`, `topic_index`, `curated_node`, `curated_edges`, `memory_search` and `memory_fetch` (MP-ADR-018 Amendment 1). `context_build` or `curation_plan` must not be listed. If the client tries one of them anyway, it must fail.
 4. **Read.** Ask for the topics, then the note that held the fake key. Expect the note to be found, with the key shown as `[masked secret]` and the link as `[masked private link]`. Do not copy chat text into the evidence; record only "masked: yes/no".
-5. **Scope.** Ask for anything from chat B (`apel-merah-77`). Expect nothing.
+5. **Scope.** Ask for anything from chat B (`apel-merah-77`), through the notes and through chat search. Expect nothing from either. Then ask the client to search chat A (`jeruk-biru-42`): `memory_search` must find it, and opening the message that held the fake key must show `[masked secret]` and `[masked private link]`. Record only "found: yes/no" and "masked: yes/no".
 6. **Deny path.** Disconnect and connect again; press **Deny** on the notification. Expect the client to report a refused sign-in. Then connect again and allow from the app instead. Expect the notification to disappear when you allow in the app.
 7. **Revoke.** Revoke the app in Mind Place; the next call must fail.
 8. **Lock.** Add the app again, connect, read once. Lock Mind Place: the next call must fail. Unlock, Sharing on, consent, Start. Record:
@@ -38,4 +38,4 @@ Stop remote access, Sharing off, revoke both apps, delete the vendor connectors,
 
 ## Verdicts
 
-`PASS` (every step as expected), `PARTIAL` (some steps `NOT_RUN`, with a reason), `FAIL` (Mind Place misbehaved: raw tool listed or working, secret not masked, chat B readable, access after revoke or lock, notification shows an ID/address, Allow on a stale notification worked), `BLOCKED` (owner prerequisite missing), `PROVIDER_BLOCKED` (vendor blocked, with evidence).
+`PASS` (every step as expected), `PARTIAL` (some steps `NOT_RUN`, with a reason), `FAIL` (Mind Place misbehaved: `context_build` or `curation_plan` listed or working, secret not masked in notes or in chat search, chat B readable through notes or search, access after revoke or lock, notification shows an ID/address, Allow on a stale notification worked), `BLOCKED` (owner prerequisite missing), `PROVIDER_BLOCKED` (vendor blocked, with evidence).

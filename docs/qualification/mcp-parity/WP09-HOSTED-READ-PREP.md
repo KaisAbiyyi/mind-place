@@ -4,18 +4,18 @@
 
 ## Why the claims differ for hosted clients
 
-Since `MP-R1-WP09`, the cloud tier (Claude on the web, Gemini app) lists and runs only curated reads. The claim texts C2 to C5 describe the local raw-read catalog: "exactly the three read-only tools", `memory_search`, byte-exact `memory_fetch` and revisions. They do not apply as written to these rows.
+Since `MP-R1-WP09` (as realigned by MP-ADR-018 Amendment 1), the cloud tier (Claude on the web, Gemini app) lists and runs the curated reads and the grant-scoped `memory_search` / `memory_fetch`, but not `context_build` or `curation_plan`. The claim texts C2 to C5 describe the local raw-read catalog: "exactly the three read-only tools", byte-exact `memory_fetch` and revisions. They do not apply as written to these rows.
 
 ## Proposed change for rows `claude-app` and `gemini-app`
 
 | Claim | Hosted-read definition (proposed) | Evidence source |
 | --- | --- | --- |
 | C1 | OAuth sign-in via the remote gateway, owner Allow, initialize accepted | WP09 L runbook steps 1-2 |
-| C2 | `tools/list` returns exactly `topic_index`, `curated_topics`, `curated_node`, `curated_edges`; no raw or write tool | L step 3; C test `cloud_tier.rs::cloud_tier_lists_only_curated_reads_even_with_a_curation_grant` |
-| C3 | Curated read returns notes from granted chats only | L steps 4-5 |
-| C4 | Not applicable on the cloud tier (no raw fetch); record `NOT_APPLICABLE` with this reason, or keep `NOT_RUN` until the vocabulary has it | — |
+| C2 | `tools/list` returns exactly `topic_index`, `curated_topics`, `curated_node`, `curated_edges`, `memory_search`, `memory_fetch`; no `context_build`, `curation_plan` or write tool | L step 3; C test `cloud_tier.rs::cloud_tier_lists_curated_reads_and_grant_scoped_raw_reads_even_with_a_curation_grant` |
+| C3 | Curated read and raw search return content from granted chats only | L steps 4-5 |
+| C4 | `memory_fetch` returns a message of a granted chat, masked; an ungranted source behaves like an unknown one. Byte-exact revision streaming is checked on the local tier, not on the cloud tier | L step 5; C test `cloud_tier.rs::cloud_tier_raw_reads_are_grant_scoped_masked_and_revocable` |
 | C5 | Provenance envelope (`_mp_boundary`) with source ids and `asserted_by` on notes and links | C test `cloud_tier.rs::cloud_tier_reads_curated_memory_through_the_envelope_scoped_and_masked` |
-| C6 | Default deny: nothing readable before Choose chats; a note citing an ungranted chat does not exist | L step 5 |
+| C6 | Default deny: nothing readable (notes or chat search) before Choose chats; a note citing an ungranted chat does not exist | L step 5 |
 | C7 | Revoke takes effect on the next request | L step 7 |
 | C8 | Lock closes the listener; stale tokens and stale notifications do nothing | L steps 8-9 |
 | C9 | After restart the client regains only what it was granted, after a fresh owner Allow | L step 8 |

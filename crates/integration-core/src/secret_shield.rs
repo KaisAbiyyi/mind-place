@@ -1,13 +1,18 @@
 //! MP-R1-WP09: Secret-Shield-style masking for the cloud tier.
 //!
 //! Curated text (titles, summaries, bodies and the short evidence quotes the
-//! curator stored) can still contain something a person pasted into a chat:
-//! an API key, a bearer token, a password, a private key, a link to a machine
-//! on the owner's network. Before a cloud-tier reply leaves the server every
-//! string value in the payload passes through [`mask_value`], which replaces
-//! obvious secrets with a fixed marker. It is a best-effort filter for
-//! *obvious* shapes, not a data-loss-prevention guarantee; the curated-only
-//! catalog and read grants remain the real boundary.
+//! curator stored) and the raw conversation text the owner granted for search
+//! and fetch can contain something a person pasted into a chat: an API key, a
+//! bearer token, a password, a private key, a link to a machine on the owner's
+//! network. Before a cloud-tier reply leaves the server every string value in
+//! the payload passes through [`mask_value`], which replaces obvious secrets
+//! with a fixed marker. It is a best-effort filter for *obvious* shapes, not a
+//! data-loss-prevention guarantee; the cloud catalog and the owner's per-client
+//! read grants remain the real boundary.
+//!
+//! Raw reads are also masked before they are cut: `memory_fetch` runs
+//! [`mask_text`] over each whole message ahead of the client's budget and
+//! cursor, and `memory_search` withholds its snippet.
 //!
 //! Masking never lengthens a string without bound (each match becomes a short
 //! marker) and never touches object keys, numbers or booleans, so the reply

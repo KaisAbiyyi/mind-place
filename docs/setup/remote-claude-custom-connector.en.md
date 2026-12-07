@@ -1,6 +1,6 @@
 # Connect Claude (claude.ai, desktop, mobile) to Mind Place
 
-Claude on the web can read your Mind Place **curated memory** (topics, notes, links and short quotes) through remote access. Claude can only read, and only after you allow each sign-in. Raw chats, search over raw chats and writing are not available to Claude on the web. Those stay with apps on your own computer.
+Claude on the web can read your Mind Place **curated memory** (topics, notes, links and short quotes) through remote access, and it can search the **chats you choose to allow** (for example a casual chat about your coffee settings). Claude can only read, and only after you allow each sign-in. Chats you did not allow stay invisible to it. Writing and bulk tools are not available to Claude on the web. Those stay with apps on your own computer.
 
 ## Before you start
 
@@ -25,6 +25,8 @@ Claude on the web can read your Mind Place **curated memory** (topics, notes, li
 - `topic_index`: the notes in one topic.
 - `curated_node`: one note with its links and short quotes.
 - `curated_edges`: the links between notes in one topic.
+- `memory_search`: search the chats you allowed. Nothing is found in a chat you did not allow.
+- `memory_fetch`: open one message, or a few around it, from an allowed chat.
 
 Obvious secrets in returned text (API keys, tokens, passwords, private keys, links to your own network) are replaced with "[masked …]" before they leave your computer.
 

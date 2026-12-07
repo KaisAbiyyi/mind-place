@@ -36,6 +36,16 @@ pub use curation_write::{
     MAX_SUBMIT_RECORDS,
 };
 
+/// Shown in place of a search snippet on the cloud tier.
+const REMOTE_SNIPPET: &str = "[snippet withheld: open the message with memory_fetch]";
+
+/// Where a read's reply goes. `Remote` replies leave for a hosted model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Disclosure {
+    Local,
+    Remote,
+}
+
 pub const CONTRACT_VERSION: u32 = 1;
 pub const MAX_BATCH_CALLS: usize = 8;
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -112,13 +122,23 @@ pub enum ToolName {
 
 impl ToolName {
     /// Tools that read only the accepted curated layer (never raw archive or
-    /// index bytes). These are the only tools the cloud tier may list or call
-    /// (MP-ADR-018, main plan: the cloud tier reads the curated layer only).
+    /// index bytes). Their output is a memory claim, not archived evidence.
     pub fn is_curated_read(self) -> bool {
         matches!(
             self,
             Self::TopicIndex | Self::CuratedTopics | Self::CuratedNode | Self::CuratedEdges
         )
+    }
+
+    /// Tools the cloud tier may list or call: the curated reads (layer 1) and
+    /// the two raw reads `memory_search` / `memory_fetch` (layer 3). The raw
+    /// reads are not open: every client read, local or cloud, is default-deny
+    /// and limited to the sources the owner granted that client, so a cloud
+    /// client with no grant reads nothing, and an ungranted source behaves like
+    /// an unknown one. `context_build` (bulk packing) and `curation_plan` stay
+    /// local-tier only. Writes never open on the cloud tier.
+    pub fn is_cloud_readable(self) -> bool {
+        self.is_curated_read() || matches!(self, Self::MemorySearch | Self::MemoryFetch)
     }
 }
 
@@ -425,7 +445,14 @@ impl<'a> IntegrationCore<'a> {
         visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
         scope: Option<&[String]>,
     ) -> Result<ToolBatchResponse> {
-        self.execute_batch_inner(None, batch, authorize_read, visible, scope)
+        self.execute_batch_disclosing(
+            Disclosure::Local,
+            None,
+            batch,
+            authorize_read,
+            visible,
+            scope,
+        )
     }
 
     /// Executes a batch against both archive/index and authoritative state so
@@ -438,11 +465,19 @@ impl<'a> IntegrationCore<'a> {
         visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
         scope: Option<&[String]>,
     ) -> Result<ToolBatchResponse> {
-        self.execute_batch_inner(Some(state), batch, authorize_read, visible, scope)
+        self.execute_batch_disclosing(
+            Disclosure::Local,
+            Some(state),
+            batch,
+            authorize_read,
+            visible,
+            scope,
+        )
     }
 
-    fn execute_batch_inner(
+    pub(crate) fn execute_batch_disclosing(
         &self,
+        disclosure: Disclosure,
         state: Option<&mind_place_state::StateStore>,
         batch: &ToolBatch,
         mut authorize_read: impl FnMut() -> Result<()>,
@@ -472,12 +507,15 @@ impl<'a> IntegrationCore<'a> {
                 ToolName::MemorySearch => {
                     let request: RetrievalRequest = serde_json::from_value(call.arguments.clone())
                         .map_err(|_| IntegrationError::InvalidArguments)?;
-                    serde_json::to_value(self.index.retrieve_scoped(
-                        &request,
-                        &mut *visible,
-                        scope,
-                    )?)
-                    .map_err(|_| IntegrationError::Serialization)?
+                    let mut found = self.index.retrieve_scoped(&request, &mut *visible, scope)?;
+                    if disclosure == Disclosure::Remote {
+                        // A snippet is cut and highlighted before it can be
+                        // masked, so a secret could slip through in pieces.
+                        for hit in &mut found.hits {
+                            hit.snippet = REMOTE_SNIPPET.to_owned();
+                        }
+                    }
+                    serde_json::to_value(found).map_err(|_| IntegrationError::Serialization)?
                 }
                 ToolName::MemoryFetch => {
                     let request: FetchRequest = serde_json::from_value(call.arguments.clone())
@@ -489,16 +527,37 @@ impl<'a> IntegrationCore<'a> {
                         }
                     }
                     let mut check = || self.check_index(lease, &mut authorize_read);
+                    // Remote replies mask each whole message before the
+                    // client's budget and cursor choose any bytes of it.
+                    let masked = std::cell::Cell::new(0usize);
+                    let mask = |text: &str| {
+                        let (shown, count) = secret_shield::mask_text(text);
+                        masked.set(masked.get() + count);
+                        shown
+                    };
+                    let remote = disclosure == Disclosure::Remote;
                     let fetched = match self.archive {
+                        ArchiveSource::Legacy(archive) if remote => self
+                            .index
+                            .fetch_viewed_with_check(archive, &request, &mut check, &mask)?,
                         ArchiveSource::Legacy(archive) => {
                             self.index.fetch_with_check(archive, &request, &mut check)?
                         }
+                        #[cfg(feature = "vault-mcp")]
+                        ArchiveSource::Vault(archive) if remote => self
+                            .index
+                            .fetch_vault_viewed_with_check(archive, &request, &mut check, &mask)?,
                         #[cfg(feature = "vault-mcp")]
                         ArchiveSource::Vault(archive) => self
                             .index
                             .fetch_vault_with_check(archive, &request, &mut check)?,
                     };
-                    serde_json::to_value(fetched).map_err(|_| IntegrationError::Serialization)?
+                    let mut value = serde_json::to_value(fetched)
+                        .map_err(|_| IntegrationError::Serialization)?;
+                    if remote {
+                        value["secret_shield"] = serde_json::json!({"masked": masked.get()});
+                    }
+                    value
                 }
                 ToolName::ContextBuild => {
                     let request: ContextRequest = serde_json::from_value(call.arguments.clone())

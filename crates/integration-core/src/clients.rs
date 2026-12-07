@@ -1,6 +1,6 @@
 //! Phase 3B trusted-owner provisioning and credential-gated reads.
 //! No network transport; never expose owner methods to external clients.
-use crate::{IntegrationCore, IntegrationError, Result, ToolBatch, ToolBatchResponse};
+use crate::{Disclosure, IntegrationCore, IntegrationError, Result, ToolBatch, ToolBatchResponse};
 use mind_place_security::SecurityGate;
 use mind_place_state::{ClientCapability, ClientRecord, StateStore};
 use serde_json::Value;
@@ -303,7 +303,7 @@ impl IntegrationCore<'_> {
         let _privacy = self.disclosure_fence()?;
         self.security.require_unlocked()?;
         let hash = credential_hash(credential)?;
-        self.execute_client_batch_hash_observed(state, &hash, batch, observe)
+        self.execute_client_batch_hash_observed(state, &hash, batch, Disclosure::Local, observe)
     }
 
     /// MP-R1-WP08: the same credential-gated read, keyed by the stored
@@ -317,7 +317,7 @@ impl IntegrationCore<'_> {
         hash: &str,
         batch: &ToolBatch,
     ) -> Result<ToolBatchResponse> {
-        self.execute_client_batch_hash_observed(state, hash, batch, &mut || {})
+        self.execute_client_batch_hash_observed(state, hash, batch, Disclosure::Remote, &mut || {})
     }
 
     fn execute_client_batch_hash_observed(
@@ -325,6 +325,7 @@ impl IntegrationCore<'_> {
         state: &StateStore,
         hash: &str,
         batch: &ToolBatch,
+        disclosure: Disclosure,
         observe: &mut dyn FnMut(),
     ) -> Result<ToolBatchResponse> {
         let observe = std::cell::RefCell::new(observe);
@@ -391,8 +392,9 @@ impl IntegrationCore<'_> {
         // on a stale projection; prune it and retry once so the client sees
         // only visible results and no stale-generation signal.
         let run = || {
-            self.execute_batch_with_state(
-                state,
+            self.execute_batch_disclosing(
+                disclosure,
+                Some(state),
                 batch,
                 authorize,
                 &mut mind_place_index::AuthorityVisibility(state),

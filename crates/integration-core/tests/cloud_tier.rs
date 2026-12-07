@@ -306,7 +306,7 @@ fn cloud_names() -> BTreeSet<String> {
     names(&Value::Array(mcp::cloud_catalog()))
 }
 
-/// The raw (non-curated) read tools: local tier only.
+/// The read tools that exist only on the local tier (bulk packing and plans).
 fn raw_read_names() -> BTreeSet<String> {
     read_names().difference(&cloud_names()).cloned().collect()
 }
@@ -483,7 +483,7 @@ fn write_names() -> BTreeSet<String> {
 }
 
 #[test]
-fn cloud_tier_lists_only_curated_reads_even_with_a_curation_grant() {
+fn cloud_tier_lists_curated_reads_and_grant_scoped_raw_reads_even_with_a_curation_grant() {
     let h = Harness::new();
     let curator = h.local_curator();
     let cloud = h.cloud_client(true);
@@ -500,8 +500,9 @@ fn cloud_tier_lists_only_curated_reads_even_with_a_curation_grant() {
         ));
         let expected_local: BTreeSet<_> = read_names().union(&write_names()).cloned().collect();
         assert_eq!(local, expected_local, "local tier must be unchanged");
-        // Cloud tier: a client that holds a curation grant sees curated
-        // reads only: no writes, no raw archive search/fetch/context/plan.
+        // Cloud tier: a client that holds a curation grant sees the curated
+        // reads (layer 1) and the two grant-scoped raw reads (layer 3): no
+        // writes, no bulk context packing, no curation plans.
         let listed = h.tool_names(h.cloud(&cloud.access, modern, "tools/list", json!({})));
         assert_eq!(listed, cloud_names());
         assert!(listed.is_disjoint(&write_names()));
@@ -511,19 +512,17 @@ fn cloud_tier_lists_only_curated_reads_even_with_a_curation_grant() {
             "curated_topics",
             "curated_node",
             "curated_edges",
+            "memory_search",
+            "memory_fetch",
         ]
         .into_iter()
         .map(str::to_owned)
         .collect();
         assert_eq!(listed, expected);
-        for raw in [
-            "memory_search",
-            "memory_fetch",
-            "context_build",
-            "curation_plan",
-        ] {
-            assert!(raw_read_names().contains(raw), "{raw}");
+        for local_only in ["context_build", "curation_plan"] {
+            assert!(raw_read_names().contains(local_only), "{local_only}");
         }
+        assert_eq!(raw_read_names().len(), 2);
     }
 }
 
@@ -615,7 +614,7 @@ fn tiers_never_accept_each_others_credentials() {
 }
 
 #[test]
-fn cloud_tier_refuses_raw_read_tools_before_any_authority_lookup() {
+fn cloud_tier_refuses_local_only_read_tools_before_any_authority_lookup() {
     let h = Harness::new();
     let cloud = h.cloud_client(true);
     let cloud_id = cloud.registered.record.id.clone();
@@ -653,6 +652,147 @@ fn cloud_tier_refuses_raw_read_tools_before_any_authority_lookup() {
         json!({"name":"memory_search","arguments":{"queries":["rate limiting"]}}),
     );
     assert_eq!(search.status, 200, "{:?}", search.body);
+}
+
+/// Layer 3: raw search and fetch on the cloud tier work only inside the
+/// sources the owner granted that client. With no grant they read nothing,
+/// an ungranted conversation behaves like an unknown one, every reply is
+/// wrapped as untrusted archived text and passes Secret-Shield, and revoking
+/// the grant closes the door on the very next call.
+#[test]
+fn cloud_tier_raw_reads_are_grant_scoped_masked_and_revocable() {
+    let h = Harness::new();
+    let hidden = h.seed_curated();
+    let cloud = h.cloud_client(false);
+    let cloud_id = cloud.registered.record.id.clone();
+    let search = |query: &str, modern: bool| {
+        h.cloud(
+            &cloud.access,
+            modern,
+            "tools/call",
+            json!({"name":"memory_search","arguments":{"queries":[query]}}),
+        )
+    };
+    for modern in [true, false] {
+        // Granted conversation: found, and wrapped as untrusted archived text.
+        let found = search("rate limiting", modern);
+        assert_eq!(found.status, 200, "{:?}", found.body);
+        let content = found.body.unwrap()["result"]["structuredContent"].clone();
+        assert_eq!(
+            content["_mp_boundary"]["content_origin"],
+            "archived_capture"
+        );
+        assert!(content["secret_shield"]["masked"].is_u64());
+        let hits = content["hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "{content}");
+        assert!(hits.iter().all(|hit| hit["source_id"] == h.source.as_str()));
+        let hit = hits[0].clone();
+
+        // The full message: obvious secrets and private links are masked,
+        // ordinary words are kept.
+        let fetched = h.cloud(
+            &cloud.access,
+            modern,
+            "tools/call",
+            json!({"name":"memory_fetch","arguments":{
+                "source_id": hit["source_id"], "archive_id": hit["archive_id"],
+                "snapshot_id": hit["snapshot_id"], "granularity": "message",
+                "message_id": hit["message_id"]
+            }}),
+        );
+        assert_eq!(fetched.status, 200, "{:?}", fetched.body);
+        let text = fetched.body.unwrap().to_string();
+        assert!(!text.contains(FAKE_KEY), "{text}");
+        assert!(!text.contains("192.168.1.20"), "{text}");
+        assert!(text.contains("rate limiting"), "{text}");
+        assert!(text.contains(secret_shield::MASK_SECRET), "{text}");
+
+        // An ungranted conversation is indistinguishable from an unknown one.
+        let other = search("private vault layout", modern);
+        assert_eq!(other.status, 200, "{:?}", other.body);
+        let other_content = other.body.unwrap()["result"]["structuredContent"].clone();
+        assert!(other_content["hits"].as_array().unwrap().is_empty());
+        let denied = h.cloud(
+            &cloud.access,
+            modern,
+            "tools/call",
+            json!({"name":"memory_fetch","arguments":{
+                "source_id": hidden, "archive_id": hit["archive_id"],
+                "snapshot_id": hit["snapshot_id"], "granularity": "message",
+                "message_id": hit["message_id"]
+            }}),
+        );
+        assert_eq!(denied.status, 400, "{:?}", denied.body);
+        assert!(!denied.body.unwrap().to_string().contains("vault layout"));
+    }
+
+    // Revoke: the next read finds nothing, and a fetch is refused like an
+    // unknown source.
+    h.owner().revoke_all_read_sources(&cloud_id).unwrap();
+    let after = search("rate limiting", true);
+    assert_eq!(after.status, 200, "{:?}", after.body);
+    let after_content = after.body.unwrap()["result"]["structuredContent"].clone();
+    assert!(after_content["hits"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cloud_tier_raw_reads_cannot_split_a_secret_past_the_mask() {
+    let h = Harness::new();
+    h.seed_curated();
+    let cloud = h.cloud_client(false);
+    let call = |name: &str, arguments: serde_json::Value| {
+        let reply = h.cloud(
+            &cloud.access,
+            true,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
+        assert_eq!(reply.status, 200, "{:?}", reply.body);
+        reply.body.unwrap()["result"]["structuredContent"].clone()
+    };
+    let tail = &FAKE_KEY["sk-proj-".len()..];
+
+    // A query that hits inside the secret would put highlight marks in the
+    // middle of it, so remote search returns no snippet at all.
+    let mut hit = serde_json::Value::Null;
+    for query in [tail, "proj", "192", "rate limiting"] {
+        let content = call("memory_search", json!({"queries":[query]}));
+        let hits = content["hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "{query}");
+        assert!(!content.to_string().contains(tail), "{content}");
+        assert!(!content.to_string().contains(".168.1.20"), "{content}");
+        hit = hits[0].clone();
+    }
+
+    // Paging in tiny pieces reassembles the masked message, never the raw one.
+    let mut cursor = serde_json::Value::Null;
+    let mut joined = String::new();
+    let mut masked = 0u64;
+    loop {
+        let mut arguments = json!({
+            "source_id": hit["source_id"], "archive_id": hit["archive_id"],
+            "snapshot_id": hit["snapshot_id"], "granularity": "message",
+            "message_id": hit["message_id"], "budget": {"max_bytes": 8}
+        });
+        if !cursor.is_null() {
+            arguments["cursor"] = cursor.clone();
+        }
+        let content = call("memory_fetch", arguments);
+        masked = masked.max(content["secret_shield"]["masked"].as_u64().unwrap());
+        for segment in content["segments"].as_array().unwrap() {
+            joined.push_str(segment["text"].as_str().unwrap());
+        }
+        cursor = content["next_cursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    assert!(joined.contains("rate limiting"), "{joined}");
+    assert!(joined.contains(secret_shield::MASK_SECRET), "{joined}");
+    assert!(joined.contains(secret_shield::MASK_PRIVATE_URL), "{joined}");
+    assert!(!joined.contains(tail), "{joined}");
+    assert!(!joined.contains(".168.1.20"), "{joined}");
+    assert!(masked >= 2, "{masked}");
 }
 
 #[test]

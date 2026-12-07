@@ -81,11 +81,13 @@ pub fn catalog() -> Vec<Value> {
     read_catalog(|_| true)
 }
 
-/// MP-R1-WP09: the cloud tier lists only curated reads (topics, nodes, edges
-/// and their short evidence quotes). Raw archive search/fetch, context
-/// packing and curation plans stay on the local tier.
+/// MP-R1-WP09: the cloud tier lists the curated reads (topics, nodes, edges
+/// and their short evidence quotes) and the two grant-scoped raw reads
+/// (`memory_search`, `memory_fetch`). Context packing and curation plans stay
+/// on the local tier. Every read is limited to the sources the owner granted
+/// the client, and every reply passes Secret-Shield.
 pub fn cloud_catalog() -> Vec<Value> {
-    read_catalog(ToolName::is_curated_read)
+    read_catalog(ToolName::is_cloud_readable)
 }
 
 fn read_catalog(include: impl Fn(ToolName) -> bool) -> Vec<Value> {
@@ -259,12 +261,13 @@ fn cloud_tool_refused(id: Value) -> McpReply {
     McpReply::error(403, id, -32001, "Tool not permitted")
 }
 
-/// MP-R1-WP09: on the cloud tier a raw read tool (memory search/fetch,
-/// context build, curation plan) is refused like a write: before any
-/// authority lookup, so a grant can never open it there.
+/// MP-R1-WP09: on the cloud tier a read tool outside the cloud catalog
+/// (context build, curation plan) is refused like a write: before any
+/// authority lookup, so a grant can never open it there. `memory_search` and
+/// `memory_fetch` are allowed, but only inside the client's read grants.
 fn cloud_refuses_read_tool(tool: Option<&str>) -> bool {
     tool.and_then(parse_read_tool)
-        .is_some_and(|tool| !tool.is_curated_read())
+        .is_some_and(|tool| !tool.is_cloud_readable())
 }
 
 fn write_error(id: Value, error: crate::IntegrationError) -> McpReply {
@@ -457,9 +460,9 @@ pub fn dispatch(
                     Some(tool) => tool,
                     None => return McpReply::error(404, id, -32602, "Unknown tool"),
                 };
-                // Already refused above; kept explicit so a raw read can never
-                // run with a cloud principal.
-                if matches!(caller, Authenticated::Cloud { .. }) && !tool.is_curated_read() {
+                // Already refused above; kept explicit so a tool outside the
+                // cloud catalog can never run with a cloud principal.
+                if matches!(caller, Authenticated::Cloud { .. }) && !tool.is_cloud_readable() {
                     return cloud_tool_refused(id);
                 }
                 let batch = ToolBatch {
@@ -510,7 +513,12 @@ pub fn dispatch(
             // the reader knows text was changed.
             let mut payload = payload;
             if matches!(caller, Authenticated::Cloud { .. }) {
-                let masked = secret_shield::mask_value(&mut payload);
+                // `memory_fetch` already masked before slicing; keep its count.
+                let earlier = payload
+                    .pointer("/secret_shield/masked")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let masked = earlier + secret_shield::mask_value(&mut payload) as u64;
                 match payload.as_object_mut() {
                     Some(object) => {
                         object.insert("secret_shield".to_owned(), json!({"masked": masked}));

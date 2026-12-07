@@ -10,12 +10,13 @@
 | Compile and start | | | |
 | Notification appeared, showed only the app name + Allow/Deny | | | |
 | Allow on the notification connected the client | | | |
-| Tools listed are only curated_topics, topic_index, curated_node, curated_edges | | | |
-| Raw tool (memory_search etc.) refused if tried | | | |
+| Tools listed are curated_topics, topic_index, curated_node, curated_edges, memory_search, memory_fetch (no context_build, no curation_plan) | | | |
+| context_build / curation_plan refused if tried | | | |
 | Topic and note read | | | |
-| Fake key shown masked | | | |
-| Private link shown masked | | | |
-| Chat B not readable | | | |
+| Chat A found by memory_search | | | |
+| Fake key shown masked (note and chat) | | | |
+| Private link shown masked (note and chat) | | | |
+| Chat B not readable (notes and chat search) | | | |
 | Deny on the notification refused the sign-in | | | |
 | Notification disappeared after allowing in the app | | | |
 | Revoke: next call fails | | | |
