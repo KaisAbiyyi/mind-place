@@ -31,7 +31,7 @@ fn v2_upgrade_creates_backed_up_credential_migration_without_trusting_old_client
     db.pragma_update(None, "user_version", 2).unwrap();
     drop(db);
     let upgraded = StateStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 9);
+    assert_eq!(SCHEMA_VERSION, 10);
     let no_token = format!("{:x}", Sha256::digest(b"mpc_v1_unsafe"));
     assert_eq!(
         upgraded
@@ -110,4 +110,117 @@ fn credentialed_inventory_is_paginated_and_excludes_unprovisioned_legacy_rows() 
     assert!(store.list_credentialed_clients(None, 0).is_err());
     assert!(store.list_credentialed_clients(None, 51).is_err());
     assert!(store.list_credentialed_clients(Some("!"), 10).is_err());
+}
+
+#[test]
+fn revoke_ephemeral_clients_leaves_unrelated_clients_enabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = StateStore::open(temp.path().join("state.sqlite3")).unwrap();
+    let ephemeral_name = "Mind Place hosted tunnel (ephemeral read-only)";
+    store
+        .issue_client(
+            "client:v1:ephemeral1",
+            ephemeral_name,
+            &"1".repeat(64),
+            &[Cap::Read],
+        )
+        .unwrap();
+    store
+        .issue_client(
+            "client:v1:ephemeral2",
+            ephemeral_name,
+            &"2".repeat(64),
+            &[Cap::Read],
+        )
+        .unwrap();
+    store
+        .issue_client(
+            "client:v1:active_ephemeral",
+            ephemeral_name,
+            &"3".repeat(64),
+            &[Cap::Read],
+        )
+        .unwrap();
+    store
+        .issue_client(
+            "client:v1:chatgpt_owner",
+            "ChatGPT",
+            &"4".repeat(64),
+            &[Cap::Read],
+        )
+        .unwrap();
+    store
+        .issue_client(
+            "client:v1:cos_owner",
+            "Chat On Steroids",
+            &"5".repeat(64),
+            &[Cap::Read],
+        )
+        .unwrap();
+
+    let revoked = store
+        .revoke_clients_by_display_name(ephemeral_name, &["client:v1:active_ephemeral"])
+        .unwrap();
+    assert_eq!(
+        revoked,
+        vec![
+            "client:v1:ephemeral1".to_owned(),
+            "client:v1:ephemeral2".to_owned()
+        ]
+    );
+
+    assert_eq!(
+        store
+            .authorize_client_hash(&"1".repeat(64), Cap::Read)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .authorize_client_hash(&"2".repeat(64), Cap::Read)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .authorize_client_hash(&"3".repeat(64), Cap::Read)
+            .unwrap()
+            .as_deref(),
+        Some("client:v1:active_ephemeral")
+    );
+    assert_eq!(
+        store
+            .authorize_client_hash(&"4".repeat(64), Cap::Read)
+            .unwrap()
+            .as_deref(),
+        Some("client:v1:chatgpt_owner")
+    );
+    assert_eq!(
+        store
+            .authorize_client_hash(&"5".repeat(64), Cap::Read)
+            .unwrap()
+            .as_deref(),
+        Some("client:v1:cos_owner")
+    );
+
+    // Idempotent repeat revokes nothing.
+    assert!(store
+        .revoke_clients_by_display_name(ephemeral_name, &["client:v1:active_ephemeral"])
+        .unwrap()
+        .is_empty());
+
+    // Direct idempotent revocation handles absent/already-revoked and active IDs.
+    assert!(!store
+        .revoke_client_if_active("client:v1:ephemeral1")
+        .unwrap());
+    assert!(!store.revoke_client_if_active("client:v1:missing").unwrap());
+    assert!(store
+        .revoke_client_if_active("client:v1:active_ephemeral")
+        .unwrap());
+    assert_eq!(
+        store
+            .authorize_client_hash(&"3".repeat(64), Cap::Read)
+            .unwrap(),
+        None
+    );
 }

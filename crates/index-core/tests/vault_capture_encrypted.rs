@@ -96,6 +96,55 @@ fn encrypted_archive_roundtrip_deduplicates_and_fails_closed_after_lock() {
     assert!(store.save(capture("2026-10-26T03:00:02Z")).is_err());
 }
 
+/// MP-R1-WP01 phase 2: the vault store uses the shared archive-core identity functions, and the
+/// ids are exactly what the earlier inline vault formula produced (golden values).
+#[test]
+fn vault_store_ids_match_the_shared_identity_golden_values() {
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir().unwrap();
+    let gate = SecurityGate::open(home.path().join("security.json")).unwrap();
+    gate.initialize(b"synthetic-identity-golden").unwrap();
+    let lease = gate.require_unlocked().unwrap();
+    let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+    let root = home.path().join("vault");
+    manifest.persist_new(&root).unwrap();
+    let store = VaultCaptureStore::open(&root, vault, &gate, lease).unwrap();
+    let mut validated = capture("2026-10-26T03:00:00Z");
+    mind_place_archive::validate_live_capture(&mut validated).unwrap();
+    let receipt = store.save(capture("2026-10-26T03:00:00Z")).unwrap();
+    // The pre-phase-2 inline vault formula, kept here as an independent replica.
+    let old_id = format!(
+        "{:x}",
+        Sha256::digest(format!("{}:{}", validated.provider, validated.conversation_id).as_bytes())
+    );
+    let mut normalized = validated.clone();
+    normalized.captured_at.clear();
+    let old_snapshot = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&normalized).unwrap())
+    );
+    assert_eq!(
+        receipt.id,
+        "ef9e5c9d3760f7fb4396e7fca0d86df9bdbd057e7dbb91d6e55d592b512d6aae"
+    );
+    assert_eq!(
+        receipt.snapshot_id,
+        "78eef310f85d994fd6fd65b2f2dda9bd3bc061378afe8fc3eb931ec18568716f"
+    );
+    assert_eq!(
+        (receipt.id.as_str(), receipt.snapshot_id.as_str()),
+        (old_id.as_str(), old_snapshot.as_str())
+    );
+    assert_eq!(
+        receipt.id,
+        mind_place_archive::archive_id(&validated.provider, &validated.conversation_id)
+    );
+    assert_eq!(
+        receipt.snapshot_id,
+        mind_place_archive::snapshot_identity(&validated).unwrap()
+    );
+}
+
 #[test]
 fn unmarked_vault_cannot_create_encrypted_capture_index() {
     let home = tempfile::tempdir().unwrap();
@@ -143,12 +192,18 @@ fn interrupted_capture_publication_reuses_only_matching_authenticated_evidence()
             let mut db = Connection::open(root.join("archive-index.sqlite3")).unwrap();
             key.unlock(&db).unwrap();
             // The exact durable state after object publication but before the
-            // catalog transaction commits: neither catalog row was committed.
-            // Remove the capture and its current pointer atomically; keep the
-            // authenticated immutable object below.
+            // catalog transaction commits: no catalog row was committed.
+            // Remove the capture, its current pointer and (schema v3) its
+            // origin row atomically; keep the authenticated immutable object.
             let tx = db.transaction().unwrap();
             tx.execute(
                 "DELETE FROM vault_current_snapshots
+                 WHERE archive_id=?1 AND snapshot_id=?2",
+                (&first.id, &first.snapshot_id),
+            )
+            .unwrap();
+            tx.execute(
+                "DELETE FROM vault_capture_origin
                  WHERE archive_id=?1 AND snapshot_id=?2",
                 (&first.id, &first.snapshot_id),
             )
@@ -308,4 +363,38 @@ fn failed_catalog_initialization_rolls_back_its_partial_schema() {
         created, 0,
         "failed initialization must not publish a partial schema"
     );
+}
+
+/// MP-IMPORT-FIX-01 (P1-1): the encrypted vault's ordinary `save` is live-capture-only. Historical
+/// and generic methods reach the vault only through `import_legacy_consented`, which requires
+/// an `ExplicitMigrationConsent` and re-validates previously stored evidence.
+#[test]
+fn ordinary_vault_save_rejects_every_historical_and_generic_method() {
+    let home = tempfile::tempdir().unwrap();
+    let gate = SecurityGate::open(home.path().join("security.json")).unwrap();
+    gate.initialize(b"synthetic-encrypted-archive-secret")
+        .unwrap();
+    let lease = gate.require_unlocked().unwrap();
+    let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+    let root = home.path().join("vault");
+    manifest.persist_new(&root).unwrap();
+    let store = VaultCaptureStore::open(&root, vault, &gate, lease).unwrap();
+
+    for (provider, method) in [
+        ("chatgpt", "export-import"),
+        ("claude", "export-import"),
+        ("chatgpt", "legacy-import"),
+        ("gemini", "takeout-import"),
+        ("generic", "generic-import"),
+    ] {
+        let mut historical = capture("2026-10-26T03:00:00Z");
+        historical.provider = provider.into();
+        historical.capture_method = method.into();
+        assert!(
+            store.save(historical).is_err(),
+            "{provider}/{method} must be refused by ordinary vault save"
+        );
+    }
+    // Control: a genuine live capture is still accepted.
+    assert!(store.save(capture("2026-10-26T03:00:00Z")).is_ok());
 }

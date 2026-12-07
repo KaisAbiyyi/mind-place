@@ -10,16 +10,22 @@ name = "mp-vault-migrate"
 path = "src/bin/mp-vault-migrate.rs"
 required-features = ["sqlcipher-preview"]
 
+[[example]]
+# Not `import_trio_local`: that is the plaintext harness of mind-place-archive,
+# and examples of all workspace crates share target/<profile>/examples/.
+name = "import_trio_local_vault"
+required-features = ["sqlcipher-preview"]
+
 [dependencies]
 mind-place-archive = { path = "../archive-core" }
 mind-place-state = { path = "../state-core" }
 mind-place-security = { path = "../security-core" }
 mind-place-documents = { path = "../document-core" }
-rusqlite = { version = "=0.41.0", features = ["bundled"] }
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
+time.workspace = true
 thiserror.workspace = true
 zeroize = "1.9.0"
 base64.workspace = true
@@ -28,6 +34,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+getrandom = "0.4.3"
 
 [features]
 sqlcipher-preview = ["mind-place-state/sqlcipher-preview", "rusqlite/bundled-sqlcipher-vendored-openssl"]

@@ -6,7 +6,6 @@ use mind_place_archive::ArchiveStore;
 use mind_place_state::{canonical_source_id, SourceDescriptor, SourceKey};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
 use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_SEGMENTS: usize = 100;
@@ -223,10 +222,7 @@ impl IndexStore {
         if canonical != request.source_id {
             return Err(IndexError::InvalidEvidence);
         }
-        let expected_archive = format!(
-            "{:x}",
-            sha2::Sha256::digest(format!("{provider}:{conversation_id}").as_bytes())
-        );
+        let expected_archive = mind_place_archive::archive_id(&provider, &conversation_id);
         if expected_archive != request.archive_id {
             return Err(IndexError::InvalidEvidence);
         }

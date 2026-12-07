@@ -40,7 +40,7 @@ pub struct ClientAuditEvent {
     pub recorded_at: i64,
 }
 
-fn valid_hash(s: &str) -> Result<()> {
+pub(crate) fn valid_hash(s: &str) -> Result<()> {
     if s.len() != 64
         || !s
             .bytes()
@@ -51,6 +51,20 @@ fn valid_hash(s: &str) -> Result<()> {
     Ok(())
 }
 
+fn revoke_client_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<bool> {
+    if tx.execute(
+        "UPDATE clients SET state='revoked',revoked_at=unixepoch(),
+         policy_revision=policy_revision+1 WHERE id=?1 AND state!='revoked'",
+        [id],
+    )? != 1
+    {
+        return Ok(false);
+    }
+    let policy = bump_policy(tx, true)?;
+    audit(tx, Some(id), "revoked", None, policy)?;
+    Ok(true)
+}
+
 fn client_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClientRecord> {
     Ok(ClientRecord {
         id: row.get(0)?,
@@ -59,7 +73,7 @@ fn client_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClientRecord> {
         policy_revision: row.get(3)?,
     })
 }
-fn bump_policy(tx: &rusqlite::Transaction<'_>, revoke_generation: bool) -> Result<i64> {
+pub(crate) fn bump_policy(tx: &rusqlite::Transaction<'_>, revoke_generation: bool) -> Result<i64> {
     tx.execute(
         "UPDATE security_policy SET revision=revision+1,
          client_revocation_generation=client_revocation_generation+?1 WHERE id=1",
@@ -70,7 +84,7 @@ fn bump_policy(tx: &rusqlite::Transaction<'_>, revoke_generation: bool) -> Resul
     })
     .map_err(StateError::from)
 }
-fn audit(
+pub(crate) fn audit(
     tx: &rusqlite::Transaction<'_>,
     client_id: Option<&str>,
     event: &str,
@@ -232,18 +246,65 @@ impl StateStore {
         valid_id(id)?;
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if tx.execute(
-            "UPDATE clients SET state='revoked',revoked_at=unixepoch(),
-             policy_revision=policy_revision+1 WHERE id=?1 AND state!='revoked'",
-            [id],
-        )? != 1
-        {
+        if !revoke_client_tx(&tx, id)? {
             return Err(StateError::InvalidValue);
         }
-        let policy = bump_policy(&tx, true)?;
-        audit(&tx, Some(id), "revoked", None, policy)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Terminally revokes `id` if present and not already revoked.
+    /// Returns `true` when a live or disabled credential was revoked.
+    pub fn revoke_client_if_active(&self, id: &str) -> Result<bool> {
+        valid_id(id)?;
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let revoked = revoke_client_tx(&tx, id)?;
+        if revoked {
+            tx.commit()?;
+        }
+        Ok(revoked)
+    }
+
+    /// Terminally revokes every non-revoked client matching `display_name`
+    /// unless its ID is in `exclude_ids`. Leaves all other clients untouched.
+    pub fn revoke_clients_by_display_name(
+        &self,
+        display_name: &str,
+        exclude_ids: &[&str],
+    ) -> Result<Vec<String>> {
+        valid_text(display_name)?;
+        if display_name.len() > 128 || exclude_ids.len() > 64 {
+            return Err(StateError::InvalidValue);
+        }
+        for id in exclude_ids {
+            valid_id(id)?;
+        }
+        let target_name = display_name.trim();
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let candidates = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM clients
+                 WHERE display_name=?1 AND state!='revoked'
+                 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([target_name], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut revoked = Vec::new();
+        for id in candidates {
+            if exclude_ids.iter().any(|excluded| *excluded == id) {
+                continue;
+            }
+            if revoke_client_tx(&tx, &id)? {
+                revoked.push(id);
+            }
+        }
+        if !revoked.is_empty() {
+            tx.commit()?;
+        }
+        Ok(revoked)
     }
 
     /// Credential rotation atomically invalidates the old token.

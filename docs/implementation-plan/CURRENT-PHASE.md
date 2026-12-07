@@ -2,7 +2,11 @@
 
 This file is the small execution-order pointer for cloud agents. Strategy lives in `../BIG-IMPLEMENTATION-PLAN.md`; detailed design notes live beside this file. If older phase labels conflict with this file, follow this file for the current execution order.
 
-## Current execution pointer — 2026-11-10 (owner-approved main plan)
+## Current priority — Release 1 and Release 2 work packages (owner decision 2026-11-27)
+
+Execution order now follows [2026-11-27-release-1-2-work-packages.md](2026-11-27-release-1-2-work-packages.md). **R1:** import from ChatGPT, Gemini and Claude; local read from Claude Code and Antigravity; remote read from Claude and Gemini through the remote gateway (curated layer); agent-swarm curation per topic written over local MCP into updatable Constellation nodes ([Curated Node Format](../curation/CURATED-NODE-FORMAT.md)). **R2:** remote curated write from Claude and Gemini (one topic or the active chat); Workspace task management with automatic lanes, claims and agent hand-off. A provider name alone means the remote surface; local agents are named Claude Code or Antigravity. Other v1.0 tasks keep their scope and come after these packages. Live status stays in Notion. Sections below are history.
+
+## Main plan pointer — 2026-11-10 (owner-approved main plan; execution order superseded by the R1/R2 section above)
 
 **[`../MAIN-PLAN.md`](../MAIN-PLAN.md) is the main plan for all remaining work.** Live status and Focus Lane are in the Notion *Mind Place · Execution Tasks* database. Everything below this section is history: it records how earlier gates were reached and does not describe current priorities.
 
