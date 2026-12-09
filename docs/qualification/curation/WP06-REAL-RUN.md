@@ -3,10 +3,12 @@
 Owner-run, on Windows x64, on **one real topic of your own**. Agents never run this on their own and never see the
 archive outside the run you start. Until the owner reports a result, the `L` gate of MP-R1-WP06 is **`NOT_RUN`**.
 
-> **Blocked today.** WP05 left the per-topic curation grant (`curate_topic:<topic>`) API-only, with no screen
-> (`BLOCKED-DESIGN`). Without that grant `curation_submit` answers "Write not permitted", so the run cannot stage
-> anything. This runbook is ready for when a grant surface lands (or the owner decides another way to issue it).
-> Do not work around this by editing the store or by building a one-off tool.
+> **Blocked until MP-R1-WP05A is on the head you qualify.** The owner decided on 2026-12-09 (decision Y) that a local
+> client whose key can read the topic may stage drafts **without** a per-topic grant and without any switch in the app
+> ([MP-7MCP-01 Amendment A](../../security/mp-7mcp-01-amendment-local-curation-without-grant.md), PROPOSED). Until the
+> follow-up code ([MP-R1-WP05A](../../implementation-plan/2026-12-09-mp-r1-wp05a-local-curation-without-grant-brief.md))
+> is on the PR head you qualify, `curation_submit` still answers "Write not permitted" and you report `BLOCKED`.
+> Do not work around this by editing the store, by issuing a grant through the API, or by building a one-off tool.
 
 ## What this proves and what it does not
 
@@ -24,7 +26,9 @@ archive outside the run you start. Until the owner reports a result, the `L` gat
    client you will use (`docs/setup/mcp-local-read.en.md`). The key is in the `MIND_PLACE_MCP_TOKEN` environment
    variable of the shell that starts the client. Never paste it into chat, a file in the repository, or a command line.
 3. Pick a small real topic (tens of conversations, not thousands) that already has its conversations routed to it.
-4. Grant that client `curate_topic` for that topic only (see "Blocked today").
+4. No grant is needed (see the note above). Instead, open the list of apps with access in Mind Place and revoke every
+   key you do not use: any key that can read a topic can now stage drafts for it. Make sure the key of the client you
+   will use can read the chats of the topic you picked.
 5. Install the kit into the project folder you will run the client from. It never overwrites and writes no key or
    permission rule:
 
@@ -75,4 +79,4 @@ Notes:                    <anything that surprised you; no archive text, no key>
 ```
 
 PASS needs: one staged generation from a real topic run, a report with score and recommendation, and the owner able
-to publish it. Report `BLOCKED` while the grant surface is missing.
+to publish it. Report `BLOCKED` while MP-R1-WP05A is not on the qualified head.
