@@ -21,6 +21,8 @@ pub mod funnel;
 pub mod mcp;
 pub mod oauth;
 pub mod output_boundary;
+pub mod remote_read;
+pub mod secret_shield;
 pub mod transport;
 pub use clients::{ClientAuthority, IssuedClient, CREDENTIAL_PREFIX};
 pub use curation_gate::{
@@ -34,6 +36,17 @@ pub use curation_write::{
     register_issued_plan, write_tool_catalog, WriteToolDefinition, WriteToolName,
     MAX_SUBMIT_RECORDS,
 };
+
+/// Shown in place of a cloud search snippet when the message cannot be read
+/// back from the archive to cut a masked one (the hit itself is still valid).
+const REMOTE_SNIPPET: &str = "[snippet withheld: open the message with memory_fetch]";
+
+/// Where a read's reply goes. `Remote` replies leave for a hosted model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Disclosure {
+    Local,
+    Remote,
+}
 
 pub const CONTRACT_VERSION: u32 = 1;
 pub const MAX_BATCH_CALLS: usize = 8;
@@ -103,6 +116,32 @@ pub enum ToolName {
     ContextBuild,
     CurationPlan,
     TopicIndex,
+    /// MP-R1-WP09: curated layer only (cloud-tier safe).
+    CuratedTopics,
+    CuratedNode,
+    CuratedEdges,
+}
+
+impl ToolName {
+    /// Tools that read only the accepted curated layer (never raw archive or
+    /// index bytes). Their output is a memory claim, not archived evidence.
+    pub fn is_curated_read(self) -> bool {
+        matches!(
+            self,
+            Self::TopicIndex | Self::CuratedTopics | Self::CuratedNode | Self::CuratedEdges
+        )
+    }
+
+    /// Tools the cloud tier may list or call: the curated reads (layer 1) and
+    /// the two raw reads `memory_search` / `memory_fetch` (layer 3). The raw
+    /// reads are not open: every client read, local or cloud, is default-deny
+    /// and limited to the sources the owner granted that client, so a cloud
+    /// client with no grant reads nothing, and an ungranted source behaves like
+    /// an unknown one. `context_build` (bulk packing) and `curation_plan` stay
+    /// local-tier only. Writes never open on the cloud tier.
+    pub fn is_cloud_readable(self) -> bool {
+        self.is_curated_read() || matches!(self, Self::MemorySearch | Self::MemoryFetch)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -283,6 +322,45 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: ToolName::CuratedTopics,
+            description: "List the topics that have accepted curated notes you may read, with node and link counts. Curated layer only; no raw chats.",
+            input_schema: json!({
+                "type": "object",
+                "required": [],
+                "additionalProperties": false,
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200}
+                }
+            }),
+        },
+        ToolDefinition {
+            name: ToolName::CuratedNode,
+            description: "Read one accepted curated node (by canonical key or alias) in a topic: title, summary, body, links to other nodes, and the short cited evidence excerpts with their source references. Obvious secrets in text are masked on remote connections.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["topic", "key"],
+                "additionalProperties": false,
+                "properties": {
+                    "topic": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "key": {"type": "string", "minLength": 1, "maxLength": 512}
+                }
+            }),
+        },
+        ToolDefinition {
+            name: ToolName::CuratedEdges,
+            description: "List accepted curated links between nodes in a topic (from, relation, to) with their source references.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["topic"],
+                "additionalProperties": false,
+                "properties": {
+                    "topic": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+                }
+            }),
+        },
     ]
 }
 
@@ -369,7 +447,14 @@ impl<'a> IntegrationCore<'a> {
         visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
         scope: Option<&[String]>,
     ) -> Result<ToolBatchResponse> {
-        self.execute_batch_inner(None, batch, authorize_read, visible, scope)
+        self.execute_batch_disclosing(
+            Disclosure::Local,
+            None,
+            batch,
+            authorize_read,
+            visible,
+            scope,
+        )
     }
 
     /// Executes a batch against both archive/index and authoritative state so
@@ -382,11 +467,19 @@ impl<'a> IntegrationCore<'a> {
         visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
         scope: Option<&[String]>,
     ) -> Result<ToolBatchResponse> {
-        self.execute_batch_inner(Some(state), batch, authorize_read, visible, scope)
+        self.execute_batch_disclosing(
+            Disclosure::Local,
+            Some(state),
+            batch,
+            authorize_read,
+            visible,
+            scope,
+        )
     }
 
-    fn execute_batch_inner(
+    pub(crate) fn execute_batch_disclosing(
         &self,
+        disclosure: Disclosure,
         state: Option<&mind_place_state::StateStore>,
         batch: &ToolBatch,
         mut authorize_read: impl FnMut() -> Result<()>,
@@ -416,16 +509,34 @@ impl<'a> IntegrationCore<'a> {
                 ToolName::MemorySearch => {
                     let request: RetrievalRequest = serde_json::from_value(call.arguments.clone())
                         .map_err(|_| IntegrationError::InvalidArguments)?;
-                    serde_json::to_value(self.index.retrieve_scoped(
-                        &request,
-                        &mut *visible,
-                        scope,
-                    )?)
-                    .map_err(|_| IntegrationError::Serialization)?
+                    let mut found = self.index.retrieve_scoped(&request, &mut *visible, scope)?;
+                    let mut shielded = None;
+                    if disclosure == Disclosure::Remote {
+                        // The index snippet is cut and highlighted from
+                        // unmasked text, so a secret could slip through in
+                        // pieces. Replace it with one cut from the masked
+                        // whole message.
+                        let mut check = || self.check_index(lease, &mut authorize_read);
+                        shielded = Some(self.mask_remote_snippets(
+                            &mut found.hits,
+                            &request.queries,
+                            &mut check,
+                        )?);
+                    }
+                    let mut value =
+                        serde_json::to_value(found).map_err(|_| IntegrationError::Serialization)?;
+                    if let Some(masked) = shielded {
+                        value["secret_shield"] = serde_json::json!({"masked": masked});
+                    }
+                    value
                 }
                 ToolName::MemoryFetch => {
                     let request: FetchRequest = serde_json::from_value(call.arguments.clone())
                         .map_err(|_| IntegrationError::InvalidArguments)?;
+                    if disclosure == Disclosure::Remote {
+                        // No whole-revision reads and a smaller byte cap.
+                        remote_read::check_cloud_fetch(&request)?;
+                    }
                     if let Some(granted) = scope {
                         // Indistinguishable from an unknown source id.
                         if granted.binary_search(&request.source_id).is_err() {
@@ -433,16 +544,37 @@ impl<'a> IntegrationCore<'a> {
                         }
                     }
                     let mut check = || self.check_index(lease, &mut authorize_read);
+                    // Remote replies mask each whole message before the
+                    // client's budget and cursor choose any bytes of it.
+                    let masked = std::cell::Cell::new(0usize);
+                    let mask = |text: &str| {
+                        let (shown, count) = secret_shield::mask_text(text);
+                        masked.set(masked.get() + count);
+                        shown
+                    };
+                    let remote = disclosure == Disclosure::Remote;
                     let fetched = match self.archive {
+                        ArchiveSource::Legacy(archive) if remote => self
+                            .index
+                            .fetch_viewed_with_check(archive, &request, &mut check, &mask)?,
                         ArchiveSource::Legacy(archive) => {
                             self.index.fetch_with_check(archive, &request, &mut check)?
                         }
+                        #[cfg(feature = "vault-mcp")]
+                        ArchiveSource::Vault(archive) if remote => self
+                            .index
+                            .fetch_vault_viewed_with_check(archive, &request, &mut check, &mask)?,
                         #[cfg(feature = "vault-mcp")]
                         ArchiveSource::Vault(archive) => self
                             .index
                             .fetch_vault_with_check(archive, &request, &mut check)?,
                     };
-                    serde_json::to_value(fetched).map_err(|_| IntegrationError::Serialization)?
+                    let mut value = serde_json::to_value(fetched)
+                        .map_err(|_| IntegrationError::Serialization)?;
+                    if remote {
+                        value["secret_shield"] = serde_json::json!({"masked": masked.get()});
+                    }
+                    value
                 }
                 ToolName::ContextBuild => {
                     let request: ContextRequest = serde_json::from_value(call.arguments.clone())
@@ -494,6 +626,36 @@ impl<'a> IntegrationCore<'a> {
                         .topic_index(&request, scope)
                         .map_err(curation_gate::map_coverage_error)?;
                     serde_json::to_value(index).map_err(|_| IntegrationError::Serialization)?
+                }
+                ToolName::CuratedTopics => {
+                    let state = state.ok_or(IntegrationError::InvalidRequest)?;
+                    let request: mind_place_state::CuratedTopicsRequest =
+                        serde_json::from_value(call.arguments.clone())
+                            .map_err(|_| IntegrationError::InvalidArguments)?;
+                    let topics = state
+                        .curated_topics(&request, scope)
+                        .map_err(curation_gate::map_coverage_error)?;
+                    serde_json::to_value(topics).map_err(|_| IntegrationError::Serialization)?
+                }
+                ToolName::CuratedNode => {
+                    let state = state.ok_or(IntegrationError::InvalidRequest)?;
+                    let request: mind_place_state::CuratedNodeReadRequest =
+                        serde_json::from_value(call.arguments.clone())
+                            .map_err(|_| IntegrationError::InvalidArguments)?;
+                    let node = state
+                        .curated_node_read(&request, scope)
+                        .map_err(curation_gate::map_coverage_error)?;
+                    serde_json::to_value(node).map_err(|_| IntegrationError::Serialization)?
+                }
+                ToolName::CuratedEdges => {
+                    let state = state.ok_or(IntegrationError::InvalidRequest)?;
+                    let request: mind_place_state::CuratedEdgesRequest =
+                        serde_json::from_value(call.arguments.clone())
+                            .map_err(|_| IntegrationError::InvalidArguments)?;
+                    let edges = state
+                        .curated_edges(&request, scope)
+                        .map_err(curation_gate::map_coverage_error)?;
+                    serde_json::to_value(edges).map_err(|_| IntegrationError::Serialization)?
                 }
             };
             self.check(lease, &mut authorize_read)?;
@@ -564,6 +726,83 @@ impl<'a> IntegrationCore<'a> {
         authorize_read()?;
         self.security.validate_lease(lease)?;
         Ok(())
+    }
+
+    /// Cloud tier: sets each hit's snippet to one cut from the masked whole
+    /// message (see [`remote_read::masked_snippet`]). Each revision is read
+    /// and verified once; only the hit messages are masked and kept. A hit
+    /// whose message cannot be read back keeps no snippet at all
+    /// ([`REMOTE_SNIPPET`]); a failed authority or lease check fails the call.
+    /// Returns how many replacements masking made in the hit messages.
+    fn mask_remote_snippets(
+        &self,
+        hits: &mut [mind_place_index::RetrievalHit],
+        queries: &[mind_place_index::QueryTerm],
+        check: &mut impl FnMut() -> mind_place_index::Result<()>,
+    ) -> Result<usize> {
+        use std::collections::{BTreeMap, BTreeSet};
+        type Revision = (String, String, String);
+        let mut wanted: BTreeMap<Revision, BTreeSet<String>> = BTreeMap::new();
+        for hit in hits.iter() {
+            wanted
+                .entry((
+                    hit.source_id.clone(),
+                    hit.archive_id.clone(),
+                    hit.snapshot_id.clone(),
+                ))
+                .or_default()
+                .insert(hit.message_id.clone());
+        }
+        let mut masked: BTreeMap<(Revision, String), String> = BTreeMap::new();
+        let mut replaced = 0usize;
+        for (revision, message_ids) in wanted {
+            let (source_id, archive_id, snapshot_id) = &revision;
+            let read = match self.archive {
+                ArchiveSource::Legacy(archive) => self.index.read_verified_capture(
+                    archive,
+                    source_id,
+                    archive_id,
+                    snapshot_id,
+                    &mut *check,
+                ),
+                #[cfg(feature = "vault-mcp")]
+                ArchiveSource::Vault(archive) => self.index.read_verified_vault_capture(
+                    archive,
+                    source_id,
+                    archive_id,
+                    snapshot_id,
+                    &mut *check,
+                ),
+            };
+            let capture = match read {
+                Ok(verified) => verified.conversation.capture,
+                Err(IndexError::Revoked) => return Err(IndexError::Revoked.into()),
+                Err(_) => continue,
+            };
+            for message in capture.messages {
+                if message_ids.contains(&message.id) {
+                    let (text, count) = secret_shield::mask_text(&message.text);
+                    replaced += count;
+                    masked.insert((revision.clone(), message.id), text);
+                }
+            }
+        }
+        check()?;
+        for hit in hits.iter_mut() {
+            let key = (
+                (
+                    hit.source_id.clone(),
+                    hit.archive_id.clone(),
+                    hit.snapshot_id.clone(),
+                ),
+                hit.message_id.clone(),
+            );
+            hit.snippet = match masked.get(&key) {
+                Some(text) => remote_read::masked_snippet(text, queries),
+                None => REMOTE_SNIPPET.to_owned(),
+            };
+        }
+        Ok(replaced)
     }
 
     fn check_index(

@@ -11,6 +11,7 @@ mod hosted_tunnel;
 mod import_commands;
 mod mcp_commands;
 mod native_capture_ipc;
+mod sign_in_notice;
 mod state_migration_commands;
 mod vault_commands;
 
@@ -1820,6 +1821,7 @@ fn main() {
             hosted_tunnel::start_hosted_tunnel,
             hosted_tunnel::stop_hosted_tunnel,
             cloud_gateway::get_cloud_gateway_status,
+            sign_in_notice::set_sign_in_notice_text,
             cloud_gateway::check_cloud_gateway_setup,
             cloud_gateway::start_cloud_gateway,
             cloud_gateway::stop_cloud_gateway,

@@ -496,6 +496,8 @@ export const ID_CATALOG: Record<Ui2TranslationKey, string> = {
   "grants.emptyBody": "Obrolan yang kamu simpan akan muncul di sini supaya kamu bisa memilih mana yang boleh dibaca aplikasi AI.",
   "grants.noMatchTitle": "Tidak ada obrolan yang cocok",
   "grants.noMatchBody": "Coba kata lain.",
+  "grants.remoteNoticeTitle": "Obrolan yang kamu izinkan dikirim ke penyedia AI {app}",
+  "grants.remoteNoticeBody": "Saat {app} membaca obrolan, teksnya keluar dari komputer ini. Mind Place menyembunyikan kata sandi, kunci, dan tautan pribadi yang bisa dikenalinya, tetapi tidak bisa menangkap semuanya. Jangan izinkan obrolan berisi rahasia yang tidak ingin kamu bagikan.",
   // MP-UI2-09: halaman Koneksi
   "conn.lead": "Pilih cara obrolan masuk, dan aplikasi AI mana yang boleh membaca memorimu.",
   "conn.saveH": "Simpan obrolan dari browser",

@@ -495,6 +495,7 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       invoke,
       client: { id: app.id, displayName: app.display_name },
       opener,
+      remote: true,
       onSaved: () => void refreshCount(app.id),
     });
   }

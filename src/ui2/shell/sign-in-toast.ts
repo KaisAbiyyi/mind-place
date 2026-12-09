@@ -112,6 +112,28 @@ export function createUi2SignInToast(options: Ui2SignInToastOptions): Ui2SignInT
     live.textContent = next.count > 0 && !suppressed ? message() : "";
   }
 
+  /**
+   * MP-R1-WP09: hand the Windows notification its words in the current
+   * language. The title keeps its {app} placeholder; the desktop side fills
+   * in only the name the owner gave the app (no ids, addresses or tokens).
+   */
+  function pushNoticeText(): void {
+    try {
+      void Promise.resolve(
+        invoke("set_sign_in_notice_text", {
+          text: {
+            title: i18n.t("conn.remote.bannerOne"),
+            body: i18n.t("conn.remote.bannerV"),
+            allow: i18n.t("conn.remote.allow"),
+            deny: i18n.t("conn.remote.deny"),
+          },
+        })
+      ).catch(() => undefined);
+    } catch {
+      // Not available (tests, older desktop build): the in-app toast still works.
+    }
+  }
+
   async function refresh(): Promise<void> {
     if (!alive || inFlight || suppressed) return;
     inFlight = true;
@@ -134,12 +156,16 @@ export function createUi2SignInToast(options: Ui2SignInToastOptions): Ui2SignInT
   }
 
   startTimer();
+  pushNoticeText();
   void refresh();
 
   return {
     element: el,
     live,
-    repaint,
+    repaint() {
+      repaint();
+      pushNoticeText();
+    },
     refresh,
     setSuppressed(next: boolean) {
       if (!alive || next === suppressed) return;

@@ -494,6 +494,8 @@ export const EN_CATALOG = {
   "grants.emptyBody": "Chats you save will appear here so you can choose which ones an AI app may read.",
   "grants.noMatchTitle": "No chats match",
   "grants.noMatchBody": "Try a different word.",
+  "grants.remoteNoticeTitle": "The chats you allow are sent to {app}'s AI provider",
+  "grants.remoteNoticeBody": "When {app} reads a chat, its text leaves this computer. Mind Place hides passwords, keys and private links it can recognise, but it cannot catch everything. Do not allow chats with secrets you would not share.",
   // MP-UI2-09: Connections page
   "conn.lead": "Choose how chats get in, and which AI apps may read your memory.",
   "conn.saveH": "Save chats from your browser",

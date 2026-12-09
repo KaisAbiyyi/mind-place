@@ -149,6 +149,33 @@ pub fn extract_provenance(content: &Map<String, Value>) -> (Vec<Provenance>, boo
             }
         }
     }
+    // MP-R1-WP09 curated edges: each edge is a memory claim of its own.
+    if let Some(edges) = content.get("edges").and_then(Value::as_array) {
+        for edge in edges {
+            let Some(obj) = edge.as_object() else {
+                complete = false;
+                continue;
+            };
+            let claim_ref = string_field(obj, "edge_id");
+            let asserted_by = string_field(obj, "asserted_by");
+            let sources = obj.get("source_ids").and_then(Value::as_array);
+            match (claim_ref, asserted_by, sources) {
+                (Some(claim), Some(author), Some(list)) if !list.is_empty() => {
+                    for sid in list {
+                        match sid.as_str() {
+                            Some(src) => push(
+                                Some(Provenance::memory_claim(src, &claim, &author)),
+                                &mut rows,
+                                &mut complete,
+                            ),
+                            None => complete = false,
+                        }
+                    }
+                }
+                _ => complete = false,
+            }
+        }
+    }
     (rows, complete)
 }
 

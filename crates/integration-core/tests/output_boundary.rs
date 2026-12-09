@@ -364,7 +364,7 @@ fn archived_instructions_cannot_cause_writes_grants_or_promotions() {
         .unwrap();
     // The catalog is closed and strictly read-only; no write-shaped tool exists.
     let catalog = mcp::catalog();
-    assert_eq!(catalog.len(), 5);
+    assert_eq!(catalog.len(), 8);
     for tool in &catalog {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
