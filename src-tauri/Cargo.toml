@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [build-dependencies]
-tauri-build = { version = "=2.7.2", features = [] }
+tauri-build = { version = "=2.7.4", features = [] }
 
 [dependencies]
 tauri = { version = "=2.12.3", features = [] }
@@ -28,7 +28,7 @@ zeroize = "1.9.0"
 libc = "0.2.190"
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.55"
+winreg = "0.56"
 # MP-R1-WP09 sign-in notification (Allow/Deny toast). Same version as the
 # copy already in Cargo.lock through the WebView2 stack.
 windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
