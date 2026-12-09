@@ -1,5 +1,5 @@
 import type { ClipboardWriter, Invoke } from "./reader.js";
-import { mountSecurityGate, type SecurityStatus } from "./security.js";
+import { mountSecurityGate, renderGateLockUnconfirmed, renderGateLocking, type SecurityStatus } from "./security.js";
 import type { Ui2ShellHandle } from "./ui2/shell/shell.js";
 
 interface ApplicationOptions {
@@ -87,23 +87,14 @@ export async function mountApplication({
     generation++;
     ui2Shell?.destroy();
     ui2Shell = undefined;
-    root.replaceChildren();
-    const status = root.ownerDocument.createElement("p");
-    status.setAttribute("role", "status");
-    status.textContent = "Locking Mind Place…";
-    root.append(status);
+    renderGateLocking(root);
     try {
       const result = await invoke<SecurityStatus>("lock_security");
       if (!result.locked) throw new Error("MP_UI_LOCK_UNCONFIRMED");
       await showGate(true);
     } catch {
       // Hiding the shell is not proof of native lock; no unlock form until confirmed.
-      root.innerHTML = '<main class="security-gate"><section class="security-card">' +
-        '<h1>Lock not confirmed</h1><p role="alert">Mind Place could not confirm the lock. Services may still be running. Retry Lock or quit Mind Place.</p>' +
-        '<button type="button" class="primary-button" data-action="retry-lock">Retry Lock</button></section></main>';
-      const retry = root.querySelector<HTMLButtonElement>("[data-action='retry-lock']")!;
-      retry.addEventListener("click", () => { void lock(); });
-      retry.focus();
+      renderGateLockUnconfirmed(root, { onRetry: () => { void lock(); } });
     } finally {
       locking = false;
     }
