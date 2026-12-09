@@ -4,6 +4,7 @@
 * **Release / Version:** Release 3 (`v2.0.0`)
 * **Depends On:** `R3-WP01`, `R3-WP02`, `R3-WP03`
 * **Blocks:** Release 5 (`R5-WP01`, `R5-WP02`, `R5-WP03` benchmark & regression gate)
+* **Extends (Canonical `MAIN-PLAN.md`):** Keputusan retensi metadata pemakaian token/model/waktu (`MP-NEW-B`, diterjemahkan ke `MP-GW-01` di `MAIN-PLAN.md` §4.4) — seluruh ledger/scorecard dieksekusi di MPW tanpa menambahkan UI dasbor pemakaian ke aplikasi Mind Place
 * **Planner:** Neon
 
 ---
@@ -89,7 +90,7 @@ CREATE INDEX IF NOT EXISTS idx_ledger_turns_run
    - Menggabungkan biaya **seluruh run** yang menyentuh `task_id` tersebut (termasuk run yang `handed_off` atau `failed` sebelum akhirnya `pass_*`), bukan hanya run terakhir yang berhasil.
    - Menggunakan tabel pricing lokal terversi (`pricing.toml` / snapshot di ledger) untuk input, cached input, cache write, dan output.
 3. **Redundant Tool-Call Detection:**
-   - Sebuah tool call (mis. `read_file` atau `mp_memory_fetch` / `mp_memory_search`) dihitung sebagai `redundant` apabila target file/span atau `(source_id, message_id)` yang diminta sudah dikirim utuh di `CompiledContextPack` pada turn yang sama atau turn sebelumnya dengan `prefix_hash` identik tanpa perubahan file.
+   - Sebuah tool call (mis. `read_file` atau `memory_fetch` / `memory_search`) dihitung sebagai `redundant` apabila target file/span atau `(source_id, message_id)` yang diminta sudah dikirim utuh di `CompiledContextPack` pada turn yang sama atau turn sebelumnya dengan `prefix_hash` identik tanpa perubahan file.
 4. **First Pass Rate:**
    $$\text{first\_pass\_rate} = \frac{\text{count}(\text{outcome} = \text{pass\_first\_try})}{\text{count}(\text{completed tasks})}$$
 

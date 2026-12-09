@@ -4,6 +4,7 @@
 * **Release / Version:** Release 3 (`v2.0.0`)
 * **Depends On:** `R3-WP01`
 * **Blocks:** `R3-WP03`, `R3-WP04` (telemetry integrasi)
+* **Absorbs / Extends (Canonical `MAIN-PLAN.md` §4):** `MP-11O` (cache-stable context packs: byte-stable serialization), `MP-11A` (Resume Pack)
 * **Planner:** Neon
 
 ---
@@ -27,14 +28,14 @@ Menaikkan kualitas dan efisiensi token lintas provider dengan meng-upgrade Conte
 | :--- | :--- | :--- | :--- |
 | `crates/mpw-core` | `src/compiler.rs` → refactor menjadi `src/compiler/{mod,prefix,window,budget,tokenizer}.rs` | Pecah compiler menjadi 2-layer pipeline deterministik + `BTreeMap` canonical serializer + SHA-256 `prefix_hash`. | Menghasilkan `CompiledContextPack` yang 100% reproducible across Windows/Linux dan taat `max_total_tokens`. |
 | `crates/mpw-core` | `src/distiller.rs`, `src/materialize.rs` | Integrasikan output `CompiledContextPack` ke prompt materializer per-provider (Claude Code, Codex, Antigravity) dengan posisi `static_prefix` selalu paling awal. | Menjaga batas prefix cache tidak tergeser oleh metadata dinamis. |
-| `crates/mpw-daemon` | `src/runtime.rs`, `src/mp_bridge.rs` | Tambah `ContextCompilerService` yang memanggil `mp_context_build` & curated decision nodes dari Mind Place, cache hasil `static_prefix` di memori per `(task_id, prefix_hash)`. | Menekan latency kompilasi dan mencatat `compile_latency_ms` ke telemetry. |
+| `crates/mpw-daemon` | `src/runtime.rs`, `src/mp_bridge.rs` | Tambah `ContextCompilerService` yang memanggil `context_build` & curated decision nodes dari Mind Place, cache hasil `static_prefix` di memori per `(task_id, prefix_hash)`. | Menekan latency kompilasi dan mencatat `compile_latency_ms` ke telemetry. |
 | `crates/mpw-cli` | `src/compile.rs`, `src/context.rs` | Tambah opsi `mpw compile --inspect-prefix`, `--budget <tokens>`, `--refresh-prefix`, dan output JSON `CompiledContextPack`. | Memudahkan audit byte-determinism dan token split secara lokal. |
 
 ### B. `KaisAbiyyi/mind-place`
 | Crate | File / Modul | Perubahan | Tanggung Jawab |
 | :--- | :--- | :--- | :--- |
 | `crates/index-core` | `src/context.rs` | Tambah filter opsional `exclude_node_ids: Vec<String>` & `exclude_source_ids: Vec<String>` pada `ContextRequest`. | Mencegah `dynamic_window` mengulang node/spec yang sudah dimuat di `static_prefix` (nol duplikasi token). |
-| `crates/integration-core` | `src/lib.rs`, `src/mcp.rs` | Ekspos `exclude_node_ids` di schema `mp_context_build` (tetap menjaga total Light MCP schema `< 10 KB`). | Memungkinkan MPW melakukan deduplikasi kontekstual langsung di sisi query Mind Place. |
+| `crates/integration-core` | `src/lib.rs`, `src/mcp.rs` | Ekspos `exclude_node_ids` di schema `context_build` (tetap menjaga total Light MCP schema `< 10 KB`). | Memungkinkan MPW melakukan deduplikasi kontekstual langsung di sisi query Mind Place. |
 
 ---
 
@@ -59,7 +60,7 @@ Alokasi default untuk `remaining`:
 | Slot | Porsi Default | Sumber Data | Aturan Overflow / Spillover |
 | :--- | :--- | :--- | :--- |
 | **1. Active Handoff** | 40% | `HandoffPacket` terbaru (jika sesi lanjutan) | Jika bukan sesi lanjutan (0 token), 100% jatahnya mengalir ke Slot 2 (Evidence). |
-| **2. Provenance Evidence** | 40% (+ spillover Slot 1) | `mp_context_build` dengan `exclude_node_ids` | Di-pack per excerpt utuh; excerpt terakhir yang melampaui sisa budget dipotong pada batas kalimat + penanda `[truncated]`. |
+| **2. Provenance Evidence** | 40% (+ spillover Slot 1) | `context_build` dengan `exclude_node_ids` | Di-pack per excerpt utuh; excerpt terakhir yang melampaui sisa budget dipotong pada batas kalimat + penanda `[truncated]`. |
 | **3. Active Diff & Errors** | 20% | `git diff --stat` + tail log error test terakhir | Prioritaskan file yang sedang dirty & baris error pertama + terakhir. |
 
 ### 3.3 Kontrak `CompiledContextPack`
@@ -106,7 +107,7 @@ Alokasi default untuk `remaining`:
 
 ## 4. Plan Eksekusi Bertahap (Task Breakdown)
 
-1. **Step 1 — Deduplication Filter (`mind-place`):** Tambah `exclude_node_ids` pada `index-core/src/context.rs` dan wire ke `mp_context_build`.
+1. **Step 1 — Deduplication Filter (`mind-place`):** Tambah `exclude_node_ids` pada `index-core/src/context.rs` dan wire ke `context_build`.
 2. **Step 2 — Deterministic Prefix Builder (`MPW`):** Implementasi `mpw-core/src/compiler/prefix.rs` dengan `BTreeMap`, LF normalization, slash path normalization, dan SHA-256 hasher.
 3. **Step 3 — Token Budget Allocator & Dynamic Window (`MPW`):** Implementasi `budget.rs`, `window.rs`, dan `tokenizer.rs` (fast conservative estimator + provider-specific calibration factor).
 4. **Step 4 — Daemon Cache & Materializer (`MPW`):** Hubungkan ke `mpw-daemon/src/runtime.rs` dan `mpw-core/src/materialize.rs`, serta CLI `mpw compile --inspect-prefix`.

@@ -4,6 +4,7 @@
 * **Release / Version:** Release 3 (`v2.0.0`)
 * **Depends On:** `R3-WP01`, `R3-WP02`
 * **Blocks:** `R3-WP04` (handoff cost & outcome attribution), Release 5 (`R5-WP02` cross-provider suite)
+* **Extends (Canonical `MAIN-PLAN.md` §4 & R2):** `MP-R2-WP04` / `MP-WS-02` & `MP-WS-03` — memperluas kontrak Workspace R2 (atomic claims dengan lease + fencing token dan hand-off brief ke agen) ke level `mpw-daemon` multi-provider dengan `HandoffPacket` terstruktur & immutable di Mind Place
 * **Planner:** Neon
 
 ---
@@ -34,7 +35,7 @@ Menjamin perpindahan eksekusi task antar provider CLI (mis. Claude Code terkena 
 | Crate | File / Modul | Perubahan | Tanggung Jawab |
 | :--- | :--- | :--- | :--- |
 | `crates/state-core` | `src/agent_sessions.rs` | Tambah `store_handoff_packet` (validasi monotonic `fencing_token` per `task_id`) & `read_latest_handoff(task_id)`. | Persistensi immutable `HandoffPacket` di SQLCipher dengan relasi foreign key ke `agent_sessions`. |
-| `crates/integration-core` | `src/local_ipc.rs`, `src/mcp.rs` | Implementasi RPC `handoff_write` (daemon-only via local IPC) dan tool MCP `mp_handoff_read` (read-only bagi runner). | Runner dapat membaca paket handoff secara terverifikasi tanpa diberi hak tulis langsung ke database. |
+| `crates/integration-core` | `src/local_ipc.rs`, `src/mcp.rs` | Implementasi RPC `handoff_write` (daemon-only via local IPC) dan tool MCP `handoff_read` (read-only bagi runner). | Runner dapat membaca paket handoff secara terverifikasi tanpa diberi hak tulis langsung ke database. |
 
 ---
 
@@ -112,7 +113,7 @@ OPEN ──(claim: token=N)──► ACTIVE(token=N)
 ## 4. Plan Eksekusi Bertahap (Task Breakdown)
 
 1. **Step 1 — Monotonic Fencing di `mpw-core`:** Tambah `fencing_token` ke `claims.rs`, state `HANDOFF_PENDING` di `status.rs`, dan guard penolakan `ERR_STALE_FENCING_TOKEN` di seluruh jalur write `store.rs`.
-2. **Step 2 — Immutable Handoff Storage (`mind-place`):** Implementasi `store_handoff_packet` dan `read_latest_handoff` di `state-core`, plus endpoint `handoff_write` (IPC) dan `mp_handoff_read` (Light MCP).
+2. **Step 2 — Immutable Handoff Storage (`mind-place`):** Implementasi `store_handoff_packet` dan `read_latest_handoff` di `state-core`, plus endpoint `handoff_write` (IPC) dan `handoff_read` (Light MCP).
 3. **Step 3 — Dual-Path Extractor & Heartbeat (`mpw-daemon`):** Implementasi lease heartbeat, detector quota cutoff/crash, dan deterministic `git_state` capture di `runner.rs` + `worktree.rs`.
 4. **Step 4 — Compiler & CLI Wiring (`MPW`):** Hubungkan `read_latest_handoff` ke Slot 1 `dynamic_window` (`R3-WP02`) dan tambah `mpw task handoff` + `mpw task inspect-handoff`.
 

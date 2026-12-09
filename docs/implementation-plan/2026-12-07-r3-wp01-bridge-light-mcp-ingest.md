@@ -2,8 +2,9 @@
 
 * **Parent Spec:** [`2026-12-07-release-3-5-roadmap-and-r3-spec.md`](2026-12-07-release-3-5-roadmap-and-r3-spec.md)
 * **Release / Version:** Release 3 (`v2.0.0`)
-* **Depends On:** Release 1 (`v1.0.0`), Release 2 (`v1.1.0`)
+* **Depends On:** Release 1 (`v1.0.0`, `MP-R1-WP10` — `IN_PROGRESS / INTEGRATION`), Release 2 (`v1.1.0`, `MP-R2-WP01..05` — `PLANNED`)
 * **Blocks:** `R3-WP02`, `R3-WP03`, `R3-WP04`
+* **Absorbs / Extends (Canonical `MAIN-PLAN.md` §4):** `MP-11F` (local agent transport: stdio shim & named pipe with peer check), `MP-11L` (auto-continuity session hooks)
 * **Planner:** Neon
 
 ---
@@ -24,11 +25,11 @@ Menyediakan jembatan lokal berlatensi rendah antara daemon `mind-place-workstati
 ### A. `KaisAbiyyi/mind-place`
 | Crate | File / Modul | Perubahan | Tanggung Jawab |
 | :--- | :--- | :--- | :--- |
-| `crates/integration-core` | `src/mcp.rs`, `src/lib.rs` | Tambah enum `McpProfile { Full, Light }`, fungsi `light_catalog()`, dan tool `ToolName::HandoffRead` (`mp_handoff_read`). | Ekspos maksimal 4 tool inti pada mode `--profile=light` dengan schema JSON < 10 KB; tetap lewat `output_boundary` (MP-SEC-11). |
+| `crates/integration-core` | `src/mcp.rs`, `src/lib.rs` | Tambah enum `McpProfile { Full, Light }`, fungsi `light_catalog()`, dan tool `ToolName::HandoffRead` (`handoff_read`). | Ekspos maksimal 4 tool inti kanonis pada mode `--profile=light` dengan schema JSON < 10 KB; tetap lewat `output_boundary` (MP-SEC-11). |
 | `crates/integration-core` | `src/local_ipc.rs` *(baru)*, `src/transport.rs` | Tambah listener lokal Named Pipe (Windows: `\\.\pipe\mind-place-ipc-v2-<hash>`) / Unix Domain Socket (Linux/macOS) dengan per-session bearer token + owner DACL/0600. | Jalur RPC cepat untuk `mpw-daemon` (read + local session ingest + handoff store), gagal tertutup (`fail closed`) saat vault locked atau epoch berubah. |
 | `crates/archive-core` | `src/session_ingest.rs` *(baru)* | Tambah `ingest_session_batch(batch: SessionIngestBatch) -> IngestReceipt`. | Simpan batch turn mentah secara atomik & idempoten berdasarkan unique key `(session_id, sequence_no)` + verifikasi `content_sha256`. |
 | `crates/state-core` | `src/agent_sessions.rs` *(baru)*, `src/lib.rs` | Tabel SQLCipher `agent_sessions` & `agent_handoffs` (migrasi skema aman). | Menyimpan metadata sesi (`session_id`, `task_id`, `provider`, `model`, `worktree_ref`, `archive_source_id`, `status`) serta pointer ke `HandoffPacket` (dipakai `R3-WP03`). |
-| `src-tauri` | `src/mcp_commands.rs`, `src/main.rs` | Wire lifecycle `local_ipc` ke unlock/lock epoch (mati total saat Lock). | Pastikan `local_ipc` mengikuti aturan T11 & `SecurityGate` yang sama dengan `native_capture_ipc`. |
+| `src-tauri` | `src/mcp_commands.rs` *(target/ilustratif — disesuaikan dengan struktur aktual `src-tauri/src/` setelah R1/R2 mendarat)*, `src/main.rs` | Wire lifecycle `local_ipc` ke unlock/lock epoch (mati total saat Lock). | Pastikan `local_ipc` mengikuti aturan T11 & `SecurityGate` yang sama dengan `native_capture_ipc`. |
 
 ### B. `KaisAbiyyi/mind-place-workstation`
 | Crate | File / Modul | Perubahan | Tanggung Jawab |
@@ -44,11 +45,11 @@ Menyediakan jembatan lokal berlatensi rendah antara daemon `mind-place-workstati
 ## 3. Spesifikasi Kontrak Teknis
 
 ### 3.1 Light MCP Surface (`--profile=light`)
-Hanya 4 tool yang diekspos ke CLI runner melalui `tools/list`:
-1. `mp_context_build` — Ambil bounded context pack berdasarkan query & scope proyek.
-2. `mp_memory_search` — Cari hit relevan di archive & curated layer (dengan filter opsional).
-3. `mp_memory_fetch` — Baca pesan/window verbatim berdasarkan `(source_id, archive_id, snapshot_id, message_id)`.
-4. `mp_handoff_read` — Ambil `HandoffPacket` terbaru untuk `task_id` aktif.
+Sesuai katalog MCP kanonis di `crates/integration-core/src/mcp.rs` dan aturan penamaan `verb_noun` snake_case pada `MAIN-PLAN.md` §6, mode `--profile=light` mengekspos **4 nama tool kanonis tanpa prefiks** (tidak menambahkan alias `mp_*` di `tools/list` agar tidak menggandakan entri dan menjaga schema di bawah 10 KB):
+1. `context_build` — Ambil bounded context pack berdasarkan query & scope proyek.
+2. `memory_search` — Cari hit relevan di archive & curated layer (dengan filter opsional).
+3. `memory_fetch` — Baca pesan/window verbatim berdasarkan `(source_id, archive_id, snapshot_id, message_id)`.
+4. `handoff_read` — Ambil `HandoffPacket` terbaru untuk `task_id` aktif.
 
 **Batasan Ketat Schema:**
 - Total ukuran serialisasi JSON `tools/list` (`result.tools`) wajib **< 10.240 bytes (10 KB)**.
@@ -109,7 +110,7 @@ Hanya 4 tool yang diekspos ke CLI runner melalui `tools/list`:
 
 - [ ] `serde_json::to_vec(&mcp::light_catalog()).unwrap().len() < 10_240` lulus di CI (`cargo test -p mind-place-integration light_profile_schema_under_10kb`).
 - [ ] `Tier::Cloud` catalog & tests tetap 100% tidak berubah (`cargo test -p mind-place-integration --test cloud_tier`).
-- [ ] Semua 3 CLI runner (Claude Code, Codex, Antigravity) sukses memanggil `mp_context_build` & `mp_memory_fetch` lewat config yang di-inject MPW.
+- [ ] Semua 3 CLI runner (Claude Code, Codex, Antigravity) sukses memanggil `context_build` & `memory_fetch` lewat config yang di-inject MPW.
 - [ ] Simulasi `SIGKILL` / `TerminateProcess` di turn ke-4 → restart `mpw-daemon` → 4/4 turn masuk SQLCipher Mind Place dengan `0` duplikat dan `0` korupsi.
 - [ ] Replay batch yang sama dua kali mengembalikan `duplicates_skipped == N`, dan replay dengan payload berbeda pada `sequence_no` sama ditolak (`ERR_SEQUENCE_CONFLICT`).
 - [ ] Overhead latency `ingest_queue.push()` pada hot path runner terukur **p95 < 15 ms**.
