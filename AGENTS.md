@@ -4,7 +4,7 @@
 >
 > **Current priority (27 November 2026):** Release 1 and Release 2 work packages in `docs/implementation-plan/2026-11-27-release-1-2-work-packages.md`.
 
-> **Independent reviewer (owner decision, 26 November 2026):** Claude Sonnet 5.5 (effort High), replacing Antigravity · Gemini 4 Hydrogen (xhigh). Review stays remote and read-only toward code. The assigned reviewer may merge under the reviewer-merge rule in "Repository merge authority" below; the implementor never merges. Source: Notion "Projects" page.
+> **Independent reviewer (capability-based, owner decision 4 December 2026):** any model or agent whose review capability is equal to or above Claude Sonnet 5.5 (effort High) may review, whatever its vendor, name, version, effort label or surface; model names are examples, not an allow-list. Models below the Sonnet class (Haiku, Flash, mini, lite) may not be the independent reviewer. A review counts only with a full receipt: exact model identity, exact head SHA, checklist results, P0/P1/P2 findings, and no commits by the reviewer in the PR. Full rule: Notion "Projects" page, section "ATURAN REVIEWER — BERBASIS KAPABILITAS". History: on 26 November 2026 Claude Sonnet 5.5 (effort High) replaced Antigravity · Gemini 4 Hydrogen (xhigh). Review stays remote and read-only toward code. The assigned reviewer may merge under the reviewer-merge rule in "Repository merge authority" below; the implementor never merges. Source: Notion "Projects" page.
 
 ## Universal execution board — direct successors only (2026-10-24)
 
