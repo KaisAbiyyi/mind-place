@@ -29,6 +29,9 @@ libc = "0.2.190"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+# MP-R1-WP09 sign-in notification (Allow/Deny toast). Same version as the
+# copy already in Cargo.lock through the WebView2 stack.
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Networking_WinSock",

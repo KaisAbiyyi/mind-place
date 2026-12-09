@@ -619,3 +619,422 @@ fn inspect_topic_coverage(
     };
     Ok((counts, members, visible_nodes))
 }
+
+// ---------------------------------------------------------------------------
+// MP-R1-WP09: curated-layer read model for the cloud tier.
+//
+// These reads expose only the accepted (published) curated layer: topics,
+// curated nodes, curated edges and the evidence spans those records cite,
+// including the short quote the curator stored with each span. They never
+// read raw archive or index bytes. Visibility is exactly the `topic_index`
+// rule: a node or edge is hidden when any source it cites is redacted, and,
+// under a client read scope, unless every cited source is granted. A topic
+// with no visible node is not listed, so an ungranted topic is
+// indistinguishable from an unknown one.
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_CURATED_TOPICS_LIMIT: usize = 100;
+pub const MAX_CURATED_TOPICS_LIMIT: usize = 200;
+pub const DEFAULT_CURATED_EDGES_LIMIT: usize = 200;
+pub const MAX_CURATED_EDGES_LIMIT: usize = 500;
+/// Upper bound on evidence spans returned for one node.
+pub const MAX_CURATED_NODE_EVIDENCE: usize = 32;
+/// Upper bound on edges returned with one node.
+pub const MAX_CURATED_NODE_EDGES: usize = 64;
+
+fn default_curated_topics_limit() -> usize {
+    DEFAULT_CURATED_TOPICS_LIMIT
+}
+fn default_curated_edges_limit() -> usize {
+    DEFAULT_CURATED_EDGES_LIMIT
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CuratedTopicsRequest {
+    #[serde(default = "default_curated_topics_limit")]
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CuratedTopicEntry {
+    pub topic_id: String,
+    pub topic_slug: String,
+    pub topic_title: String,
+    pub active_nodes: usize,
+    pub active_edges: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CuratedTopicsResponse {
+    pub topics: Vec<CuratedTopicEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CuratedNodeReadRequest {
+    pub topic: String,
+    /// Canonical key or alias of a node in `topic`.
+    pub key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CuratedEvidenceExcerpt {
+    pub source_id: String,
+    pub message_index: i64,
+    pub span: [i64; 2],
+    pub span_sha256: String,
+    /// The short quote the curator stored with the span, if any.
+    pub excerpt: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CuratedNodeLink {
+    pub direction: String,
+    pub rel: CuratedEdgeRel,
+    pub other_key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CuratedNodeView {
+    pub node_id: String,
+    pub canonical_key: String,
+    pub kind: CuratedNodeKind,
+    pub title: String,
+    pub summary: String,
+    pub body: Option<String>,
+    pub attrs: BTreeMap<String, AttrValue>,
+    pub aliases: Vec<String>,
+    pub status: CuratedNodeStatus,
+    pub rev: i64,
+    pub asserted_by: AssertionSource,
+    pub model_id: Option<String>,
+    pub confidence: Option<f64>,
+    pub source_ids: Vec<String>,
+    pub links: Vec<CuratedNodeLink>,
+    pub evidence: Vec<CuratedEvidenceExcerpt>,
+    pub evidence_truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CuratedNodeReadResponse {
+    pub topic_id: String,
+    pub topic_slug: String,
+    pub topic_title: String,
+    /// Exactly one node; an array so the MP-SEC-11 envelope reads provenance.
+    pub nodes: Vec<CuratedNodeView>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CuratedEdgesRequest {
+    pub topic: String,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default = "default_curated_edges_limit")]
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CuratedEdgeView {
+    pub edge_id: String,
+    pub from_key: String,
+    pub rel: CuratedEdgeRel,
+    pub to_key: String,
+    pub asserted_by: AssertionSource,
+    pub confidence: Option<f64>,
+    pub source_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CuratedEdgesResponse {
+    pub topic_id: String,
+    pub topic_slug: String,
+    pub topic_title: String,
+    pub total_edges: usize,
+    pub next_offset: Option<usize>,
+    pub edges: Vec<CuratedEdgeView>,
+}
+
+/// A visible active edge between two visible nodes, with the sources it cites.
+struct VisibleEdge {
+    id: String,
+    from_id: String,
+    rel: CuratedEdgeRel,
+    to_id: String,
+    asserted_by: AssertionSource,
+    confidence: Option<f64>,
+    sources: Vec<String>,
+}
+
+fn visible_topic_edges(
+    db: &Connection,
+    topic_id: &str,
+    visible_node_ids: &HashSet<String>,
+    granted: Option<&BTreeSet<&str>>,
+) -> Result<Vec<VisibleEdge>> {
+    let mut stmt = db.prepare(
+        "SELECT id, from_node_id, rel, to_node_id, asserted_by, confidence
+         FROM curated_edges
+         WHERE topic_id = ?1 AND status = 'active'
+         ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![topic_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<f64>>(5)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut out = Vec::new();
+    for (id, from_id, rel, to_id, asserted_by, confidence) in rows {
+        if !visible_node_ids.contains(&from_id) || !visible_node_ids.contains(&to_id) {
+            continue;
+        }
+        let evidence = load_edge_evidence(db, &id)?;
+        if evidence.is_empty() {
+            continue;
+        }
+        let mut visible = true;
+        for span in &evidence {
+            if source_is_redacted(db, &span.src)?
+                || granted.is_some_and(|allow| !allow.contains(span.src.as_str()))
+            {
+                visible = false;
+                break;
+            }
+        }
+        if !visible {
+            continue;
+        }
+        let mut sources: Vec<String> = evidence.into_iter().map(|span| span.src).collect();
+        sources.sort();
+        sources.dedup();
+        out.push(VisibleEdge {
+            id,
+            from_id,
+            rel: CuratedEdgeRel::parse(&rel)?,
+            to_id,
+            asserted_by: AssertionSource::parse(&asserted_by)?,
+            confidence,
+            sources,
+        });
+    }
+    Ok(out)
+}
+
+impl StateStore {
+    /// Topics that hold at least one visible published node for the scope.
+    pub fn curated_topics(
+        &self,
+        request: &CuratedTopicsRequest,
+        granted_sources: Option<&[String]>,
+    ) -> Result<CuratedTopicsResponse> {
+        if request.limit == 0 || request.limit > MAX_CURATED_TOPICS_LIMIT {
+            return Err(StateError::InvalidValue);
+        }
+        let topics = self.list_topics(None, false, crate::topics::MAX_TOPICS_PAGE)?;
+        let page_full = topics.len() == crate::topics::MAX_TOPICS_PAGE;
+        let granted = granted_sources
+            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
+        let db = self.read_connection()?;
+        let mut out = Vec::new();
+        let mut truncated = page_full;
+        for topic in topics {
+            let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
+            let active_ids: HashSet<String> = nodes
+                .iter()
+                .filter(|node| node.status == CuratedNodeStatus::Active)
+                .map(|node| node.id.clone())
+                .collect();
+            let active = active_ids.len();
+            if active == 0 {
+                continue;
+            }
+            if out.len() == request.limit {
+                truncated = true;
+                break;
+            }
+            // The same edges `curated_edges` lists: both ends Active.
+            let active_edges =
+                visible_topic_edges(&db, &topic.id, &active_ids, granted.as_ref())?.len();
+            out.push(CuratedTopicEntry {
+                topic_id: topic.id,
+                topic_slug: topic.slug,
+                topic_title: topic.name,
+                active_nodes: active,
+                active_edges,
+            });
+        }
+        Ok(CuratedTopicsResponse {
+            topics: out,
+            truncated,
+        })
+    }
+
+    /// One visible published node with its visible links and cited evidence.
+    /// Only `Active` nodes are read ("what is true now", MP-ADR-018
+    /// Amendment 1 layer 1), matching `curated_topics`: an unknown, hidden,
+    /// superseded, retired or ungranted node fails with `InvalidValue`, so the
+    /// reply never reveals that it exists. Links to superseded nodes are not
+    /// listed either.
+    pub fn curated_node_read(
+        &self,
+        request: &CuratedNodeReadRequest,
+        granted_sources: Option<&[String]>,
+    ) -> Result<CuratedNodeReadResponse> {
+        if request.key.is_empty() || request.key.len() > 512 {
+            return Err(StateError::InvalidValue);
+        }
+        let db = self.read_connection()?;
+        let topic =
+            resolve_topic_by_id_or_slug(&db, &request.topic)?.ok_or(StateError::InvalidValue)?;
+        let granted = granted_sources
+            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
+        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
+        let visible_ids: HashSet<String> = nodes
+            .iter()
+            .filter(|node| node.status == CuratedNodeStatus::Active)
+            .map(|node| node.id.clone())
+            .collect();
+        let key_by_id: BTreeMap<&str, &str> = nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.canonical_key.as_str()))
+            .collect();
+        let node = nodes
+            .iter()
+            .filter(|node| node.status == CuratedNodeStatus::Active)
+            .find(|node| {
+                node.canonical_key == request.key || node.aliases.iter().any(|a| a == &request.key)
+            })
+            .ok_or(StateError::InvalidValue)?;
+
+        let mut links = Vec::new();
+        for edge in visible_topic_edges(&db, &topic.id, &visible_ids, granted.as_ref())? {
+            let (direction, other) = if edge.from_id == node.id {
+                ("outgoing", &edge.to_id)
+            } else if edge.to_id == node.id {
+                ("incoming", &edge.from_id)
+            } else {
+                continue;
+            };
+            let Some(other_key) = key_by_id.get(other.as_str()) else {
+                continue;
+            };
+            links.push(CuratedNodeLink {
+                direction: direction.to_owned(),
+                rel: edge.rel,
+                other_key: (*other_key).to_owned(),
+            });
+            if links.len() == MAX_CURATED_NODE_EDGES {
+                break;
+            }
+        }
+
+        let spans = load_node_rev_evidence(&db, &node.id, node.current_rev)?;
+        let evidence_truncated = spans.len() > MAX_CURATED_NODE_EVIDENCE;
+        let evidence = spans
+            .into_iter()
+            .take(MAX_CURATED_NODE_EVIDENCE)
+            .map(|span| CuratedEvidenceExcerpt {
+                source_id: span.src,
+                message_index: span.msg,
+                span: span.span,
+                span_sha256: span.sha,
+                excerpt: span.quote,
+            })
+            .collect();
+
+        Ok(CuratedNodeReadResponse {
+            topic_id: topic.id.clone(),
+            topic_slug: topic.slug.clone(),
+            topic_title: topic.name.clone(),
+            nodes: vec![CuratedNodeView {
+                node_id: node.id.clone(),
+                canonical_key: node.canonical_key.clone(),
+                kind: node.kind,
+                title: node.title.clone(),
+                summary: node.summary.clone(),
+                body: node.body.clone(),
+                attrs: node.attrs.clone(),
+                aliases: node.aliases.clone(),
+                status: node.status,
+                rev: node.current_rev,
+                asserted_by: node.asserted_by,
+                model_id: node.model_id.clone(),
+                confidence: node.confidence,
+                source_ids: node.current_rev_sources.clone(),
+                links,
+                evidence,
+                evidence_truncated,
+            }],
+        })
+    }
+
+    /// Visible active edges of one topic between `Active` nodes, paged. An
+    /// edge touching a superseded or retired node is not listed.
+    pub fn curated_edges(
+        &self,
+        request: &CuratedEdgesRequest,
+        granted_sources: Option<&[String]>,
+    ) -> Result<CuratedEdgesResponse> {
+        if request.limit == 0 || request.limit > MAX_CURATED_EDGES_LIMIT {
+            return Err(StateError::InvalidValue);
+        }
+        let db = self.read_connection()?;
+        let topic =
+            resolve_topic_by_id_or_slug(&db, &request.topic)?.ok_or(StateError::InvalidValue)?;
+        let granted = granted_sources
+            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
+        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
+        let visible_ids: HashSet<String> = nodes
+            .iter()
+            .filter(|node| node.status == CuratedNodeStatus::Active)
+            .map(|node| node.id.clone())
+            .collect();
+        let key_by_id: BTreeMap<&str, &str> = nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.canonical_key.as_str()))
+            .collect();
+        let mut all: Vec<CuratedEdgeView> =
+            visible_topic_edges(&db, &topic.id, &visible_ids, granted.as_ref())?
+                .into_iter()
+                .filter_map(|edge| {
+                    Some(CuratedEdgeView {
+                        edge_id: edge.id,
+                        from_key: (*key_by_id.get(edge.from_id.as_str())?).to_owned(),
+                        rel: edge.rel,
+                        to_key: (*key_by_id.get(edge.to_id.as_str())?).to_owned(),
+                        asserted_by: edge.asserted_by,
+                        confidence: edge.confidence,
+                        source_ids: edge.sources,
+                    })
+                })
+                .collect();
+        all.sort_by(|a, b| {
+            (a.from_key.as_str(), a.rel.as_str(), a.to_key.as_str()).cmp(&(
+                b.from_key.as_str(),
+                b.rel.as_str(),
+                b.to_key.as_str(),
+            ))
+        });
+        let total_edges = all.len();
+        let start = request.offset.min(total_edges);
+        let end = start.saturating_add(request.limit).min(total_edges);
+        Ok(CuratedEdgesResponse {
+            topic_id: topic.id,
+            topic_slug: topic.slug,
+            topic_title: topic.name,
+            total_edges,
+            next_offset: (end < total_edges).then_some(end),
+            edges: all[start..end].to_vec(),
+        })
+    }
+}

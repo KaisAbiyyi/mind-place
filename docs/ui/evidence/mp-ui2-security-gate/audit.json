@@ -1,0 +1,517 @@
+{
+  "generatedBy": "scripts/ui2-security-gate-visual.mjs",
+  "screenshots": [
+    {
+      "filename": "gate-unlock-light-en-wide.png",
+      "state": "unlock",
+      "theme": "light",
+      "locale": "en",
+      "viewport": "wide",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-light-en-laptop.png",
+      "state": "unlock",
+      "theme": "light",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-light-en-narrow.png",
+      "state": "unlock",
+      "theme": "light",
+      "locale": "en",
+      "viewport": "narrow",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-light-id-wide.png",
+      "state": "unlock",
+      "theme": "light",
+      "locale": "id",
+      "viewport": "wide",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-light-id-laptop.png",
+      "state": "unlock",
+      "theme": "light",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-light-id-narrow.png",
+      "state": "unlock",
+      "theme": "light",
+      "locale": "id",
+      "viewport": "narrow",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-dark-en-wide.png",
+      "state": "unlock",
+      "theme": "dark",
+      "locale": "en",
+      "viewport": "wide",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-dark-en-laptop.png",
+      "state": "unlock",
+      "theme": "dark",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-dark-en-narrow.png",
+      "state": "unlock",
+      "theme": "dark",
+      "locale": "en",
+      "viewport": "narrow",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-dark-id-wide.png",
+      "state": "unlock",
+      "theme": "dark",
+      "locale": "id",
+      "viewport": "wide",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-dark-id-laptop.png",
+      "state": "unlock",
+      "theme": "dark",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-unlock-dark-id-narrow.png",
+      "state": "unlock",
+      "theme": "dark",
+      "locale": "id",
+      "viewport": "narrow",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-setup-light-en-laptop.png",
+      "state": "setup",
+      "theme": "light",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-setup-light-id-laptop.png",
+      "state": "setup",
+      "theme": "light",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-setup-dark-en-laptop.png",
+      "state": "setup",
+      "theme": "dark",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-setup-dark-id-laptop.png",
+      "state": "setup",
+      "theme": "dark",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-wrong-light-en-laptop.png",
+      "state": "wrong",
+      "theme": "light",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": 7.27,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-wrong-light-id-laptop.png",
+      "state": "wrong",
+      "theme": "light",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": 7.27,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-wrong-dark-en-laptop.png",
+      "state": "wrong",
+      "theme": "dark",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": 9.94,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-wrong-dark-id-laptop.png",
+      "state": "wrong",
+      "theme": "dark",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": 9.94,
+        "focused": "security-secret"
+      }
+    },
+    {
+      "filename": "gate-recovery-light-en-laptop.png",
+      "state": "recovery",
+      "theme": "light",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "vault-recover-password"
+      }
+    },
+    {
+      "filename": "gate-recovery-light-id-laptop.png",
+      "state": "recovery",
+      "theme": "light",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "vault-recover-password"
+      }
+    },
+    {
+      "filename": "gate-recovery-dark-en-laptop.png",
+      "state": "recovery",
+      "theme": "dark",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "vault-recover-password"
+      }
+    },
+    {
+      "filename": "gate-recovery-dark-id-laptop.png",
+      "state": "recovery",
+      "theme": "dark",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "vault-recover-password"
+      }
+    },
+    {
+      "filename": "gate-vault-light-en-laptop.png",
+      "state": "vault",
+      "theme": "light",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "vault-confirm-code"
+      }
+    },
+    {
+      "filename": "gate-vault-light-id-laptop.png",
+      "state": "vault",
+      "theme": "light",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "vault-confirm-code"
+      }
+    },
+    {
+      "filename": "gate-vault-dark-en-laptop.png",
+      "state": "vault",
+      "theme": "dark",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "vault-confirm-code"
+      }
+    },
+    {
+      "filename": "gate-vault-dark-id-laptop.png",
+      "state": "vault",
+      "theme": "dark",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "vault-confirm-code"
+      }
+    },
+    {
+      "filename": "gate-unconfirmed-light-en-laptop.png",
+      "state": "unconfirmed",
+      "theme": "light",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "BUTTON"
+      }
+    },
+    {
+      "filename": "gate-unconfirmed-light-id-laptop.png",
+      "state": "unconfirmed",
+      "theme": "light",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.72,
+        "leadContrast": 7.73,
+        "errorContrast": null,
+        "focused": "BUTTON"
+      }
+    },
+    {
+      "filename": "gate-unconfirmed-dark-en-laptop.png",
+      "state": "unconfirmed",
+      "theme": "dark",
+      "locale": "en",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "en",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "BUTTON"
+      }
+    },
+    {
+      "filename": "gate-unconfirmed-dark-id-laptop.png",
+      "state": "unconfirmed",
+      "theme": "dark",
+      "locale": "id",
+      "viewport": "laptop",
+      "audit": {
+        "overflowPx": 0,
+        "technicalStringVisible": false,
+        "lang": "id",
+        "headingContrast": 17.16,
+        "leadContrast": 7.36,
+        "errorContrast": null,
+        "focused": "BUTTON"
+      }
+    }
+  ]
+}

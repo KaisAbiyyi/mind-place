@@ -47,12 +47,17 @@ pub const REFRESH_TOKEN_TTL_MS: u64 = 24 * 3_600_000;
 pub const ACCESS_TOKEN_PREFIX: &str = "mpg_at_v1_";
 pub const REFRESH_TOKEN_PREFIX: &str = "mpg_rt_v1_";
 pub const AUTH_CODE_PREFIX: &str = "mpg_ac_v1_";
+/// MP-R1-WP09: opaque one-time ticket behind a Windows sign-in notification.
+pub const CONSENT_NOTICE_PREFIX: &str = "mpg_cn_v1_";
 
 pub const MAX_PENDING: usize = 16;
 pub const MAX_PENDING_PER_CLIENT: usize = 4;
 pub const MAX_CODES: usize = 256;
 pub const MAX_TOKENS: usize = 4096;
-pub const MAX_STATE_PARAM_LEN: usize = 512;
+/// Opaque client `state`, echoed back unchanged. The Gemini app sends about
+/// 1000 characters (Gate L, 2026-12-06), so this matches the transport's
+/// per-parameter bound; at most `MAX_PENDING` are held at once.
+pub const MAX_STATE_PARAM_LEN: usize = 2048;
 pub const MAX_SCOPE_PARAM_LEN: usize = 256;
 
 /// Client class (D3, T8). Decides the redirect allow-list and refresh rotation.
@@ -354,6 +359,34 @@ pub struct PendingRequestView {
     pub waiting_ms: u64,
 }
 
+/// MP-R1-WP09: what a quick-action sign-in notification may carry. Only the
+/// owner-given app name is meant to be shown (T15); the ticket is an opaque,
+/// single-use handle kept in process memory for the Allow/Deny action and is
+/// never displayed, logged or put on a command line.
+pub struct ConsentNotice {
+    pub ticket: Zeroizing<String>,
+    pub app_name: String,
+    /// Time left before the request (and so the ticket) expires.
+    pub expires_in_ms: u64,
+}
+
+impl std::fmt::Debug for ConsentNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsentNotice")
+            .field("ticket", &"..")
+            .field("app_name", &self.app_name)
+            .field("expires_in_ms", &self.expires_in_ms)
+            .finish()
+    }
+}
+
+/// The owner's quick action on a sign-in notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsentDecision {
+    Allow,
+    Deny,
+}
+
 /// What the browser waiting on `/authorize` gets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsentOutcome {
@@ -427,6 +460,10 @@ struct Pending {
     epoch: u64,
     created_ms: u64,
     sender: watch::Sender<ConsentOutcome>,
+    /// MP-R1-WP09: hash of the one notification ticket issued for this
+    /// request, if any. It lives and dies with the request (expiry, lock,
+    /// epoch change, revoke, approve, deny).
+    notice_ticket: Option<String>,
 }
 
 struct Code {
@@ -740,13 +777,14 @@ impl OAuthCore {
     /// request, code, access token and refresh token, and resets rate
     /// counters. Tripped breakers stay tripped (only the owner resets them).
     pub fn revoke_all(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.clear();
-        } else {
-            // Poisoned: replace the contents wholesale.
-            self.inner.clear_poison();
-            if let Ok(mut inner) = self.inner.lock() {
-                *inner = Inner::default();
+        match self.inner.lock() {
+            Ok(mut inner) => inner.clear(),
+            Err(poisoned) => {
+                // Poisoned: replace the contents wholesale. The error already
+                // holds the guard, so use it; locking again here would
+                // deadlock this thread.
+                *poisoned.into_inner() = Inner::default();
+                self.inner.clear_poison();
             }
         }
         if let Ok(mut limiter) = self.limiter.lock() {
@@ -929,6 +967,7 @@ impl OAuthCore {
                 epoch: lease.epoch(),
                 created_ms: now,
                 sender,
+                notice_ticket: None,
             },
         );
         drop(inner);
@@ -1014,6 +1053,76 @@ impl OAuthCore {
         self.note(&pending.client_state_id, |f| f.approved = true);
         let _ = pending.sender.send(ConsentOutcome::Redirect(url));
         Ok(())
+    }
+
+    /// MP-R1-WP09: issue the single notification ticket for one pending
+    /// request. Fails closed while locked, for an unknown or expired request,
+    /// and when a ticket was already issued for it (one notification per
+    /// request, so a second toast can never carry a second live ticket).
+    pub fn consent_notice(&self, security: &SecurityGate, id: &str) -> Result<ConsentNotice> {
+        let lease = security.require_unlocked()?;
+        let now = self.now();
+        let ticket = random_token(CONSENT_NOTICE_PREFIX)?;
+        let mut inner = self.inner()?;
+        inner.purge(now, Some(lease.epoch()));
+        let pending = inner
+            .pending
+            .get_mut(id)
+            .ok_or(IntegrationError::AccessDenied)?;
+        if pending.notice_ticket.is_some() || pending.epoch != lease.epoch() {
+            return Err(IntegrationError::AccessDenied);
+        }
+        pending.notice_ticket = Some(sha256_hex(&ticket));
+        let notice = ConsentNotice {
+            app_name: pending.client_name.clone(),
+            expires_in_ms: pending
+                .created_ms
+                .saturating_add(PENDING_TTL_MS)
+                .saturating_sub(now),
+            ticket,
+        };
+        drop(inner);
+        security.validate_lease(lease)?;
+        Ok(notice)
+    }
+
+    /// MP-R1-WP09: the owner pressed Allow or Deny on a notification. The
+    /// ticket is consumed first (single use), then the decision goes through
+    /// the ordinary [`approve`](Self::approve) / [`deny`](Self::deny) path,
+    /// which re-checks the unlock lease and epoch itself. Fails closed while
+    /// locked, after an epoch change, after expiry, for a reused or unknown
+    /// ticket, and when the request was already decided in the app.
+    pub fn resolve_consent_notice(
+        &self,
+        state: &StateStore,
+        security: &SecurityGate,
+        ticket: &str,
+        decision: ConsentDecision,
+    ) -> Result<()> {
+        let lease = security.require_unlocked()?;
+        let now = self.now();
+        if !ticket.starts_with(CONSENT_NOTICE_PREFIX) {
+            return Err(IntegrationError::AccessDenied);
+        }
+        let hash = sha256_hex(ticket);
+        let mut inner = self.inner()?;
+        inner.purge(now, Some(lease.epoch()));
+        let epoch = lease.epoch();
+        let id = inner
+            .pending
+            .iter_mut()
+            .find(|(_, p)| p.epoch == epoch && p.notice_ticket.as_deref() == Some(hash.as_str()))
+            .map(|(id, p)| {
+                p.notice_ticket = Some(String::new());
+                id.clone()
+            })
+            .ok_or(IntegrationError::AccessDenied)?;
+        drop(inner);
+        security.validate_lease(lease)?;
+        match decision {
+            ConsentDecision::Allow => self.approve(state, security, &id),
+            ConsentDecision::Deny => self.deny(security, &id),
+        }
     }
 
     /// The waiting browser gave up (listener deadline): drop the request so
@@ -1413,6 +1522,47 @@ mod tests {
         ] {
             assert!(GatewayHost::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn revoke_all_recovers_from_a_poisoned_lock() {
+        let core = Arc::new(OAuthCore::new(
+            GatewayHost::parse("machine.tailnet-name.ts.net").unwrap(),
+            Arc::new(ManualClock::default()),
+            Limits::default(),
+        ));
+        core.inner.lock().unwrap().access.insert(
+            "synthetic".to_owned(),
+            Access {
+                client_state_id: "client".to_owned(),
+                credential_hash: "hash".to_owned(),
+                family: 1,
+                epoch: 1,
+                expires_ms: 1,
+            },
+        );
+        let holder = core.clone();
+        let poisoner = std::thread::spawn(move || {
+            let _guard = holder.inner.lock().unwrap();
+            panic!("poison the state lock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(core.inner.is_poisoned());
+
+        // On its own thread, so a relock deadlock fails the test instead of
+        // hanging the run.
+        let (done, finished) = std::sync::mpsc::channel();
+        let revoker = core.clone();
+        std::thread::spawn(move || {
+            revoker.revoke_all();
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("revoke_all hung or panicked on a poisoned lock");
+
+        assert!(!core.inner.is_poisoned());
+        assert_eq!(core.live_counts(), (0, 0, 0, 0));
     }
 
     #[test]

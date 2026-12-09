@@ -1,0 +1,105 @@
+/* MP-UI2 security gate: wireframe-v1 lock screen (centered card, brand mark,
+ * title, one lead line, field, wide primary action, ghost recovery action).
+ * Tokens and primitives only. */
+
+.ui2-gate {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: var(--s5);
+  background: var(--bg);
+}
+
+.ui2-gate-card {
+  width: 100%;
+  max-width: var(--w-aside);
+  padding: var(--s5);
+  gap: var(--s4);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow);
+}
+
+.ui2-gate-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--s2);
+  padding-top: var(--s3);
+}
+
+.ui2-gate-mark {
+  display: grid;
+  place-items: center;
+  width: var(--touch-min);
+  height: var(--touch-min);
+  margin-bottom: var(--s1);
+  background: var(--accent);
+  color: var(--on-accent);
+  border-radius: var(--r);
+  font-size: var(--t-lg);
+  font-weight: var(--w-semibold);
+}
+
+.ui2-gate-title {
+  margin: var(--s0);
+}
+
+.ui2-gate-lead {
+  margin: var(--s0);
+}
+
+.ui2-gate-form {
+  gap: var(--s3);
+}
+
+.ui2-gate-wide {
+  width: 100%;
+}
+
+.ui2-gate-error {
+  margin: var(--s0);
+}
+
+.ui2-gate-note {
+  margin: var(--s0);
+  font-size: var(--t-xs);
+  color: var(--fg-3);
+  text-align: center;
+}
+
+.ui2-gate-status {
+  margin: var(--s0);
+  font-size: var(--t-base);
+  color: var(--fg-2);
+}
+
+.ui2-gate-code {
+  margin: var(--s0);
+  padding: var(--s3);
+  font-family: var(--font-mono);
+  font-size: var(--t-md);
+  color: var(--fg);
+  background: var(--sunken);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--r);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ui2-gate-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s2);
+  font-size: var(--t-sm);
+  color: var(--fg-2);
+}
+
+.ui2-gate-check input {
+  margin: var(--s0);
+  margin-top: var(--s1);
+}
+
+.ui2-gate-recovery {
+  gap: var(--s3);
+}

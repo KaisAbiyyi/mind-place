@@ -1,50 +1,8 @@
 /*
- * Global base for the security gate and the UI2 shell (MP-UI2-12 hard cutover).
- * Values are carried over unchanged from the retired classic token sheet:
- * only the tokens the security gate still reads, plus the element-level
- * resets UI2 was built and qualified on. UI2's own tokens live in
- * src/ui2/ui-kit/tokens.css; do not add new colors or sizes here.
+ * Global element resets for the security gate and the UI2 shell. All colors,
+ * fonts and sizes come from the UI2 tokens in src/ui2/ui-kit/tokens.css
+ * (loaded before unlock by main.ts). Do not add tokens or colors here.
  */
-:root,
-:root[data-theme="light"] {
-  color-scheme: light;
-  --bg-app: #F4F4F5;
-  --bg-surface: #FFFFFF;
-  --bg-subtle: #F4F4F5;
-  --bg-inverse: #09090B;
-  --text-primary: #09090B;
-  --text-secondary: #52525B;
-  --text-muted: #71717A;
-  --text-inverse: #FAFAFA;
-  --border-subtle: #E4E4E7;
-  --border-strong: #D4D4D8;
-  --border-focus: #09090B;
-  --shadow-sm: 0 2px 6px rgba(9, 9, 11, 0.06);
-  --shadow-lg: 0 24px 64px rgba(9, 9, 11, 0.16);
-  --radius-sm: 8px;
-  --radius-lg: 16px;
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-}
-
-:root[data-theme="dark"],
-[data-theme="dark"] {
-  color-scheme: dark;
-  --bg-app: #09090B;
-  --bg-surface: #111113;
-  --bg-subtle: #18181C;
-  --bg-inverse: #FAFAFA;
-  --text-primary: #FAFAFA;
-  --text-secondary: #A1A1AA;
-  --text-muted: #71717A;
-  --text-inverse: #09090B;
-  --border-subtle: #232329;
-  --border-strong: #32323A;
-  --border-focus: #FAFAFA;
-  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.45);
-  --shadow-lg: 0 24px 70px rgba(0, 0, 0, 0.72);
-}
-
 [hidden],
 dialog:not([open]) {
   display: none !important;
@@ -62,10 +20,10 @@ body {
   height: 100%;
   margin: 0;
   padding: 0;
-  background: var(--bg-app);
-  color: var(--text-primary);
-  font-family: var(--font-sans);
-  font-size: 13.5px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--font);
+  font-size: var(--t-base);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -91,8 +49,8 @@ a {
 }
 
 ::selection {
-  background: var(--bg-inverse);
-  color: var(--text-inverse);
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 ::-webkit-scrollbar {
@@ -105,7 +63,7 @@ a {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+  background: var(--line-strong);
   border-radius: 999px;
 }
 
@@ -113,7 +71,7 @@ input,
 select,
 textarea,
 progress {
-  accent-color: var(--bg-inverse);
+  accent-color: var(--accent);
 }
 
 input[type="search"]::-webkit-search-cancel-button {

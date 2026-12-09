@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_TOPIC_HIERARCHY_DEPTH: usize = 64;
-const MAX_TOPICS_PAGE: usize = 200;
+pub(crate) const MAX_TOPICS_PAGE: usize = 200;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

@@ -41,7 +41,7 @@ test("first run confirms and creates a secret before opening the reader", async 
 
   await mountSecurityGate({ root, invoke, onUnlocked: () => { opened += 1; } });
   assert.match(root.textContent ?? "", /Protect Mind Place/);
-  assert.match(root.textContent ?? "", /does not yet claim to encrypt existing raw archive files/i);
+  assert.match(root.textContent ?? "", /does not encrypt chats you already saved/i);
 
   const input = root.querySelector<HTMLInputElement>("#security-secret")!;
   const confirm = root.querySelector<HTMLInputElement>("#security-secret-confirm")!;
@@ -79,7 +79,7 @@ test("first run refuses mismatched confirmation without invoking initialization"
   assert.deepEqual(calls, ["get_security_status"]);
   assert.equal(input.value, "");
   assert.equal(confirm.value, "");
-  assert.match(root.querySelector("#security-error")?.textContent ?? "", /confirmation does not match/i);
+  assert.match(root.querySelector("#security-error")?.textContent ?? "", /entries do not match/i);
 });
 
 test("configured startup stays locked after an invalid secret", async () => {
@@ -201,7 +201,7 @@ test("wrong recovery code leaves the ceremony open without unlocking", async () 
   await delay(0);
   assert.equal(opened, false);
   assert.equal(entered.value, "");
-  assert.match(root.querySelector("#vault-error")?.textContent ?? "", /confirmation failed/i);
+  assert.match(root.querySelector("#vault-error")?.textContent ?? "", /code you typed does not match/i);
 });
 
 test("already-unlocked encrypted verifier resumes recovery, never the legacy reader", async () => {
@@ -295,7 +295,7 @@ test("aborted first-run restart requires authenticated fresh recovery confirmati
   );
   await delay(0);
   assert.equal(published, false);
-  assert.match(restarted.root.querySelector("#vault-error")?.textContent ?? "", /confirmation failed/i);
+  assert.match(restarted.root.querySelector("#vault-error")?.textContent ?? "", /code you typed does not match/i);
   entered.value = "synthetic-code-2";
   restarted.root.querySelector<HTMLFormElement>("#vault-confirm-form")!.dispatchEvent(
     new restarted.dom.window.Event("submit", { bubbles: true, cancelable: true }),
@@ -378,7 +378,7 @@ test("MP-UI2-12: reload while unlocked revokes the orphaned vault session, then 
   assert.equal(backend.state.locked, true, "the gate is only shown over a confirmed native lock");
   assert.equal(backend.state.sessionPresent, false);
   assert.equal(opened, 0, "a reload never reopens the archive without the secret");
-  assert.equal(root.querySelector("#security-title")?.textContent, "Unlock Mind Place");
+  assert.equal(root.querySelector("#security-title")?.textContent, "Mind Place is locked");
   assert.equal(root.querySelector<HTMLElement>("#security-confirm-row")?.hidden, true);
 
   root.querySelector<HTMLInputElement>("#security-secret")!.value = backend.secret;

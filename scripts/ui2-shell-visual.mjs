@@ -17,7 +17,9 @@ const HTML = `<!doctype html>
   // Match the real main.ts CSS load order before the lazily loaded UI2 chunk.
   import "katex/dist/katex.min.css";
   import "/src/base.css";
-  import "/src/security.css";
+  import "/src/ui2/ui-kit/tokens.css";
+  import "/src/ui2/ui-kit/primitives.css";
+  import "/src/ui2/security/gate.css";
   import { createI18nController } from "/src/ui2/i18n/index.ts";
   import { mountUi2Shell, ensureUi2Styles } from "/src/ui2/shell/entry.ts";
   await ensureUi2Styles();

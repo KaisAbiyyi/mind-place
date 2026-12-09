@@ -174,9 +174,12 @@ test("MP-UI2-04/12: locked startup never mounts UI2; verified unlock mounts UI2,
     // The shell's sign-in watch asks once on mount; Lock destroys it with the shell.
     // After unlock the UI2 Home loads its summary (MP-UI2-11), all through the fenced invoke.
     assert.deepEqual(commands, [
-      "get_security_status", "unlock_security", "get_cloud_gateway_status",
+      // MP-R1-WP09: the watch hands the Windows notification its words first.
+      "get_security_status", "unlock_security", "set_sign_in_notice_text", "get_cloud_gateway_status",
       "get_archive_index_stats", "list_memory_inspection", "list_conversations", "list_document_roots",
       "get_security_status", "get_setup", "get_local_mcp_status",
+      // The shell repaints the watch once its language settles; the words are resent.
+      "set_sign_in_notice_text",
       // MP-UI2-12: the derived index refresh starts once the first library read settles.
       "refresh_archive_index",
       "lock_security", "get_security_status",
@@ -300,7 +303,9 @@ test("MP-UI2-12: fresh install opens UI2 Home directly, then later unlocks keep 
     await delay(20);
     assert.ok(root.querySelector("#security-form"), "v2 Lock returns to native gate");
     assert.equal(root.querySelector(".ui2-shell"), null);
-    assert.equal(dom.window.document.documentElement.lang, "en", "Lock restores original gate document language");
+    // Since the UI2 security gate, the lock screen follows the saved language.
+    assert.equal(dom.window.document.documentElement.lang, "id", "gate keeps the saved language after Lock");
+    assert.equal(root.querySelector("#security-title")?.textContent, "Mind Place terkunci");
 
     // Third unlock keeps persisted ID locale in v2 shell.
     root.querySelector<HTMLInputElement>("#security-secret")!.value = "correct horse battery";

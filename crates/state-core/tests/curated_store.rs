@@ -1532,3 +1532,119 @@ fn publish_rechecks_topic_scope_for_ops_staged_by_an_older_build() {
         CuratedNodeStatus::Active
     );
 }
+
+/// MP-R1-WP09 IR finding #2: the curated read model serves "what is true
+/// now" (MP-ADR-018 Amendment 1, layer 1). A superseded node is read by none
+/// of `curated_topics`, `curated_node_read` or `curated_edges`, and links to
+/// it are not listed, so the three reads agree with each other.
+#[test]
+fn curated_reads_serve_only_active_nodes_and_never_leak_superseded_ones() {
+    use mind_place_state::{CuratedEdgesRequest, CuratedNodeReadRequest, CuratedTopicsRequest};
+    let (_dir, db, topic_id, s1, s2) = fixture();
+    stage_and_publish(
+        &db,
+        &topic_id,
+        "gen:active-1",
+        &[
+            fact("sibambo/fact/a", "A", &s1, vec![]),
+            fact("sibambo/fact/c", "C old", &s1, vec!["old-c".into()]),
+            CnfRecord::Link {
+                from: "sibambo/fact/a".into(),
+                rel: CuratedEdgeRel::RelatedTo,
+                to: "sibambo/fact/c".into(),
+                evidence: vec![span(&s1, 5, 0, 10, None)],
+                confidence: Some(0.5),
+            },
+        ],
+    )
+    .unwrap();
+    stage_and_publish(
+        &db,
+        &topic_id,
+        "gen:active-2",
+        &[
+            CnfRecord::Supersede {
+                key: "sibambo/fact/d".into(),
+                kind: CuratedNodeKind::Fact,
+                supersedes: "sibambo/fact/c".into(),
+                title: "D new".into(),
+                summary: "D replaces C".into(),
+                body: None,
+                attrs: BTreeMap::new(),
+                aliases: vec![],
+                evidence: vec![span(&s2, 8, 0, 10, None)],
+                confidence: None,
+                base_rev: 0,
+            },
+            CnfRecord::Link {
+                from: "sibambo/fact/a".into(),
+                rel: CuratedEdgeRel::RelatedTo,
+                to: "sibambo/fact/d".into(),
+                evidence: vec![span(&s2, 9, 0, 10, None)],
+                confidence: Some(0.8),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        db.get_curated_node("sibambo/fact/c")
+            .unwrap()
+            .unwrap()
+            .status,
+        CuratedNodeStatus::Superseded
+    );
+
+    for scope in [None, Some(vec![s1.clone(), s2.clone()])] {
+        let scope = scope.as_deref();
+        let read = |key: &str| {
+            db.curated_node_read(
+                &CuratedNodeReadRequest {
+                    topic: "sibambo".into(),
+                    key: key.into(),
+                },
+                scope,
+            )
+        };
+        // By key and by alias, the superseded node looks like an unknown one.
+        for key in ["sibambo/fact/c", "old-c", "sibambo/fact/nope"] {
+            assert!(
+                matches!(read(key), Err(StateError::InvalidValue)),
+                "{key} must not be readable"
+            );
+        }
+        let a = read("sibambo/fact/a").unwrap();
+        let links: Vec<&str> = a.nodes[0]
+            .links
+            .iter()
+            .map(|l| l.other_key.as_str())
+            .collect();
+        assert_eq!(links, vec!["sibambo/fact/d"], "no link to superseded C");
+        assert_eq!(
+            read("sibambo/fact/d").unwrap().nodes[0].status,
+            CuratedNodeStatus::Active
+        );
+
+        let edges = db
+            .curated_edges(
+                &CuratedEdgesRequest {
+                    topic: "sibambo".into(),
+                    offset: 0,
+                    limit: 50,
+                },
+                scope,
+            )
+            .unwrap();
+        assert!(edges
+            .edges
+            .iter()
+            .all(|e| e.from_key != "sibambo/fact/c" && e.to_key != "sibambo/fact/c"));
+        assert_eq!(edges.total_edges, 1);
+
+        let topics = db
+            .curated_topics(&CuratedTopicsRequest { limit: 10 }, scope)
+            .unwrap();
+        assert_eq!(topics.topics.len(), 1);
+        assert_eq!(topics.topics[0].active_nodes, 2, "A and D only");
+        assert_eq!(topics.topics[0].active_edges, edges.total_edges);
+    }
+}

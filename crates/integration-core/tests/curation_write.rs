@@ -335,12 +335,12 @@ fn write_tool_schemas_are_flat_and_listing_is_gated_on_the_curation_grant() {
 
     for modern in [true, false] {
         let writer_tools = h.list_tools(writer.credential(), modern);
-        assert_eq!(writer_tools.len(), 7);
+        assert_eq!(writer_tools.len(), 10);
         assert!(writer_tools.contains(&"curation_submit".to_owned()));
         assert!(writer_tools.contains(&"node_patch".to_owned()));
         for credential in [reader.credential(), legacy.credential()] {
             let tools = h.list_tools(credential, modern);
-            assert_eq!(tools.len(), 5, "read-only catalog must be unchanged");
+            assert_eq!(tools.len(), 8, "read-only catalog must be unchanged");
             assert!(!tools.contains(&"curation_submit".to_owned()));
         }
     }
