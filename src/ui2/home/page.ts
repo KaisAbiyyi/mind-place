@@ -1,7 +1,9 @@
 import type { Invoke } from "../../reader.js";
 import type { Ui2TranslationKey } from "../i18n/index.js";
 import type { Ui2PageContext, Ui2PageHandle } from "../shell/page.js";
+import { asMigrationStatus } from "../settings/migration.js";
 import {
+  createUi2Banner,
   createUi2Button,
   createUi2EmptyState,
   createUi2ListCard,
@@ -61,6 +63,8 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
   let configured: boolean | null = null;
   let extension: boolean | null = null;
   let aiAccess: boolean | null = null;
+  /** True only when the backend said so. Unknown or failed shows nothing here; Settings says "Unknown". */
+  let upgradeNeeded = false;
 
   const root = doc.createElement("div");
   root.className = "ui2-stack ui2-home";
@@ -212,6 +216,21 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
       createUi2StatCard(doc, { label: i18n.t("home.stat.src"), value: count(folders) }),
     );
 
+    if (upgradeNeeded && deps.navigate) {
+      // MP-R1-WP03-F1: a quiet pointer, never a blocker. The upgrade itself lives in Settings.
+      const banner = createUi2Banner(doc, {
+        tone: "warn",
+        title: i18n.t("set.mig.banner"),
+        message: "",
+        actionLabel: i18n.t("set.mig.bannerGo"),
+        onAction: go("/settings"),
+      });
+      banner.querySelector(".ui2-banner-text")?.remove();
+      banner.dataset.ui2Banner = "upgrade";
+      const goButton = banner.querySelector<HTMLElement>("button");
+      if (goButton) goButton.dataset.ui2Control = "upgrade-go";
+      root.append(banner);
+    }
     root.append(lead, actions, stats, memorySection(), chatSection());
     const setup = setupSection();
     if (setup) root.append(setup);
@@ -236,7 +255,7 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
     recent = { state: "loading" };
     folders = { state: "loading" };
     paint();
-    const [nextChats, nextMemories, nextRecent, nextFolders, security, setup, mcp] = await Promise.all([
+    const [nextChats, nextMemories, nextRecent, nextFolders, security, setup, mcp, migration] = await Promise.all([
       load("get_archive_index_stats", asChatCount),
       load("list_memory_inspection", asMemories, { query: "" }),
       load("list_conversations", (value) => asRecentChats(value, RECENT_CHATS), { query: "" }),
@@ -244,6 +263,7 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
       load("get_security_status", asConfigured),
       load("get_setup", asExtensionRegistered),
       load("get_local_mcp_status", asRunning),
+      load("get_vault_state_migration_status", asMigrationStatus),
     ]);
     if (!alive || mine !== token) return;
     chats = nextChats;
@@ -253,6 +273,7 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
     configured = known(security);
     extension = known(setup);
     aiAccess = known(mcp);
+    upgradeNeeded = migration.state === "ready" && migration.value.kind === "required";
     paint();
   }
 

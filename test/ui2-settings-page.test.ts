@@ -54,6 +54,8 @@ function rig(options: RigOptions = {}) {
         if (value instanceof Error) throw value;
         return value as T;
       }
+      case "get_vault_state_migration_status":
+        return { current_version: 10, target_version: 10, migration_required: false } as T;
       case "get_local_mcp_status":
         return { running: true } as T;
       case "get_hosted_tunnel_status":
@@ -304,16 +306,16 @@ test("every call goes through the injected, epoch-fenced invoke; a lock stops la
   let current = true;
   const r = rig({ invokeWrap: (invoke) => fenceUi2EpochInvoke(invoke, () => current) });
   await r.settle();
-  assert.equal(r.calls.length, 4);
+  assert.equal(r.calls.length, 5);
   current = false; // the owner locks
   r.control("rebuild")!.click();
   [...r.page.element.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].find((b) => b.textContent?.trim() === "Rebuild")!.click();
   await r.settle();
-  assert.equal(r.calls.length, 4, "nothing reaches the backend after the lock");
+  assert.equal(r.calls.length, 5, "nothing reaches the backend after the lock");
   assert.match(r.page.element.textContent ?? "", /Could not rebuild search/);
   assertNoRaw(defaultView(r.page.element));
   r.page.destroy();
-  for (const file of ["src/ui2/settings/page.ts", "src/ui2/settings/backup-dialog.ts", "src/ui2/settings/types.ts", "src/ui2/shell/preferences.ts"]) {
+  for (const file of ["src/ui2/settings/page.ts", "src/ui2/settings/backup-dialog.ts", "src/ui2/settings/migration-dialog.ts", "src/ui2/settings/migration.ts", "src/ui2/settings/types.ts", "src/ui2/shell/preferences.ts"]) {
     assert.doesNotMatch(readFileSync(file, "utf8"), /@tauri-apps|__TAURI__/, `${file} only uses the injected invoke`);
   }
 });
@@ -358,7 +360,7 @@ test("the shell mounts /settings, uses the chosen map name and passes its lock",
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(doc.documentElement.hasAttribute("data-theme"), false, "System preference applied while the shell lives");
   assert.ok(doc.querySelector('[data-ui2-page="settings"]'));
-  assert.deepEqual([...seen].sort(), ["get_archive_index_stats", "get_hosted_tunnel_status", "get_local_mcp_status", "get_security_status"]);
+  assert.deepEqual([...seen].sort(), ["get_archive_index_stats", "get_hosted_tunnel_status", "get_local_mcp_status", "get_security_status", "get_vault_state_migration_status"]);
   preferences.set({ mapName: "Synapse" });
   assert.match(doc.querySelector(".ui2-shell-nav")?.textContent ?? doc.body.textContent ?? "", /Synapse/);
   assert.doesNotMatch(doc.querySelector(".ui2-shell-nav")?.textContent ?? "", /Constellation/);

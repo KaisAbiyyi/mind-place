@@ -34,6 +34,7 @@ interface HomeOptions {
   fail?: readonly string[];
   registered?: boolean;
   mcp?: boolean;
+  migration?: unknown;
   locale?: "en" | "id";
   invokeWrap?: (invoke: Invoke) => Invoke;
 }
@@ -71,6 +72,8 @@ function homeInvoke(options: HomeOptions, calls: string[]): Invoke {
         return { archive_path: "C:\\Users\\synthetic-owner\\vault", extension_id: HEX(9), registered_browsers: options.registered ? ["chrome"] : [] } as T;
       case "get_local_mcp_status":
         return { running: options.mcp ?? false } as T;
+      case "get_vault_state_migration_status":
+        return (options.migration ?? { current_version: 10, target_version: 10, migration_required: false }) as T;
       default:
         throw new Error(`unexpected ${command}`);
     }
@@ -173,7 +176,7 @@ test("Home: failures show — and a retry line, never 0 or a guess", async () =>
   const before = r.calls.length;
   r.control("retry-memories")!.click();
   await r.settle();
-  assert.equal(r.calls.length, before + 7, "retry asks again");
+  assert.equal(r.calls.length, before + 8, "retry asks again");
   r.page.destroy();
 });
 
