@@ -535,12 +535,26 @@ pub fn dispatch(
                     // lets that credential (and only it) submit records for
                     // the run; the hosted tunnel registers nothing. The cloud
                     // tier has no write path, so it never registers a plan.
-                    crate::register_issued_plan(
-                        state,
-                        tier,
-                        &client_id,
-                        &response.results[0].result,
-                    );
+                    if let Some(proposal_run_id) = batch.calls[0]
+                        .arguments
+                        .get("proposal")
+                        .and_then(Value::as_str)
+                    {
+                        crate::register_issued_package_replan(
+                            state,
+                            tier,
+                            &client_id,
+                            proposal_run_id,
+                            &response.results[0].result,
+                        );
+                    } else {
+                        crate::register_issued_plan(
+                            state,
+                            tier,
+                            &client_id,
+                            &response.results[0].result,
+                        );
+                    }
                 }
                 let origin = if tool.is_curated_read() {
                     output_boundary::ORIGIN_MEMORY_CLAIM

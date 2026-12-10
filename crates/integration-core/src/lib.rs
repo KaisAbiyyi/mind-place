@@ -33,8 +33,8 @@ pub use curation_gate::{
 };
 
 pub use curation_write::{
-    register_issued_plan, write_tool_catalog, WriteToolDefinition, WriteToolName,
-    MAX_SUBMIT_RECORDS,
+    register_issued_package_replan, register_issued_plan, write_tool_catalog, WriteToolDefinition,
+    WriteToolName, MAX_SUBMIT_RECORDS,
 };
 
 /// Shown in place of a cloud search snippet when the message cannot be read
@@ -342,7 +342,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "profile": {"enum": ["exact", "detailed", "brief"]},
                     "max_msgs_per_shard": {"type": "integer", "minimum": 1, "maximum": 2000},
                     "max_chars_per_shard": {"type": "integer", "minimum": 1, "maximum": 400000},
-                    "max_shards": {"type": "integer", "minimum": 1, "maximum": 64}
+                    "max_shards": {"type": "integer", "minimum": 1, "maximum": 64},
+                    "proposal": {"type": "string"}
                 }
             }),
         },

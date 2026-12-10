@@ -11,11 +11,11 @@
 //! listable and revocable so the owner can see and clear them.
 //!
 //! The run registry lives in `settings` (`curation:run:v1:<client>:<run>`).
-//! A run is the plan this very client was issued; the staged generation that
-//! collects its ops has a deterministic id derived from client, run and epoch,
-//! so a credential can only ever reach the generation of a run it was given.
-//! The same derivation says which client staged a draft, so the per-client cap
-//! counts drafts whose run has already left the registry, with no new storage.
+//! A run is the plan this very client was issued; `curation_generations.staged_by_client_id`
+//! records which client staged each generation (including draft packages from
+//! `topic_propose`), so the per-client cap counts drafts whose run has already
+//! left the registry. Pre-v11 generations have `staged_by_client_id = NULL`
+//! and are neither counted against the cap nor attributed to a client.
 //!
 //! The curated op log is append-only (delete/update triggers). Staging only
 //! appends; cross-call convergence is therefore computed by the caller against
@@ -23,23 +23,31 @@
 //! of the staged log.
 use crate::clients::{audit, bump_policy};
 use crate::curated::{
-    append_staged_ops_in_tx, create_staged_generation_in_tx, fetch_generation, staged_op_records,
-    validate_new_generation,
+    append_staged_ops_in_tx, create_staged_generation_in_tx, fetch_generation,
+    package_withheld_op_keys, staged_op_records, validate_new_generation,
 };
-use crate::topics::fetch_topic;
+use crate::topics::{
+    fetch_topic, next_curated_clock, now_secs, slug_exists, valid_cnf_slug, MembershipStatus,
+    Topic, TopicMemberKind, TopicMemberRole, TopicMembership,
+};
 use crate::{
-    valid_id, AssertionSource, ClientCapability, ClientRecord, CnfRecord, CurationGeneration,
-    CurationProfile, GenerationStatus, NewCurationGeneration, RecordedCuratedOp, Result,
-    StateError, StateStore, MAX_RECORDS_PER_APPEND,
+    source_record, valid_id, valid_text, verify_source_record, AssertionSource, ClientCapability,
+    ClientRecord, CnfRecord, CurationGeneration, CurationProfile, GenerationStatus,
+    NewCurationGeneration, RecordedCuratedOp, Result, StateError, StateStore,
+    MAX_RECORDS_PER_APPEND,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 pub const MAX_CURATION_GRANTS_PER_CLIENT: usize = 64;
 pub const MAX_RUNS_PER_CLIENT: usize = 16;
 pub const MAX_RUN_PLAN_BYTES: usize = 512 * 1024;
 pub const MAX_RUN_STAGED_OPS: usize = 5_000;
+/// Maximum number of chats (`source_identities`) an agent may include in one
+/// `topic_propose` draft package (Amendment A §4.2).
+pub const MAX_PACKAGE_SOURCES: usize = 512;
 /// Staged model drafts one client may have waiting for the owner. At the cap a
 /// run that would start another draft is refused; no draft is ever evicted,
 /// rejected or changed to make room.
@@ -81,10 +89,54 @@ pub struct CurationRunRecord {
     /// plan must be able to start a fresh staged generation.
     #[serde(default)]
     pub epoch: u32,
+    /// Present when this run belongs to a `topic_propose` draft package:
+    /// staging appends directly to this generation instead of deriving one
+    /// from `(client_id, run_id, epoch)`.
+    #[serde(default)]
+    pub package_generation_id: Option<String>,
     pub issued_at_ms: i64,
     pub last_submit_ms: Option<i64>,
     pub submit_count: u64,
     pub staged_ops: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum TopicPackageTarget<'a> {
+    Existing {
+        topic_id: &'a str,
+    },
+    New {
+        id: &'a str,
+        slug: &'a str,
+        name: &'a str,
+        parent_topic_id: Option<&'a str>,
+        description: Option<&'a str>,
+    },
+}
+
+pub struct StageTopicPackage<'a> {
+    pub fence: CurationWriteFence<'a>,
+    pub generation_id: &'a str,
+    pub run_id: &'a str,
+    pub target: TopicPackageTarget<'a>,
+    pub source_ids: &'a [String],
+    pub profile: CurationProfile,
+    pub model_id: &'a str,
+    pub plan_json: &'a str,
+}
+
+#[derive(Clone, Debug)]
+pub struct StagedTopicPackage {
+    pub generation: CurationGeneration,
+    pub topic: Topic,
+    pub staged_memberships: Vec<TopicMembership>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PackageMemberRemovalReceipt {
+    pub generation_id: String,
+    pub source_id: String,
+    pub withheld_ops: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -192,29 +244,55 @@ fn fence_holds(db: &Connection, fence: &CurationWriteFence<'_>) -> Result<bool> 
     read_active(db, fence.client_id)
 }
 
-/// Whether this client's run, in any epoch, is the one that made `generation_id`.
-fn staged_by(client_id: &str, run_id: &str, generation_id: &str) -> bool {
-    (0..=MAX_RUN_EPOCH).any(|epoch| {
-        curation_run_generation_id_for_epoch(client_id, run_id, epoch) == generation_id
-    })
+/// Staged model drafts this client has waiting (both regular curation drafts
+/// and `topic_propose` packages). Pre-v11 generations have
+/// `staged_by_client_id IS NULL` and are not counted.
+fn open_draft_count(db: &Connection, client_id: &str) -> Result<usize> {
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM curation_generations
+         WHERE status='staged' AND staged_by_client_id=?1",
+        [client_id],
+        |r| r.get(0),
+    )?;
+    usize::try_from(count).map_err(|_| StateError::Corrupt)
 }
 
-/// Staged model drafts this client has waiting. Derived from the generations
-/// themselves, so forgetting a run in the registry frees nothing.
-fn open_draft_count(db: &Connection, client_id: &str) -> Result<usize> {
-    let mut statement = db.prepare(
-        "SELECT id,run_id FROM curation_generations
-         WHERE status='staged' AND asserted_by='model'",
+fn staged_package_membership_id(generation_id: &str, source_id: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"mind-place:staged-pkg-membership:v1\0");
+    hash.update((generation_id.len() as u64).to_be_bytes());
+    hash.update(generation_id.as_bytes());
+    hash.update((source_id.len() as u64).to_be_bytes());
+    hash.update(source_id.as_bytes());
+    format!("mem:v1:{}", &format!("{:x}", hash.finalize())[..32])
+}
+
+fn evict_excess_runs_tx(tx: &Connection, client_id: &str) -> Result<()> {
+    let prefix = format!("{RUN_KEY_PREFIX}{client_id}:");
+    let mut statement = tx.prepare(
+        "SELECT key,value_json FROM settings
+         WHERE substr(key,1,?2)=?1",
     )?;
-    let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut count = 0;
-    for row in rows {
-        let (generation_id, run_id) = row?;
-        if staged_by(client_id, &run_id, &generation_id) {
-            count += 1;
-        }
+    let mut existing: Vec<(String, i64)> = statement
+        .query_map(params![prefix, prefix.len() as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|(key, json)| {
+            let issued = serde_json::from_str::<CurationRunRecord>(&json)
+                .map(|r| r.issued_at_ms)
+                .unwrap_or(0);
+            (key, issued)
+        })
+        .collect();
+    drop(statement);
+    existing.sort_by_key(|(key, issued)| (*issued, key.clone()));
+    let excess = (existing.len() + 1).saturating_sub(MAX_RUNS_PER_CLIENT);
+    for (key, _) in existing.into_iter().take(excess) {
+        tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
     }
-    Ok(count)
+    Ok(())
 }
 
 fn load_run(db: &Connection, client_id: &str, run_id: &str) -> Result<Option<CurationRunRecord>> {
@@ -416,7 +494,7 @@ impl StateStore {
 
     /// The client that staged a draft, for the owner's review screen (its id
     /// and display name; a [`ClientRecord`] carries no credential material),
-    /// or `None` for an unknown or owner-made generation.
+    /// or `None` for an unknown, pre-v11, or owner-made generation.
     pub fn curation_generation_staged_by(
         &self,
         generation_id: &str,
@@ -430,12 +508,7 @@ impl StateStore {
             if generation.asserted_by != AssertionSource::Model {
                 return Ok(None);
             }
-            let mut statement = db.prepare("SELECT id FROM clients ORDER BY id")?;
-            let ids = statement
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            ids.into_iter()
-                .find(|id| staged_by(id, &generation.run_id, &generation.id))
+            generation.staged_by_client_id
         };
         match issuer {
             Some(id) => self.client(&id),
@@ -494,34 +567,12 @@ impl StateStore {
                     existing.last_submit_ms = None;
                     existing.submit_count = 0;
                     existing.staged_ops = 0;
+                    existing.package_generation_id = None;
                 }
                 existing
             }
             None => {
-                let prefix = format!("{RUN_KEY_PREFIX}{client_id}:");
-                let mut statement = tx.prepare(
-                    "SELECT key,value_json FROM settings
-                     WHERE substr(key,1,?2)=?1",
-                )?;
-                let mut existing: Vec<(String, i64)> = statement
-                    .query_map(params![prefix, prefix.len() as i64], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .map(|(key, json)| {
-                        let issued = serde_json::from_str::<CurationRunRecord>(&json)
-                            .map(|r| r.issued_at_ms)
-                            .unwrap_or(0);
-                        (key, issued)
-                    })
-                    .collect();
-                drop(statement);
-                existing.sort_by_key(|(key, issued)| (*issued, key.clone()));
-                let excess = (existing.len() + 1).saturating_sub(MAX_RUNS_PER_CLIENT);
-                for (key, _) in existing.into_iter().take(excess) {
-                    tx.execute("DELETE FROM settings WHERE key=?1", [key])?;
-                }
+                evict_excess_runs_tx(&tx, client_id)?;
                 CurationRunRecord {
                     client_id: client_id.to_owned(),
                     run_id: run_id.to_owned(),
@@ -529,6 +580,7 @@ impl StateStore {
                     plan_json: plan_json.to_owned(),
                     generation_id: curation_run_generation_id(client_id, run_id),
                     epoch: 0,
+                    package_generation_id: None,
                     issued_at_ms: now_ms()?,
                     last_submit_ms: None,
                     submit_count: 0,
@@ -631,40 +683,68 @@ impl StateStore {
         if run.topic_id != input.fence.topic_id {
             return Err(StateError::MemoryDenied);
         }
-        let generation_id =
-            curation_run_generation_id_for_epoch(input.fence.client_id, input.run_id, run.epoch);
-        if run.generation_id != generation_id {
-            return Err(StateError::Corrupt);
-        }
-        let (generation, created) = match fetch_generation(&tx, &generation_id)? {
-            Some(existing) => {
+        let (generation, created, generation_id) = match run.package_generation_id.as_deref() {
+            Some(pkg_gen_id) => {
+                if run.generation_id != pkg_gen_id {
+                    return Err(StateError::Corrupt);
+                }
+                let existing = fetch_generation(&tx, pkg_gen_id)?.ok_or(StateError::Corrupt)?;
                 if existing.topic_id != input.fence.topic_id
-                    || existing.run_id != input.run_id
                     || existing.status != GenerationStatus::Staged
                     || existing.asserted_by != AssertionSource::Model
                     || existing.profile != input.profile
+                    || existing.staged_by_client_id.as_deref() != Some(input.fence.client_id)
                 {
                     return Err(StateError::InvalidValue);
                 }
-                (existing, false)
+                (existing, false, pkg_gen_id.to_owned())
             }
             None => {
-                // Several runs can be registered below the cap, so the cap is
-                // enforced again where a draft actually comes into being.
-                if open_draft_count(&tx, input.fence.client_id)? >= MAX_OPEN_DRAFTS_PER_CLIENT {
-                    return Err(StateError::CuratedLimit);
+                let generation_id = curation_run_generation_id_for_epoch(
+                    input.fence.client_id,
+                    input.run_id,
+                    run.epoch,
+                );
+                if run.generation_id != generation_id {
+                    return Err(StateError::Corrupt);
                 }
-                let new = NewCurationGeneration {
-                    id: &generation_id,
-                    topic_id: input.fence.topic_id,
-                    run_id: input.run_id,
-                    profile: input.profile,
-                    asserted_by: AssertionSource::Model,
-                    model_id: Some(input.model_id),
-                    base_generation_id: None,
+                let (generation, created) = match fetch_generation(&tx, &generation_id)? {
+                    Some(existing) => {
+                        if existing.topic_id != input.fence.topic_id
+                            || existing.run_id != input.run_id
+                            || existing.status != GenerationStatus::Staged
+                            || existing.asserted_by != AssertionSource::Model
+                            || existing.profile != input.profile
+                        {
+                            return Err(StateError::InvalidValue);
+                        }
+                        (existing, false)
+                    }
+                    None => {
+                        // Several runs can be registered below the cap, so the cap is
+                        // enforced again where a draft actually comes into being.
+                        if open_draft_count(&tx, input.fence.client_id)?
+                            >= MAX_OPEN_DRAFTS_PER_CLIENT
+                        {
+                            return Err(StateError::CuratedLimit);
+                        }
+                        let new = NewCurationGeneration {
+                            id: &generation_id,
+                            topic_id: input.fence.topic_id,
+                            run_id: input.run_id,
+                            profile: input.profile,
+                            asserted_by: AssertionSource::Model,
+                            model_id: Some(input.model_id),
+                            base_generation_id: None,
+                        };
+                        validate_new_generation(&new)?;
+                        (
+                            create_staged_generation_in_tx(&tx, &new, Some(input.fence.client_id))?,
+                            true,
+                        )
+                    }
                 };
-                validate_new_generation(&new)?;
-                (create_staged_generation_in_tx(&tx, &new)?, true)
+                (generation, created, generation_id)
             }
         };
         let prior = staged_op_records(&tx, &generation)?;
@@ -696,6 +776,346 @@ impl StateStore {
             accepted_ops: recorded.len(),
             staged_ops_total: prior.len() + recorded.len(),
             ops: recorded,
+        })
+    }
+
+    /// Re-plans an existing staged draft package (`proposal_run_id`) under a
+    /// newly issued `new_run_id`, keeping the package's staged generation and
+    /// consuming no additional open-draft slot.
+    pub fn register_curation_package_replan(
+        &self,
+        client_id: &str,
+        local_principal: bool,
+        proposal_run_id: &str,
+        new_run_id: &str,
+        plan_json: &str,
+    ) -> Result<bool> {
+        valid_id(client_id)?;
+        valid_id(proposal_run_id)?;
+        valid_id(new_run_id)?;
+        if plan_json.is_empty() || plan_json.len() > MAX_RUN_PLAN_BYTES {
+            return Err(StateError::CuratedLimit);
+        }
+        if !local_principal {
+            return Ok(false);
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !read_active(&tx, client_id)? {
+            return Ok(false);
+        }
+        let Some(orig) = load_run(&tx, client_id, proposal_run_id)? else {
+            return Ok(false);
+        };
+        let Some(pkg_gen_id) = orig.package_generation_id.clone() else {
+            return Ok(false);
+        };
+        let Some(gen) = fetch_generation(&tx, &pkg_gen_id)? else {
+            return Ok(false);
+        };
+        if gen.status != GenerationStatus::Staged
+            || gen.staged_by_client_id.as_deref() != Some(client_id)
+        {
+            return Ok(false);
+        }
+        let record = match load_run(&tx, client_id, new_run_id)? {
+            Some(mut existing) => {
+                if existing.package_generation_id.as_deref() != Some(pkg_gen_id.as_str())
+                    || existing.topic_id != orig.topic_id
+                {
+                    return Err(StateError::Corrupt);
+                }
+                existing.plan_json = plan_json.to_owned();
+                existing
+            }
+            None => {
+                evict_excess_runs_tx(&tx, client_id)?;
+                CurationRunRecord {
+                    client_id: client_id.to_owned(),
+                    run_id: new_run_id.to_owned(),
+                    topic_id: orig.topic_id,
+                    plan_json: plan_json.to_owned(),
+                    generation_id: pkg_gen_id.clone(),
+                    epoch: 0,
+                    package_generation_id: Some(pkg_gen_id),
+                    issued_at_ms: now_ms()?,
+                    last_submit_ms: None,
+                    submit_count: 0,
+                    staged_ops: orig.staged_ops,
+                }
+            }
+        };
+        store_run(&tx, &record)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Stages one `topic_propose` draft package (generation, optional new staged
+    /// topic, staged source memberships, and bound run record) in one IMMEDIATE
+    /// transaction (Amendment A §4.1–§4.4).
+    pub fn stage_topic_package(&self, input: &StageTopicPackage<'_>) -> Result<StagedTopicPackage> {
+        valid_id(input.fence.client_id)?;
+        valid_id(input.fence.topic_id)?;
+        valid_id(input.generation_id)?;
+        valid_id(input.run_id)?;
+        if input.plan_json.is_empty() || input.plan_json.len() > MAX_RUN_PLAN_BYTES {
+            return Err(StateError::CuratedLimit);
+        }
+        valid_text(input.model_id)?;
+        if input.model_id.trim().len() > 128 || input.model_id.chars().any(char::is_control) {
+            return Err(StateError::InvalidValue);
+        }
+        if input.source_ids.is_empty() || input.source_ids.len() > MAX_PACKAGE_SOURCES {
+            return Err(StateError::InvalidValue);
+        }
+        let mut unique_sources = BTreeSet::new();
+        for src in input.source_ids {
+            valid_id(src)?;
+            if !src.starts_with("src:v1:") {
+                return Err(StateError::InvalidValue);
+            }
+            unique_sources.insert(src.as_str());
+        }
+        if unique_sources.len() > MAX_PACKAGE_SOURCES {
+            return Err(StateError::InvalidValue);
+        }
+
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !fence_holds(&tx, &input.fence)? {
+            return Err(StateError::MemoryDenied);
+        }
+        if open_draft_count(&tx, input.fence.client_id)? >= MAX_OPEN_DRAFTS_PER_CLIENT {
+            return Err(StateError::CuratedLimit);
+        }
+
+        // Verify every proposed source exists and is NOT redacted; unknown and
+        // redacted sources return the identical `InvalidValue` error.
+        for src in &unique_sources {
+            let saved = tx
+                .query_row(
+                    "SELECT id,provider,source_namespace,source_kind,key_type,source_key
+                     FROM source_identities WHERE id=?1",
+                    [src],
+                    source_record,
+                )
+                .optional()?
+                .ok_or(StateError::InvalidValue)?;
+            verify_source_record(&saved)?;
+            if crate::source_redaction::source_is_redacted(&tx, src)? {
+                return Err(StateError::InvalidValue);
+            }
+        }
+
+        if fetch_generation(&tx, input.generation_id)?.is_some() {
+            return Err(StateError::InvalidValue);
+        }
+
+        let topic = match input.target {
+            TopicPackageTarget::Existing { topic_id } => {
+                valid_id(topic_id)?;
+                if topic_id != input.fence.topic_id {
+                    return Err(StateError::InvalidValue);
+                }
+                fetch_topic(&tx, topic_id)?.ok_or(StateError::InvalidValue)?
+            }
+            TopicPackageTarget::New {
+                id,
+                slug,
+                name,
+                parent_topic_id,
+                description,
+            } => {
+                valid_id(id)?;
+                if id != input.fence.topic_id {
+                    return Err(StateError::InvalidValue);
+                }
+                valid_cnf_slug(slug)?;
+                valid_text(name)?;
+                let trimmed_name = name.trim();
+                if trimmed_name.chars().count() > 160 {
+                    return Err(StateError::InvalidValue);
+                }
+                let trimmed_desc = match description {
+                    Some(desc) => {
+                        valid_text(desc)?;
+                        if desc.len() > 4096 {
+                            return Err(StateError::InvalidValue);
+                        }
+                        Some(desc.trim())
+                    }
+                    None => None,
+                };
+                if slug_exists(&tx, slug)? {
+                    return Err(StateError::TopicSlugConflict);
+                }
+                let id_exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM topics WHERE id=?1)",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if id_exists {
+                    return Err(StateError::InvalidValue);
+                }
+                if let Some(parent) = parent_topic_id {
+                    valid_id(parent)?;
+                    if parent == id || fetch_topic(&tx, parent)?.is_none() {
+                        return Err(StateError::InvalidValue);
+                    }
+                }
+                let now = now_secs()?;
+                tx.execute(
+                    "INSERT INTO topics(
+                       id,slug,name,parent_topic_id,is_project,work_status,description,
+                       created_at,updated_at,lifecycle,proposed_by_generation_id,asserted_by
+                     ) VALUES(?1,?2,?3,?4,0,NULL,?5,?6,?6,'staged',?7,'model')",
+                    params![
+                        id,
+                        slug,
+                        trimmed_name,
+                        parent_topic_id,
+                        trimmed_desc,
+                        now,
+                        input.generation_id,
+                    ],
+                )?;
+                Topic {
+                    id: id.to_owned(),
+                    slug: slug.to_owned(),
+                    name: trimmed_name.to_owned(),
+                    parent_topic_id: parent_topic_id.map(str::to_owned),
+                    is_project: false,
+                    work_status: None,
+                    description: trimmed_desc.map(str::to_owned),
+                    created_at: now,
+                    updated_at: now,
+                }
+            }
+        };
+
+        let new_gen = NewCurationGeneration {
+            id: input.generation_id,
+            topic_id: &topic.id,
+            run_id: input.run_id,
+            profile: input.profile,
+            asserted_by: AssertionSource::Model,
+            model_id: Some(input.model_id),
+            base_generation_id: None,
+        };
+        validate_new_generation(&new_gen)?;
+        let generation =
+            create_staged_generation_in_tx(&tx, &new_gen, Some(input.fence.client_id))?;
+
+        let mut staged_memberships = Vec::with_capacity(unique_sources.len());
+        for src in unique_sources {
+            let already_active: bool = tx.query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM topic_memberships
+                   WHERE topic_id=?1 AND member_kind='source' AND member_id=?2 AND status='active'
+                 )",
+                params![topic.id, src],
+                |r| r.get(0),
+            )?;
+            if already_active {
+                continue;
+            }
+            let mem_id = staged_package_membership_id(&generation.id, src);
+            let clock = next_curated_clock(&tx, generation.created_at_ms)?;
+            tx.execute(
+                "INSERT INTO topic_memberships (
+                   id, topic_id, member_kind, member_id,
+                   source_ref, document_uri, curated_node_id, memory_claim_id,
+                   role, asserted_by, epistemic_origin,
+                   evidence_source_ref, evidence_locator, confidence,
+                   status, superseded_by, valid_from_ms, valid_until_ms, recorded_at_ms,
+                   staged_generation_id
+                 ) VALUES (?1,?2,'source',?3,?3,NULL,NULL,NULL,'member','model','inferred',?3,NULL,NULL,'staged',NULL,?4,NULL,?4,?5)",
+                params![mem_id, topic.id, src, clock, generation.id],
+            )?;
+            staged_memberships.push(TopicMembership {
+                id: mem_id,
+                topic_id: topic.id.clone(),
+                member_kind: TopicMemberKind::Source,
+                member_id: src.to_owned(),
+                role: TopicMemberRole::Member,
+                asserted_by: AssertionSource::Model,
+                epistemic_origin: "inferred".to_owned(),
+                evidence_source_ref: Some(src.to_owned()),
+                evidence_locator: None,
+                confidence: None,
+                status: MembershipStatus::Staged,
+                superseded_by: None,
+                valid_from_ms: clock,
+                valid_until_ms: None,
+                recorded_at_ms: clock,
+            });
+        }
+
+        evict_excess_runs_tx(&tx, input.fence.client_id)?;
+        let record = CurationRunRecord {
+            client_id: input.fence.client_id.to_owned(),
+            run_id: input.run_id.to_owned(),
+            topic_id: topic.id.clone(),
+            plan_json: input.plan_json.to_owned(),
+            generation_id: generation.id.clone(),
+            epoch: 0,
+            package_generation_id: Some(generation.id.clone()),
+            issued_at_ms: now_ms()?,
+            last_submit_ms: None,
+            submit_count: 0,
+            staged_ops: 0,
+        };
+        store_run(&tx, &record)?;
+        tx.commit()?;
+        Ok(StagedTopicPackage {
+            generation,
+            topic,
+            staged_memberships,
+        })
+    }
+
+    /// Owner-only: removes one staged chat (`source_id`) from a draft package
+    /// before publish, marking that staged membership `discarded` and returning
+    /// how many staged records in the generation will be withheld because they
+    /// cite removed or forgotten chats (Amendment A §4.5, Q10).
+    pub fn remove_package_member(
+        &self,
+        generation_id: &str,
+        source_id: &str,
+    ) -> Result<PackageMemberRemovalReceipt> {
+        valid_id(generation_id)?;
+        valid_id(source_id)?;
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let generation = fetch_generation(&tx, generation_id)?.ok_or(StateError::InvalidValue)?;
+        if generation.status != GenerationStatus::Staged {
+            return Err(StateError::InvalidValue);
+        }
+        let existing: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT id, valid_from_ms FROM topic_memberships
+                 WHERE staged_generation_id=?1 AND member_kind='source'
+                   AND member_id=?2 AND status='staged'",
+                params![generation_id, source_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((mem_id, valid_from_ms)) = existing else {
+            return Err(StateError::InvalidValue);
+        };
+        let clock = next_curated_clock(&tx, valid_from_ms)?;
+        tx.execute(
+            "UPDATE topic_memberships
+             SET status='discarded', valid_until_ms=?2
+             WHERE id=?1 AND status='staged'",
+            params![mem_id, clock],
+        )?;
+        let withheld_ops = package_withheld_op_keys(&tx, &generation)?.len();
+        tx.commit()?;
+        Ok(PackageMemberRemovalReceipt {
+            generation_id: generation_id.to_owned(),
+            source_id: source_id.to_owned(),
+            withheld_ops,
         })
     }
 }

@@ -48,7 +48,7 @@ fn index_error_preserves_state_migration_required_code() {
     let err =
         mind_place_index::IndexError::State(mind_place_state::StateError::MigrationRequired {
             current: 9,
-            target: 10,
+            target: 11,
         });
     assert_eq!(err.code(), "MP_STATE_MIGRATION_REQUIRED");
 }

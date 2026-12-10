@@ -2,12 +2,16 @@
 //! snapshot helpers for curation planning and ingestion.
 
 use crate::curated::{
-    load_edge_evidence, load_node_aliases, load_node_all_evidence, load_node_rev_evidence,
-    AttrValue, CuratedEdgeRel, CuratedEdgeStatus, CuratedNodeKind, CuratedNodeStatus,
+    fetch_generation, load_edge_evidence, load_node_aliases, load_node_all_evidence,
+    load_node_rev_evidence, AttrValue, CuratedEdgeRel, CuratedEdgeStatus, CuratedNodeKind,
+    CuratedNodeStatus, GenerationStatus,
 };
 use crate::source_redaction::source_is_redacted;
-use crate::topics::{resolve_topic_by_id_or_slug, AssertionSource, Topic, TopicMemberRole};
-use crate::{Result, StateError, StateStore};
+use crate::topics::{
+    fetch_topic_any_lifecycle, resolve_topic_by_id_or_slug, AssertionSource, Topic, TopicLifecycle,
+    TopicMemberRole,
+};
+use crate::{valid_id, Result, StateError, StateStore};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -181,7 +185,37 @@ impl StateStore {
             resolve_topic_by_id_or_slug(&db, topic_id_or_slug)?.ok_or(StateError::InvalidValue)?;
         let granted = granted_sources
             .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
-        let (counts, members, _) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
+        let (counts, members, _) = inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
+        Ok(TopicCoverageSummary {
+            topic_id: topic.id,
+            topic_slug: topic.slug,
+            topic_title: topic.name,
+            total_sources: counts.total_sources,
+            covered_sources: counts.covered_sources,
+            uncovered_sources: counts.uncovered_sources,
+            published_nodes: counts.published_nodes,
+            active_edges: counts.active_edges,
+            members,
+        })
+    }
+
+    /// Package-scoped topic coverage for the client that staged `generation_id`:
+    /// candidates are the topic's active memberships plus ONLY this package's
+    /// staged memberships, never another package's (Amendment A §4.2, P10).
+    pub fn topic_coverage_for_package(
+        &self,
+        client_id: &str,
+        generation_id: &str,
+        granted_sources: Option<&[String]>,
+    ) -> Result<TopicCoverageSummary> {
+        valid_id(client_id)?;
+        valid_id(generation_id)?;
+        let db = self.read_connection()?;
+        let (topic, _) = load_client_staged_package_topic(&db, client_id, generation_id)?;
+        let granted = granted_sources
+            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
+        let (counts, members, _) =
+            inspect_topic_coverage(&db, &topic, granted.as_ref(), Some(generation_id))?;
         Ok(TopicCoverageSummary {
             topic_id: topic.id,
             topic_slug: topic.slug,
@@ -210,7 +244,8 @@ impl StateStore {
             resolve_topic_by_id_or_slug(&db, &request.topic)?.ok_or(StateError::InvalidValue)?;
         let granted = granted_sources
             .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
-        let (coverage, _, visible_nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
+        let (coverage, _, visible_nodes) =
+            inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
 
         let mut filtered: Vec<TopicIndexEntry> = visible_nodes
             .into_iter()
@@ -268,66 +303,33 @@ impl StateStore {
             .into_iter()
             .map(|(source_id, _, _)| source_id)
             .collect::<BTreeSet<String>>();
+        build_topic_snapshot(&db, topic, active_source_ids)
+    }
 
-        let rows = load_topic_node_rows(&db, &topic.id)?;
-        let mut nodes_by_key = BTreeMap::new();
-        let mut key_by_id = BTreeMap::new();
-        for row in rows {
-            key_by_id.insert(row.id.clone(), row.canonical_key.clone());
-            nodes_by_key.insert(
-                row.canonical_key.clone(),
-                PublishedNodeHead {
-                    id: row.id,
-                    canonical_key: row.canonical_key,
-                    kind: row.kind,
-                    slug: row.slug,
-                    current_rev: row.current_rev,
-                    status: row.status,
-                    title: row.title,
-                    summary: row.summary,
-                    body: row.body,
-                    attrs: row.attrs,
-                    aliases: row.aliases,
-                    asserted_by: row.asserted_by,
-                    model_id: row.model_id,
-                    confidence: row.confidence,
-                },
-            );
-        }
-
-        let mut stmt = db.prepare(
-            "SELECT canonical_key FROM curated_nodes WHERE topic_id != ?1 ORDER BY canonical_key",
-        )?;
-        let other_topic_keys = stmt
-            .query_map([&topic.id], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<BTreeSet<String>, _>>()?;
-        drop(stmt);
-
-        let mut edge_stmt = db.prepare(
-            "SELECT f.canonical_key, e.rel, t.canonical_key
-             FROM curated_edges e
-             JOIN curated_nodes f ON f.id = e.from_node_id
-             JOIN curated_nodes t ON t.id = e.to_node_id
-             WHERE (e.topic_id = ?1 OR f.topic_id = ?1 OR t.topic_id = ?1)
-               AND e.status = 'active'",
-        )?;
-        let active_edges = edge_stmt
-            .query_map([&topic.id], |r| {
-                let from_key = r.get::<_, String>(0)?;
-                let rel = CuratedEdgeRel::parse(&r.get::<_, String>(1)?)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                let to_key = r.get::<_, String>(2)?;
-                Ok((from_key, rel, to_key))
-            })?
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-
-        Ok(PublishedTopicSnapshot {
-            topic,
-            active_source_ids,
-            nodes_by_key,
-            other_topic_keys,
-            active_edges,
-        })
+    /// Loads the authoritative snapshot for one client run: for a `topic_propose`
+    /// package run, resolves the package's topic (even while staged) and
+    /// includes this package's staged source memberships alongside active ones.
+    pub fn curation_snapshot_for_run(
+        &self,
+        client_id: &str,
+        run_id: &str,
+    ) -> Result<PublishedTopicSnapshot> {
+        valid_id(client_id)?;
+        valid_id(run_id)?;
+        let run = self
+            .load_curation_run(client_id, run_id)?
+            .ok_or(StateError::InvalidValue)?;
+        let Some(pkg_gen_id) = run.package_generation_id else {
+            return self.published_topic_curation_snapshot(&run.topic_id);
+        };
+        let db = self.read_connection()?;
+        let (topic, _) = load_client_staged_package_topic(&db, client_id, &pkg_gen_id)?;
+        let active_source_ids =
+            load_package_visible_topic_sources(&db, &topic.id, &pkg_gen_id, None)?
+                .into_iter()
+                .map(|(source_id, _, _)| source_id)
+                .collect::<BTreeSet<String>>();
+        build_topic_snapshot(&db, topic, active_source_ids)
     }
 
     /// Reads the install-local 256-bit HMAC key used to authenticate issued
@@ -393,6 +395,92 @@ fn read_plan_mac_key_conn(db: &Connection) -> Result<Option<Zeroizing<[u8; 32]>>
     Ok(Some(out))
 }
 
+fn load_client_staged_package_topic(
+    db: &Connection,
+    client_id: &str,
+    generation_id: &str,
+) -> Result<(Topic, crate::curated::CurationGeneration)> {
+    let generation = fetch_generation(db, generation_id)?.ok_or(StateError::InvalidValue)?;
+    if generation.status != GenerationStatus::Staged
+        || generation.staged_by_client_id.as_deref() != Some(client_id)
+    {
+        return Err(StateError::InvalidValue);
+    }
+    let topic_row =
+        fetch_topic_any_lifecycle(db, &generation.topic_id)?.ok_or(StateError::InvalidValue)?;
+    match topic_row.lifecycle {
+        TopicLifecycle::Active => {}
+        TopicLifecycle::Staged
+            if topic_row.proposed_by_generation_id.as_deref() == Some(generation_id) => {}
+        TopicLifecycle::Staged | TopicLifecycle::Discarded => return Err(StateError::InvalidValue),
+    }
+    Ok((topic_row.topic, generation))
+}
+
+fn build_topic_snapshot(
+    db: &Connection,
+    topic: Topic,
+    active_source_ids: BTreeSet<String>,
+) -> Result<PublishedTopicSnapshot> {
+    let rows = load_topic_node_rows(db, &topic.id)?;
+    let mut nodes_by_key = BTreeMap::new();
+    for row in rows {
+        nodes_by_key.insert(
+            row.canonical_key.clone(),
+            PublishedNodeHead {
+                id: row.id,
+                canonical_key: row.canonical_key,
+                kind: row.kind,
+                slug: row.slug,
+                current_rev: row.current_rev,
+                status: row.status,
+                title: row.title,
+                summary: row.summary,
+                body: row.body,
+                attrs: row.attrs,
+                aliases: row.aliases,
+                asserted_by: row.asserted_by,
+                model_id: row.model_id,
+                confidence: row.confidence,
+            },
+        );
+    }
+
+    let mut stmt = db.prepare(
+        "SELECT canonical_key FROM curated_nodes WHERE topic_id != ?1 ORDER BY canonical_key",
+    )?;
+    let other_topic_keys = stmt
+        .query_map([&topic.id], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<BTreeSet<String>, _>>()?;
+    drop(stmt);
+
+    let mut edge_stmt = db.prepare(
+        "SELECT f.canonical_key, e.rel, t.canonical_key
+         FROM curated_edges e
+         JOIN curated_nodes f ON f.id = e.from_node_id
+         JOIN curated_nodes t ON t.id = e.to_node_id
+         WHERE (e.topic_id = ?1 OR f.topic_id = ?1 OR t.topic_id = ?1)
+           AND e.status = 'active'",
+    )?;
+    let active_edges = edge_stmt
+        .query_map([&topic.id], |r| {
+            let from_key = r.get::<_, String>(0)?;
+            let rel = CuratedEdgeRel::parse(&r.get::<_, String>(1)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let to_key = r.get::<_, String>(2)?;
+            Ok((from_key, rel, to_key))
+        })?
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+
+    Ok(PublishedTopicSnapshot {
+        topic,
+        active_source_ids,
+        nodes_by_key,
+        other_topic_keys,
+        active_edges,
+    })
+}
+
 fn load_active_visible_topic_sources(
     db: &Connection,
     topic_id: &str,
@@ -401,7 +489,9 @@ fn load_active_visible_topic_sources(
     let mut stmt = db.prepare(
         "SELECT tm.source_ref, tm.role, tm.valid_from_ms
          FROM topic_memberships tm
+         JOIN topics t ON t.id = tm.topic_id
          WHERE tm.topic_id = ?1
+           AND t.lifecycle = 'active'
            AND tm.member_kind = 'source'
            AND tm.status = 'active'
            AND tm.source_ref IS NOT NULL
@@ -415,6 +505,51 @@ fn load_active_visible_topic_sources(
             Ok((source_id, role_raw, valid_from_ms))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    filter_visible_topic_sources(db, rows, granted)
+}
+
+fn load_package_visible_topic_sources(
+    db: &Connection,
+    topic_id: &str,
+    generation_id: &str,
+    granted: Option<&BTreeSet<&str>>,
+) -> Result<Vec<(String, TopicMemberRole, i64)>> {
+    let mut stmt = db.prepare(
+        "SELECT tm.source_ref, tm.role, tm.valid_from_ms
+         FROM topic_memberships tm
+         JOIN topics t ON t.id = tm.topic_id
+         WHERE tm.topic_id = ?1
+           AND tm.member_kind = 'source'
+           AND tm.source_ref IS NOT NULL
+           AND (
+             (t.lifecycle = 'active' AND tm.status = 'active')
+             OR (tm.staged_generation_id = ?2 AND tm.status = 'staged')
+           )
+         ORDER BY tm.source_ref, (tm.status = 'active') DESC",
+    )?;
+    let rows = stmt
+        .query_map(params![topic_id, generation_id], |r| {
+            let source_id = r.get::<_, String>(0)?;
+            let role_raw = r.get::<_, String>(1)?;
+            let valid_from_ms = r.get::<_, i64>(2)?;
+            Ok((source_id, role_raw, valid_from_ms))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut deduped = Vec::with_capacity(rows.len());
+    let mut seen = HashSet::new();
+    for row in rows {
+        if seen.insert(row.0.clone()) {
+            deduped.push(row);
+        }
+    }
+    filter_visible_topic_sources(db, deduped, granted)
+}
+
+fn filter_visible_topic_sources(
+    db: &Connection,
+    rows: Vec<(String, String, i64)>,
+    granted: Option<&BTreeSet<&str>>,
+) -> Result<Vec<(String, TopicMemberRole, i64)>> {
     let mut out = Vec::with_capacity(rows.len());
     for (source_id, role_raw, valid_from_ms) in rows {
         if let Some(allow) = granted {
@@ -509,8 +644,12 @@ fn inspect_topic_coverage(
     db: &Connection,
     topic: &Topic,
     granted: Option<&BTreeSet<&str>>,
+    package_generation_id: Option<&str>,
 ) -> Result<(TopicCoverageCounts, Vec<TopicSourceMember>, Vec<NodeRow>)> {
-    let raw_members = load_active_visible_topic_sources(db, &topic.id, granted)?;
+    let raw_members = match package_generation_id {
+        Some(gen_id) => load_package_visible_topic_sources(db, &topic.id, gen_id, granted)?,
+        None => load_active_visible_topic_sources(db, &topic.id, granted)?,
+    };
     let node_rows = load_topic_node_rows(db, &topic.id)?;
 
     let mut visible_nodes = Vec::with_capacity(node_rows.len());
@@ -848,7 +987,7 @@ impl StateStore {
         let mut out = Vec::new();
         let mut truncated = page_full;
         for topic in topics {
-            let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
+            let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
             let active_ids: HashSet<String> = nodes
                 .iter()
                 .filter(|node| node.status == CuratedNodeStatus::Active)
@@ -898,7 +1037,7 @@ impl StateStore {
             resolve_topic_by_id_or_slug(&db, &request.topic)?.ok_or(StateError::InvalidValue)?;
         let granted = granted_sources
             .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
-        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
+        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
         let visible_ids: HashSet<String> = nodes
             .iter()
             .filter(|node| node.status == CuratedNodeStatus::Active)
@@ -993,7 +1132,7 @@ impl StateStore {
             resolve_topic_by_id_or_slug(&db, &request.topic)?.ok_or(StateError::InvalidValue)?;
         let granted = granted_sources
             .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
-        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref())?;
+        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
         let visible_ids: HashSet<String> = nodes
             .iter()
             .filter(|node| node.status == CuratedNodeStatus::Active)

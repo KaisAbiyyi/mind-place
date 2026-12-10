@@ -136,26 +136,59 @@ impl TopicMemberRole {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum MembershipStatus {
+pub enum TopicLifecycle {
+    Staged,
     Active,
-    Superseded,
-    Retracted,
+    Discarded,
 }
 
-impl MembershipStatus {
+impl TopicLifecycle {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Staged => "staged",
             Self::Active => "active",
-            Self::Superseded => "superseded",
-            Self::Retracted => "retracted",
+            Self::Discarded => "discarded",
         }
     }
 
     pub(crate) fn parse(raw: &str) -> Result<Self> {
         match raw {
+            "staged" => Ok(Self::Staged),
+            "active" => Ok(Self::Active),
+            "discarded" => Ok(Self::Discarded),
+            _ => Err(StateError::Corrupt),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MembershipStatus {
+    Staged,
+    Active,
+    Superseded,
+    Retracted,
+    Discarded,
+}
+
+impl MembershipStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Active => "active",
+            Self::Superseded => "superseded",
+            Self::Retracted => "retracted",
+            Self::Discarded => "discarded",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "staged" => Ok(Self::Staged),
             "active" => Ok(Self::Active),
             "superseded" => Ok(Self::Superseded),
             "retracted" => Ok(Self::Retracted),
+            "discarded" => Ok(Self::Discarded),
             _ => Err(StateError::Corrupt),
         }
     }
@@ -239,7 +272,7 @@ fn now_ms() -> Result<i64> {
     i64::try_from(millis).map_err(|_| StateError::Corrupt)
 }
 
-fn now_secs() -> Result<i64> {
+pub(crate) fn now_secs() -> Result<i64> {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| StateError::Corrupt)?
@@ -285,9 +318,21 @@ fn derive_slug_candidate(seed: &str, fallback_id: &str) -> String {
     out
 }
 
-fn allocate_unique_slug(db: &Connection, preferred: &str, seed_id: &str) -> Result<String> {
+fn allocate_unique_slug_with(
+    db: &Connection,
+    preferred: &str,
+    seed_id: &str,
+    active_only: bool,
+) -> Result<String> {
+    let exists = |slug: &str| -> Result<bool> {
+        if active_only {
+            slug_exists(db, slug)
+        } else {
+            slug_exists_v10(db, slug)
+        }
+    };
     let base = derive_slug_candidate(preferred, seed_id);
-    if !slug_exists(db, &base)? {
+    if !exists(&base)? {
         return Ok(base);
     }
     let digest = format!("{:x}", Sha256::digest(seed_id.as_bytes()));
@@ -307,7 +352,7 @@ fn allocate_unique_slug(db: &Connection, preferred: &str, seed_id: &str) -> Resu
         candidate.push_str("topic");
     }
     candidate.push_str(&suffix);
-    if !slug_exists(db, &candidate)? {
+    if !exists(&candidate)? {
         return Ok(candidate);
     }
     for n in 2..10_000 {
@@ -315,20 +360,36 @@ fn allocate_unique_slug(db: &Connection, preferred: &str, seed_id: &str) -> Resu
         let max_base = 64usize.saturating_sub(num_suffix.len());
         let trimmed: String = base.chars().take(max_base).collect();
         let alt = format!("{}{num_suffix}", trimmed.trim_end_matches('-'));
-        if !slug_exists(db, &alt)? {
+        if !exists(&alt)? {
             return Ok(alt);
         }
     }
     Err(StateError::Corrupt)
 }
 
-fn slug_exists(db: &Connection, slug: &str) -> Result<bool> {
+fn slug_exists_v10(db: &Connection, slug: &str) -> Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM topics WHERE slug=?1)",
         [slug],
         |r| r.get(0),
     )
     .map_err(Into::into)
+}
+
+pub(crate) fn slug_exists(db: &Connection, slug: &str) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM topics WHERE slug=?1 AND lifecycle='active')",
+        [slug],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TopicRow {
+    pub topic: Topic,
+    pub lifecycle: TopicLifecycle,
+    pub proposed_by_generation_id: Option<String>,
 }
 
 fn topic_from_columns(
@@ -364,11 +425,70 @@ fn topic_from_columns(
     })
 }
 
+pub(crate) fn fetch_topic_any_lifecycle(db: &Connection, id: &str) -> Result<Option<TopicRow>> {
+    let raw = db
+        .query_row(
+            "SELECT id,slug,name,parent_topic_id,is_project,work_status,description,
+                    created_at,updated_at,lifecycle,proposed_by_generation_id
+             FROM topics WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                ))
+            },
+        )
+        .optional()?;
+    raw.map(
+        |(
+            id,
+            slug,
+            name,
+            parent_topic_id,
+            is_project,
+            work_status,
+            description,
+            created_at,
+            updated_at,
+            lifecycle,
+            proposed_by_generation_id,
+        )| {
+            let topic = topic_from_columns(
+                id,
+                slug,
+                name,
+                parent_topic_id,
+                is_project,
+                work_status,
+                description,
+                created_at,
+                updated_at,
+            )?;
+            Ok(TopicRow {
+                topic,
+                lifecycle: TopicLifecycle::parse(&lifecycle)?,
+                proposed_by_generation_id,
+            })
+        },
+    )
+    .transpose()
+}
+
 pub(crate) fn fetch_topic(db: &Connection, id: &str) -> Result<Option<Topic>> {
     let raw = db
         .query_row(
             "SELECT id,slug,name,parent_topic_id,is_project,work_status,description,created_at,updated_at
-             FROM topics WHERE id=?1",
+             FROM topics WHERE id=?1 AND lifecycle='active'",
             [id],
             |r| {
                 Ok((
@@ -422,9 +542,11 @@ pub(crate) fn resolve_topic_by_id_or_slug(
         return Ok(by_id);
     }
     let id: Option<String> = db
-        .query_row("SELECT id FROM topics WHERE slug=?1", [id_or_slug], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT id FROM topics WHERE slug=?1 AND lifecycle='active'",
+            [id_or_slug],
+            |r| r.get(0),
+        )
         .optional()?;
     match id {
         Some(id) => fetch_topic(db, &id),
@@ -444,7 +566,7 @@ fn assert_acyclic_parent(db: &Connection, topic_id: &str, parent_id: Option<&str
         }
         let next: Option<Option<String>> = db
             .query_row(
-                "SELECT parent_topic_id FROM topics WHERE id=?1",
+                "SELECT parent_topic_id FROM topics WHERE id=?1 AND lifecycle='active'",
                 [&cursor],
                 |r| r.get(0),
             )
@@ -522,7 +644,7 @@ pub(crate) fn backfill_v10_topics_and_projects(tx: &Transaction<'_>) -> Result<(
     drop(topic_stmt);
     for (id, name) in unslugged {
         let seed = if name.trim().is_empty() { &id } else { &name };
-        let slug = allocate_unique_slug(tx, seed, &id)?;
+        let slug = allocate_unique_slug_with(tx, seed, &id, false)?;
         tx.execute("UPDATE topics SET slug=?2 WHERE id=?1", params![id, slug])?;
     }
 
@@ -564,7 +686,7 @@ pub(crate) fn backfill_v10_topics_and_projects(tx: &Transaction<'_>) -> Result<(
             let digest = format!("{:x}", Sha256::digest(proj_id.as_bytes()));
             format!("topic:project:{}", &digest[..16])
         };
-        let slug = allocate_unique_slug(tx, &proj_name, &topic_id)?;
+        let slug = allocate_unique_slug_with(tx, &proj_name, &topic_id, false)?;
         tx.execute(
             "INSERT INTO topics(id,slug,name,is_project,work_status,created_at,updated_at)
              VALUES(?1,?2,?3,1,?4,?5,?6)",
@@ -592,7 +714,7 @@ pub(crate) fn backfill_v10_topics_and_projects(tx: &Transaction<'_>) -> Result<(
 /// Legacy compatibility helper used by `StateStore::create_project`.
 pub(crate) fn create_legacy_project_tx(tx: &Transaction<'_>, id: &str, name: &str) -> Result<()> {
     let trimmed = name.trim();
-    let slug = allocate_unique_slug(tx, id, id)?;
+    let slug = allocate_unique_slug_with(tx, id, id, true)?;
     tx.execute(
         "INSERT INTO topics(id,slug,name,is_project,work_status,created_at,updated_at)
          VALUES(?1,?2,?3,1,'active',unixepoch(),unixepoch())",
@@ -766,6 +888,9 @@ fn insert_membership_tx(
     clock: i64,
 ) -> Result<TopicMembership> {
     validate_membership_input(input)?;
+    if fetch_topic(tx, input.topic_id)?.is_none() {
+        return Err(StateError::InvalidValue);
+    }
     if input.member_kind == TopicMemberKind::Source {
         crate::source_redaction::assert_source_not_redacted(tx, input.member_id)?;
     }
@@ -902,7 +1027,11 @@ impl StateStore {
         valid_cnf_slug(slug)?;
         let db = self.read_connection()?;
         let id: Option<String> = db
-            .query_row("SELECT id FROM topics WHERE slug=?1", [slug], |r| r.get(0))
+            .query_row(
+                "SELECT id FROM topics WHERE slug=?1 AND lifecycle='active'",
+                [slug],
+                |r| r.get(0),
+            )
             .optional()?;
         match id {
             Some(id) => fetch_topic(&db, &id),
@@ -927,7 +1056,8 @@ impl StateStore {
         let mut stmt = db.prepare(
             "SELECT id,slug,name,parent_topic_id,is_project,work_status,description,created_at,updated_at
              FROM topics
-             WHERE (?1 IS NULL OR parent_topic_id=?1)
+             WHERE lifecycle='active'
+               AND (?1 IS NULL OR parent_topic_id=?1)
                AND (?2=0 OR is_project=1)
              ORDER BY slug, id
              LIMIT ?3",
@@ -1153,12 +1283,15 @@ impl StateStore {
         }
         let db = self.read_connection()?;
         let mut stmt = db.prepare(
-            "SELECT id,topic_id,member_kind,member_id,role,asserted_by,epistemic_origin,
-                    evidence_source_ref,evidence_locator,confidence,status,superseded_by,
-                    valid_from_ms,valid_until_ms,recorded_at_ms
-             FROM topic_memberships
-             WHERE topic_id=?1 AND (?2=1 OR status='active')
-             ORDER BY recorded_at_ms, id",
+            "SELECT tm.id,tm.topic_id,tm.member_kind,tm.member_id,tm.role,tm.asserted_by,tm.epistemic_origin,
+                    tm.evidence_source_ref,tm.evidence_locator,tm.confidence,tm.status,tm.superseded_by,
+                    tm.valid_from_ms,tm.valid_until_ms,tm.recorded_at_ms
+             FROM topic_memberships tm
+             JOIN topics t ON t.id = tm.topic_id
+             WHERE tm.topic_id=?1
+               AND t.lifecycle='active'
+               AND ((?2=1 AND tm.status IN ('active','superseded','retracted')) OR tm.status='active')
+             ORDER BY tm.recorded_at_ms, tm.id",
         )?;
         let mapped = stmt.query_map(
             params![topic_id, i64::from(include_inactive)],
@@ -1193,12 +1326,15 @@ impl StateStore {
         }
         let db = self.read_connection()?;
         let mut stmt = db.prepare(
-            "SELECT id,topic_id,member_kind,member_id,role,asserted_by,epistemic_origin,
-                    evidence_source_ref,evidence_locator,confidence,status,superseded_by,
-                    valid_from_ms,valid_until_ms,recorded_at_ms
-             FROM topic_memberships
-             WHERE member_kind=?1 AND member_id=?2 AND (?3=1 OR status='active')
-             ORDER BY recorded_at_ms, id",
+            "SELECT tm.id,tm.topic_id,tm.member_kind,tm.member_id,tm.role,tm.asserted_by,tm.epistemic_origin,
+                    tm.evidence_source_ref,tm.evidence_locator,tm.confidence,tm.status,tm.superseded_by,
+                    tm.valid_from_ms,tm.valid_until_ms,tm.recorded_at_ms
+             FROM topic_memberships tm
+             JOIN topics t ON t.id = tm.topic_id
+             WHERE tm.member_kind=?1 AND tm.member_id=?2
+               AND t.lifecycle='active'
+               AND ((?3=1 AND tm.status IN ('active','superseded','retracted')) OR tm.status='active')
+             ORDER BY tm.recorded_at_ms, tm.id",
         )?;
         let mapped = stmt.query_map(
             params![member_kind.as_str(), member_id, i64::from(include_inactive),],

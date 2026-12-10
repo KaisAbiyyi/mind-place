@@ -337,14 +337,20 @@ fn write_tool_schemas_are_flat_and_listing_is_gated_on_local_eligibility() {
     for modern in [true, false] {
         for credential in [writer.credential(), legacy.credential()] {
             let tools = h.list_tools(credential, modern);
-            assert_eq!(tools.len(), 10);
+            assert_eq!(tools.len(), 11);
+            assert!(tools.contains(&"topic_propose".to_owned()));
             assert!(tools.contains(&"curation_submit".to_owned()));
             assert!(tools.contains(&"node_patch".to_owned()));
         }
         let tools = h.list_tools(tunnel.credential(), modern);
         assert_eq!(tools.len(), 8, "read-only catalog must be unchanged");
+        assert!(!tools.contains(&"topic_propose".to_owned()));
         assert!(!tools.contains(&"curation_submit".to_owned()));
     }
+    assert_eq!(
+        WriteToolName::parse("topic_propose"),
+        Some(WriteToolName::TopicPropose)
+    );
     assert_eq!(
         WriteToolName::parse("curation_submit"),
         Some(WriteToolName::CurationSubmit)
@@ -834,7 +840,7 @@ fn rows_added_or_revoked_mid_run_change_nothing_for_a_local_key() {
             reply["staged_ops_total"].clone(),
             reply["status"].clone(),
         ));
-        assert_eq!(h.list_tools(client.credential(), true).len(), 10);
+        assert_eq!(h.list_tools(client.credential(), true).len(), 11);
     }
     assert_eq!(accepted[0], accepted[1]);
     assert_eq!(accepted[0].0, json!(1));

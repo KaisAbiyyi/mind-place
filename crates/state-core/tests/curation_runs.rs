@@ -5,8 +5,9 @@
 use mind_place_state::{
     AssertionSource, ClientCapability as Cap, CnfRecord, CuratedNodeKind, CurationProfile,
     CurationRunStage, CurationWriteFence, EvidenceSpan, GenerationStatus, NewTopic,
-    NewTopicMembership, SourceDescriptor, SourceKey, StateError, StateStore, TopicMemberKind,
-    TopicMemberRole, MAX_OPEN_DRAFTS_PER_CLIENT, MAX_RUNS_PER_CLIENT,
+    NewTopicMembership, SourceDescriptor, SourceKey, StageTopicPackage, StateError, StateStore,
+    TopicMemberKind, TopicMemberRole, TopicPackageTarget, APPLICATION_ID,
+    MAX_OPEN_DRAFTS_PER_CLIENT, MAX_RUNS_PER_CLIENT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -678,4 +679,218 @@ fn disabling_revoking_or_withdrawing_read_fails_a_write_inside_its_transaction()
             .generation
             .is_none());
     }
+}
+
+#[test]
+fn staged_by_client_id_counts_packages_and_attributes_without_recomputing() {
+    let f = Fixture::new();
+    let half = MAX_OPEN_DRAFTS_PER_CLIENT / 2;
+    let mut drafts = Vec::new();
+    for i in 0..half {
+        drafts.push(open_draft(&f, &format!("run:v1:existing-{i}")));
+    }
+    for i in half..MAX_OPEN_DRAFTS_PER_CLIENT {
+        let gen_id = format!("gen:v1:pkg-{i}");
+        let pkg_topic = format!("topic:v1:pkg-{i}");
+        f.store
+            .stage_topic_package(&StageTopicPackage {
+                fence: CurationWriteFence {
+                    client_id: CLIENT,
+                    policy_revision: f.revision(),
+                    topic_id: &pkg_topic,
+                    local_principal: true,
+                },
+                generation_id: &gen_id,
+                run_id: &format!("run:v1:pkg-{i}"),
+                target: TopicPackageTarget::New {
+                    id: &pkg_topic,
+                    slug: &format!("pkg-{i}"),
+                    name: &format!("Package {i}"),
+                    parent_topic_id: None,
+                    description: None,
+                },
+                source_ids: std::slice::from_ref(&f.source),
+                profile: CurationProfile::Brief,
+                model_id: "worker",
+                plan_json: "{}",
+            })
+            .unwrap();
+        let issuer = f
+            .store
+            .curation_generation_staged_by(&gen_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(issuer.id, CLIENT);
+        drafts.push(gen_id);
+    }
+    assert!(f.store.curation_draft_cap_reached(CLIENT).unwrap());
+    let next_pkg = f.store.stage_topic_package(&StageTopicPackage {
+        fence: CurationWriteFence {
+            client_id: CLIENT,
+            policy_revision: f.revision(),
+            topic_id: "topic:v1:pkg-overflow",
+            local_principal: true,
+        },
+        generation_id: "gen:v1:pkg-overflow",
+        run_id: "run:v1:pkg-overflow",
+        target: TopicPackageTarget::New {
+            id: "topic:v1:pkg-overflow",
+            slug: "pkg-overflow",
+            name: "Package overflow",
+            parent_topic_id: None,
+            description: None,
+        },
+        source_ids: std::slice::from_ref(&f.source),
+        profile: CurationProfile::Brief,
+        model_id: "worker",
+        plan_json: "{}",
+    });
+    assert!(matches!(next_pkg, Err(StateError::CuratedLimit)));
+    assert!(matches!(
+        f.store
+            .register_curation_run(CLIENT, true, TOPIC, "run:v1:over", "{}"),
+        Err(StateError::CuratedLimit)
+    ));
+
+    // Rejecting one package frees one cap slot.
+    f.store.reject_generation(&drafts[half]).unwrap();
+    assert!(!f.store.curation_draft_cap_reached(CLIENT).unwrap());
+    assert!(f
+        .store
+        .register_curation_run(CLIENT, true, TOPIC, "run:v1:freed", "{}")
+        .unwrap());
+}
+
+#[test]
+fn pre_v11_staged_draft_with_null_owner_is_uncounted_unattributed_and_reviewable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("state.sqlite3");
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        for (ver, sql) in [
+            (1, include_str!("../src/schema_v1.sql")),
+            (2, include_str!("../src/schema_v2.sql")),
+            (3, include_str!("../src/schema_v3.sql")),
+            (4, include_str!("../src/schema_v4.sql")),
+            (5, include_str!("../src/schema_v5.sql")),
+            (6, include_str!("../src/schema_v6.sql")),
+            (7, include_str!("../src/schema_v7.sql")),
+            (8, include_str!("../src/schema_v8.sql")),
+            (9, include_str!("../src/schema_v9.sql")),
+            (10, include_str!("../src/schema_v10.sql")),
+        ] {
+            raw.execute_batch(sql).unwrap();
+            raw.execute(
+                "INSERT INTO schema_migrations(version,checksum) VALUES(?1,?2)",
+                rusqlite::params![ver, format!("{:x}", Sha256::digest(sql))],
+            )
+            .unwrap();
+        }
+        raw.pragma_update(None, "user_version", 10).unwrap();
+        raw.execute(
+            "INSERT INTO topics(id,slug,name,is_project,created_at,updated_at)
+             VALUES(?1,'alpha','Alpha',0,1,1)",
+            rusqlite::params![TOPIC],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO curation_generations(id,topic_id,run_id,profile,asserted_by,model_id,status,created_at_ms)
+             VALUES('gen:v1:pre-v11',?1,'run:v1:legacy','brief','model','worker','staged',10)",
+            rusqlite::params![TOPIC],
+        )
+        .unwrap();
+    }
+
+    let store = StateStore::open(&db_path).unwrap();
+    store
+        .issue_client(
+            CLIENT,
+            "Legacy Writer",
+            &hash_of("credential-1"),
+            &[Cap::Read],
+        )
+        .unwrap();
+    let src = store
+        .register_source(&SourceDescriptor {
+            provider: "chatgpt",
+            source_namespace: "mind-place-chatgpt-archive-v1",
+            source_kind: "conversation",
+            key: SourceKey::External("legacy-conv"),
+        })
+        .unwrap();
+    store
+        .append_staged_ops(
+            "gen:v1:pre-v11",
+            "shard:1",
+            &[upsert("alpha/entity/pre-v11", &src)],
+        )
+        .unwrap();
+    store
+        .add_topic_membership(&NewTopicMembership {
+            id: "tm:v1:legacy",
+            topic_id: TOPIC,
+            member_kind: TopicMemberKind::Source,
+            member_id: &src,
+            role: TopicMemberRole::Member,
+            asserted_by: AssertionSource::User,
+            epistemic_origin: "explicit",
+            evidence_source_ref: Some(&src),
+            evidence_locator: None,
+            confidence: None,
+        })
+        .unwrap();
+    // Pre-v11 draft has NULL staged_by_client_id -> no client attribution and excluded from cap.
+    assert!(store
+        .curation_generation_staged_by("gen:v1:pre-v11")
+        .unwrap()
+        .is_none());
+    assert!(!store.curation_draft_cap_reached(CLIENT).unwrap());
+    let reviews = store.staged_generation_reviews(16).unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].generation_id, "gen:v1:pre-v11");
+    assert_eq!(reviews[0].staged_by_display_name, None);
+    let detail = store.review_staged_generation("gen:v1:pre-v11").unwrap();
+    assert_eq!(detail.staged_by_display_name, None);
+    assert!(!detail.topic_is_new);
+    assert!(detail.package_members.is_empty());
+
+    // Client can still open the full 8 post-v11 drafts without pre-v11 counting against it.
+    let hash = hash_of("credential-1");
+    let revision = store
+        .authorize_client_curation(&hash, true)
+        .unwrap()
+        .unwrap()
+        .policy_revision;
+    for i in 0..MAX_OPEN_DRAFTS_PER_CLIENT {
+        let run = format!("run:v1:v11-{i}");
+        assert!(store
+            .register_curation_run(CLIENT, true, TOPIC, &run, "{}")
+            .unwrap());
+        let snap = store.staged_run_snapshot(CLIENT, &run).unwrap();
+        store
+            .stage_curation_run_ops(&CurationRunStage {
+                fence: CurationWriteFence {
+                    client_id: CLIENT,
+                    policy_revision: revision,
+                    topic_id: TOPIC,
+                    local_principal: true,
+                },
+                run_id: &run,
+                profile: CurationProfile::Brief,
+                model_id: "worker",
+                expected_prior_digest: &snap.digest,
+                ops_by_shard: &[(
+                    "shard:1".into(),
+                    vec![upsert(&format!("alpha/entity/v11-{i}"), &src)],
+                )],
+            })
+            .unwrap();
+    }
+    assert!(store.curation_draft_cap_reached(CLIENT).unwrap());
+
+    // Pre-v11 draft remains publishable (and therefore also rejectable) by the owner.
+    let receipt = store.publish_generation("gen:v1:pre-v11").unwrap();
+    assert_eq!(receipt.generation_id, "gen:v1:pre-v11");
 }

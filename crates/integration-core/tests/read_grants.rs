@@ -774,3 +774,120 @@ fn a_library_larger_than_the_grant_cap_is_readable_by_a_local_key() {
         .unwrap();
     assert_eq!(hit_sources(&reply.results[0].result).len(), 1);
 }
+
+/// Carry-over from WP05A Part A: a forgotten/redacted chat must be absent from
+/// `context_build` for an ordinary local read-all (`AllVisible`) client, both in
+/// broad retrieval and when filtered explicitly to its source id.
+#[cfg(feature = "vault-mcp")]
+#[test]
+fn local_read_all_client_excludes_forgotten_chat_from_context_build() {
+    use mind_place_index::vault_archive::VaultCaptureStore;
+    use mind_place_index::{QueryTerm, RetrievalRequest};
+    use mind_place_security::vault::CryptoVault;
+    use sha2::Digest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let security = SecurityGate::open(temp.path().join("security.json")).unwrap();
+    security
+        .initialize(b"synthetic-local-context-secret")
+        .unwrap();
+    let lease = security.require_unlocked().unwrap();
+    let (vault, _recovery, manifest) = CryptoVault::provision(&security, lease).unwrap();
+    let vault_root = temp.path().join("vault");
+    manifest.persist_new(&vault_root).unwrap();
+    let archive = VaultCaptureStore::open(&vault_root, vault, &security, lease).unwrap();
+    archive
+        .save(capture(
+            CONV_A,
+            "m-forgotten",
+            "cobalt harbour forgotten secret payload",
+        ))
+        .unwrap();
+    archive
+        .save(capture(
+            CONV_B,
+            "m-kept",
+            "cobalt harbour kept ordinary payload",
+        ))
+        .unwrap();
+    let state = archive.open_state_store().unwrap();
+    let index = archive.open_index_store().unwrap();
+    index
+        .sync_vault_with_check(&archive, &state, || Ok(()))
+        .unwrap();
+
+    let source_of = |needle: &str| {
+        index
+            .retrieve(&RetrievalRequest {
+                queries: vec![QueryTerm::Text(needle.into())],
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .hits[0]
+            .source_id
+            .clone()
+    };
+    let gone = source_of("forgotten");
+    let kept = source_of("kept");
+
+    let authority = ClientAuthority::new(&state, &security);
+    let local = authority.issue("Local reader", &[Cap::Read]).unwrap();
+    let admin = authority.issue("Owner admin", &[Cap::Admin]).unwrap();
+    let admin_hash = format!("{:x}", sha2::Sha256::digest(admin.credential().as_bytes()));
+    let core = IntegrationCore::new_vault(&archive, &index, &security);
+
+    let call_context = |mut args: Value| {
+        args["budget"] = json!({"max_latency_ms": 30000});
+        core.execute_client_batch(
+            &state,
+            Tier::Local,
+            local.credential(),
+            &Fixture::call(ToolName::ContextBuild, args),
+        )
+    };
+
+    // Before forgetting, the read-all local client sees both chats in context_build.
+    let before = call_context(json!({"queries": ["cobalt harbour"]})).unwrap();
+    let before_str = before.results[0].result.to_string();
+    assert!(before_str.contains(&gone) && before_str.contains(&kept));
+
+    state
+        .redact_source(&admin_hash, &gone, "Owner redaction")
+        .unwrap();
+
+    // After forgetting (even before rebuilding the index manually), broad context_build
+    // excludes the forgotten source and its message text while returning the kept chat.
+    let after = call_context(json!({"queries": ["cobalt harbour"]})).unwrap();
+    let after_str = after.results[0].result.to_string();
+    assert!(
+        !after_str.contains(&gone) && !after_str.contains("forgotten"),
+        "forgotten chat leaked into broad context_build: {after_str}"
+    );
+    assert!(
+        after_str.contains(&kept),
+        "kept chat missing after unrelated redaction: {after_str}"
+    );
+
+    // Filtered query naming the forgotten source matches an unknown source id (empty/denied equally).
+    let by_gone = call_context(json!({
+        "queries": ["cobalt harbour"],
+        "filters": {"source_ids": [gone]}
+    }));
+    let by_unknown = call_context(json!({
+        "queries": ["cobalt harbour"],
+        "filters": {"source_ids": ["source:v1:unknown-nonexistent"]}
+    }));
+    match (by_gone, by_unknown) {
+        (Ok(g), Ok(u)) => {
+            let gs = g.results[0].result.to_string();
+            let us = u.results[0].result.to_string();
+            assert!(!gs.contains("forgotten") && !us.contains("forgotten"));
+            assert_eq!(g.results[0].result["items"], u.results[0].result["items"]);
+        }
+        (Err(e1), Err(e2)) => {
+            assert_eq!(std::mem::discriminant(&e1), std::mem::discriminant(&e2));
+        }
+        other => panic!("forgotten vs unknown source filter differed: {other:?}"),
+    }
+}

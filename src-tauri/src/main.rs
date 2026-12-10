@@ -1874,6 +1874,7 @@ fn main() {
             constellation_commands::review_staged_generation,
             constellation_commands::publish_staged_generation,
             constellation_commands::reject_staged_generation,
+            constellation_commands::remove_package_member,
             import_commands::pick_import_source,
             import_commands::inspect_import_source,
             import_commands::start_import,

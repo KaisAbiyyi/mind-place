@@ -328,6 +328,7 @@ fn plan_shards_and_enforces_scope_boundary_and_flat_schemas() {
             max_msgs_per_shard: 2,
             max_chars_per_shard: 32_000,
             max_shards: 64,
+            proposal: None,
         },
         &mut || Ok(()),
         &mut |_: &str| Ok(true),
@@ -455,6 +456,7 @@ fn rejects_uncited_tampered_out_of_range_and_cross_shard_records() {
             max_msgs_per_shard: 1,
             max_chars_per_shard: 32_000,
             max_shards: 64,
+            proposal: None,
         },
         &mut || Ok(()),
         &mut |_: &str| Ok(true),
@@ -663,6 +665,7 @@ fn parallel_shards_converge_by_key_and_alias_and_detect_base_rev_conflicts() {
             max_msgs_per_shard: 1,
             max_chars_per_shard: 32_000,
             max_shards: 64,
+            proposal: None,
         },
         &mut || Ok(()),
         &mut |_: &str| Ok(true),
@@ -862,6 +865,7 @@ fn parallel_shards_converge_by_key_and_alias_and_detect_base_rev_conflicts() {
             max_msgs_per_shard: 2,
             max_chars_per_shard: 32_000,
             max_shards: 64,
+            proposal: None,
         },
         &mut || Ok(()),
         &mut |_: &str| Ok(true),
@@ -1037,6 +1041,7 @@ fn vault_redacted_source_is_excluded_from_plan_index_and_rejected_at_ingest() {
             max_msgs_per_shard: 1,
             max_chars_per_shard: 32_000,
             max_shards: 64,
+            proposal: None,
         },
         &mut || Ok(()),
         &mut mind_place_index::AuthorityVisibility(&state),
@@ -1195,6 +1200,7 @@ fn rejects_forged_plan_scope_mismatch_and_worker_auto_publish() {
             max_msgs_per_shard: 10,
             max_chars_per_shard: 32_000,
             max_shards: 64,
+            proposal: None,
         },
         &mut || Ok(()),
         &mut |_: &str| Ok(true),
@@ -1244,6 +1250,7 @@ fn rejects_forged_plan_scope_mismatch_and_worker_auto_publish() {
             max_msgs_per_shard: 10,
             max_chars_per_shard: 32_000,
             max_shards: 64,
+            proposal: None,
         },
         &mut || Ok(()),
         &mut |_: &str| Ok(true),
@@ -1314,6 +1321,7 @@ fn rejects_forged_plan_scope_mismatch_and_worker_auto_publish() {
             max_msgs_per_shard: 10,
             max_chars_per_shard: 32_000,
             max_shards: 64,
+            proposal: None,
         },
         &mut || Ok(()),
         &mut |_: &str| Ok(true),
@@ -1532,7 +1540,7 @@ fn hosted_tunnel_client_cannot_receive_a_curation_grant() {
     ));
     assert!(owner.curation_topics(&worker.client.id).unwrap().is_empty());
     for tools in listed_tools(&h, worker.credential()) {
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         assert!(tools.contains(&"curation_submit".to_owned()));
         assert!(tools.contains(&"node_patch".to_owned()));
     }
