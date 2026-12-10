@@ -29,3 +29,13 @@ jobs:
         run: rm .github/workflows/diag-web-hang.yml
       - name: Repeat test:web until it hangs
         run: bash scripts/diag/repro-web-hang.sh 10
+
+  finished:
+    name: Stress finished (fails on purpose to report the result)
+    needs: repro
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "stress result: ${{ needs.repro.result }}"
+          exit 1
