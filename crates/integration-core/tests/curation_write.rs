@@ -1037,6 +1037,24 @@ fn the_open_draft_cap_answers_413_until_the_owner_decides_a_draft() {
         .load_curation_run(&id, &other_run)
         .unwrap()
         .is_some());
+    // Publishing frees a slot as well.
+    assert_eq!(
+        h.rpc(
+            writer.credential(),
+            true,
+            "curation_submit",
+            json!({
+                "run_id": other_run,
+                "shard_id": other["shards"][0]["shard_id"],
+                "records": [h.upsert_line("alpha/entity/ninth", "Ninth", &h.s1)]
+            }),
+        )
+        .status,
+        200
+    );
+    assert!(h.state.curation_draft_cap_reached(&id).unwrap());
+    h.state.publish_generation(&eighth).unwrap();
+    assert!(!h.state.curation_draft_cap_reached(&id).unwrap());
 }
 
 /// Amendment A, invariant 2: the hosted tunnel arrives on the local listener
@@ -1118,6 +1136,15 @@ fn the_hosted_tunnel_stays_default_deny_and_planning_writes_no_state() {
                    "records": [h.upsert_line("alpha/entity/tunnel", "Tunnel", &h.s1)]}),
         );
         assert_eq!(refused.status, 403, "{:?}", refused.body);
+        let patch = h.rpc(
+            cred,
+            modern,
+            "node_patch",
+            json!({"run_id": plan["run_id"], "shard_id": plan["shards"][0]["shard_id"],
+                   "key": "alpha/entity/tunnel", "base_rev": 0, "title": "Tunnel",
+                   "evidence": [span(&h.s1, h.text_for(&h.s1), &h.text_for(&h.s1)[..10])]}),
+        );
+        assert_eq!(patch.status, 403, "{:?}", patch.body);
     }
     assert!(h.state.staged_generation_reviews(10).unwrap().is_empty());
 }
