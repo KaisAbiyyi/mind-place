@@ -33,8 +33,22 @@ interface RigOptions {
   counter?: boolean;
 }
 
-function rig(options: RigOptions = {}) {
+// jsdom drives focus fixup from a real setInterval. If a window is left open, that
+// tick can still be pending when a later test mocks the timers: jsdom then clears
+// it with the mocked clearInterval, the real interval survives, and the process
+// never exits. So every window is closed as soon as its test ends.
+const openWindows: JSDOM[] = [];
+function openDom(): JSDOM {
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { pretendToBeVisual: true });
+  openWindows.push(dom);
+  return dom;
+}
+test.afterEach(() => {
+  for (const dom of openWindows.splice(0)) dom.window.close();
+});
+
+function rig(options: RigOptions = {}) {
+  const dom = openDom();
   const doc = dom.window.document;
   Object.assign(globalThis, { document: doc, window: dom.window });
   let running = options.running ?? false;
@@ -353,7 +367,7 @@ test("Indonesian copy is complete for the remote section", async () => {
 });
 
 test("the local app list hides remote apps but keeps paging on the raw list", async () => {
-  const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { pretendToBeVisual: true });
+  const dom = openDom();
   const doc = dom.window.document;
   Object.assign(globalThis, { document: doc, window: dom.window });
   const invoke: Invoke = async <T>(command: string) => {
