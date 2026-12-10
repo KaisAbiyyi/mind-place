@@ -117,17 +117,24 @@ default deny.
 
 ### 3.2 How the scope is represented
 
-- The scope becomes a tagged value, for example `ReadScope::AllVisible { client_id, policy_revision }` or
-  `ReadScope::Sources { client_id, policy_revision, sources }`. It is chosen in `integration-core` from the tier and the
-  L1–L4 decision; **`authorize_client_read_scope` in state-core is not changed to return "all"**, because the cloud tier
-  (`execute_client_batch_hash`) and the local tier (`execute_client_batch`) share it, and a change there would open the
-  cloud tier.
+- The scope becomes a tagged value, `ReadScope::AllVisible { client_id }` or `ReadScope::Sources(sources)`. It is
+  chosen in `integration-core` from the tier and the L1–L4 decision; **`authorize_client_read_scope` in state-core is not
+  changed to return "all"**, because the cloud tier (`execute_client_batch_hash`) and the local tier
+  (`execute_client_batch`) share it, and a change there would open the cloud tier. The policy revision is not part of
+  the scope value; the live fences (§8.2) carry it beside the scope.
 - `AllVisible` is never materialized as a list of every source id (the per-client grant cap is 10 000 and the list
   would fail closed or grow without bound). Search and context run without a source allow-list, with redaction
   visibility still applied.
 - The plan `scope_digest` for `AllVisible` is a domain-separated constant plus the client id, so a plan issued under
-  one scope kind never authenticates under the other. New chats arriving do not invalidate a plan (its shards are
-  fixed); a policy-revision change still does.
+  one scope kind never authenticates under the other. For `Sources` it is a hash of the granted source ids, so a change
+  to that set changes the digest. Neither digest contains the policy revision: a policy-revision change does not by
+  itself invalidate an issued plan, and neither do new chats arriving (its shards are fixed).
+- What protects an issued plan instead: every submit authorizes the caller again (current credential, client enabled,
+  `read` active, eligible local principal), so after a revoke, disable, `read` withdrawal or rotation the old credential
+  cannot submit. Within a submit, the policy revision read at its start is checked again before each line and inside the
+  writer transaction (§8.2), so a change that lands before the write stages nothing. What is staged is a draft that
+  only the owner can publish. The plan stays with the client, not the credential: after a rotation, a re-enable or a
+  restored `read`, the same client can submit it.
 
 ### 3.3 Concealment of forgotten and redacted sources (sharpened, not weakened)
 
