@@ -21,7 +21,7 @@ They stage `asserted_by=model` ops into one **staged** generation. They can neve
 
 ## 2. Authority model
 
-> **Superseded in part (PROPOSED, 2026-12-09, revised 2026-12-10).** Owner decision Y replaces the per-topic
+> **Superseded in part (ACCEPTED by the owner 2026-12-10; written 2026-12-09).** Owner decision Y replaces the per-topic
 > `curate_topic:<topic_id>` grant below with "local transport tier + `read` capability, excluding cloud registrations
 > and the hosted-tunnel client", and decision Z makes such a client's read scope every non-redacted chat instead of its
 > per-source grants; decision T adds agent-proposed topics and chats, staged with the draft (`topic_propose`,
@@ -73,5 +73,5 @@ Error mapping (`mcp.rs`): `AccessDenied`/`Locked` 403 "Write not permitted"; bad
 3. **No hourly rate limit.** Per-run caps and the request envelope bound a single run; a time-based limit needs a policy decision.
 4. **Shard-limit edge.** A generation holds at most 64 shards (`MAX_SHARDS_PER_GENERATION`). A maximum-size plan (64 shards) that also uses the `reconcile` shard would need a 65th, and the append is refused with a limit error (`413`) instead of being truncated. Untested at that size.
 5. **`model_id` is per generation** (the first submit's `model`); later calls with a different `model` are accepted but do not rewrite it.
-6. **Owner grant surface.** The grant/revoke API exists on `ClientAuthority`; there is **no UI** for it. Per the gap protocol this is `BLOCKED-DESIGN`: the guide shows no curation-grant control, so none was improvised. Until the owner decides a placement, grants are issued through the API only. **Resolved by owner decision Y (2026-12-09, PROPOSED as MP-7MCP-01 Amendment A):** no grant and no UI toggle; the grant becomes inert once the amendment is implemented (MP-R1-WP05A).
+6. **Owner grant surface.** The grant/revoke API exists on `ClientAuthority`; there is **no UI** for it. Per the gap protocol this is `BLOCKED-DESIGN`: the guide shows no curation-grant control, so none was improvised. Until the owner decides a placement, grants are issued through the API only. **Resolved by owner decision Y (2026-12-09, MP-7MCP-01 Amendment A, ACCEPTED 2026-12-10):** no grant and no UI toggle; the grant becomes inert once the amendment is implemented (MP-R1-WP05A).
 7. **Real-client `L` gate: `NOT_RUN`.** No real Claude Code / second client was run. Only synthetic fixtures exercised `mcp::dispatch`.

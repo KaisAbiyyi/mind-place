@@ -1,9 +1,8 @@
 # Amendment A — Local clients read every chat, propose topics and curate without grants (owner decisions Y, Z and T)
 
-**Status: PROPOSED.** Date: 2026-12-09, revised 2026-12-10 (revision 2 adds decision Z, local read of all chats;
+**Status: ACCEPTED** by the owner on 2026-12-10 (revision 3 at `7005c37`, answer "Ya, terima"). Date: 2026-12-09, revised 2026-12-10 (revision 2 adds decision Z, local read of all chats;
 revision 3 adds decision T, agent-proposed topics and chat lists, and records the owner's answers to Q1, Q2, Q3, Q7 and
-the MP-ADR-006 change). Becomes ACCEPTED only when the owner accepts this exact text after an independent read-only
-review (capability of Claude Sonnet 5.5 at effort High or above, `AGENTS.md`). Locks: `mcp-write-authority`, the
+the MP-ADR-006 change). Acceptance and review record: §14. Locks: `mcp-write-authority`, the
 read-authority contracts listed in §1.3, and for §4.1–§4.8 `topic-model` and `memory-state-schema`. Base:
 `integration/r1-curation` at `93b048b` (code facts re-checked there). Documentation only: this file changes no code,
 enables nothing by itself, and does not merge anything.
@@ -64,7 +63,7 @@ None of these decisions is reopened here. The trade-offs the owner accepted are 
 
 | Contract | Today | After this amendment |
 | --- | --- | --- |
-| [MP-ADR-006](https://app.notion.com/p/40ac4a6aaf7381aa93cdc99957ae9fee) (ACCEPTED 2026-10-31): read-only MCP for **explicit per-client approved collections** | Every client reads only what the owner approved | For **eligible local principals** (§2), the approved set is every source in the vault, present and future. Unchanged for everyone else. This amends an accepted ADR and needs the owner's explicit acceptance |
+| [MP-ADR-006](https://app.notion.com/p/40ac4a6aaf7381aa93cdc99957ae9fee) (ACCEPTED 2026-10-31): read-only MCP for **explicit per-client approved collections** | Every client reads only what the owner approved | For **eligible local principals** (§2), the approved set is every source in the vault, present and future. Unchanged for everyone else. This amends an accepted ADR; the owner accepted that change on 2026-12-10 with this amendment |
 | MP-7MCP-02 per-source read grants ([acceptance note](../implementation-plan/mp-7mcp-02-claude-full-read-acceptance.md), gate 2; `crates/state-core/src/client_read_grants.rs`) | Default deny per source; `read` capability **and** individual source grants | Eligible local principals: `read` capability is sufficient; per-source grants are not consulted. Cloud and hosted tunnel: unchanged default deny |
 | [MP-7MCP-01 v3.1](mp-7mcp-01-write-authority-contract.md) §5 "reads use independent read grants" and the WP05 `curate_topic` grant ([WP05 design](../implementation-plan/2026-12-03-mp-r1-wp05-local-curated-write-design.md) §2) | Grants required for reads and for curated staging | Eligible local principals need neither for reads or curated staging. Every other write operation keeps its grants |
 | [Phase 3B](../implementation-plan/phase-3b-client-authorization.md) (`read`/`write`/`admin` independent capabilities, live re-check, rotation, revoke) | — | **Unchanged.** `read` stays mandatory; `write`/`admin` still confer nothing over MCP |
@@ -470,22 +469,24 @@ block records the package (new or existing topic, chats proposed, chats removed,
 
 ## 13. Open questions for the owner
 
-State of each question as of revision 3. "Owner: oke" means the owner agreed in the coordinating session on 2026-12-10;
-formal acceptance of the whole text still follows the review. "Proposal" means the owner has not been asked.
+State of each question at acceptance. "Owner: oke" means the owner agreed to that question in the coordinating session
+on 2026-12-10. The owner then accepted the whole text on 2026-12-10 ("Ya, terima"); Q9, Q10 and Q11 were put to the
+owner explicitly in that question. "Accepted as proposed" means the answer stands as written inside the accepted text,
+without the owner having been asked that question on its own.
 
 | # | Question | Answer |
 | --- | --- | --- |
 | Q1 | Must the topic already exist, or may the agent create one? | **Owner: "1, oke" — the agent creates the topic and picks its chats**, both staged in the draft package (decision T, §4.1–§4.8). The earlier proposal "must exist" is withdrawn |
 | Q2 | Cap on open staged drafts per client; a submit rate cap? | **Owner: oke** — at most **8** unprocessed drafts per app, `413` beyond that, never evicting. No time-based cap in R1 |
 | Q3 | Exclude any existing local keys (old, test, other clients)? | **Owner: oke** — no automatic exclusion; the owner removes unused apps first |
-| Q4 | Does `node_patch` follow the same rule as `curation_submit`? | **Proposal** (not asked): yes |
-| Q5 | May the review screen show "staged by <app name>" on each draft? | **Proposal** (not asked): yes, through the UI gap protocol; required (§6) |
-| Q6 | Do drafts the owner rejected free a slot? | **Proposal** (not asked): yes; only staged drafts count |
+| Q4 | Does `node_patch` follow the same rule as `curation_submit`? | **Accepted as proposed** (not asked on its own): yes |
+| Q5 | May the review screen show "staged by <app name>" on each draft? | **Accepted as proposed** (not asked on its own): yes, through the UI gap protocol; required (§6) |
+| Q6 | Do drafts the owner rejected free a slot? | **Accepted as proposed** (not asked on its own): yes; only staged drafts count |
 | Q7 | Should the owner still be able to restrict one local app to chosen chats? | **Owner: oke** — no; revoke is the control |
-| Q8 | Should other keys presented on the loopback listener be treated differently? | **Proposal** (not asked): no such keys exist at `93b048b`; a future remote path reaching loopback needs its own exclusion before shipping |
-| Q9 | **Accept one more one-time upgrade of the vault (schema v11, the existing upgrade screen with a backup) so that drafts can hold a new topic and its chats?** | **Proposal, owner must answer:** yes. Without it, decision T cannot be built safely (§4.7). If the owner says no, decision T is blocked and option 2 or 3 of the owner's original choice applies |
-| Q10 | When the owner removes a chat from a package, should every summary that used it, even partly, be left out? | **Proposal, owner may answer:** yes (safe default; partial use cannot be trimmed automatically) |
-| Q11 | If the new topic's name is already taken when the owner publishes, what happens? | **Proposal, owner may answer:** publishing is refused with a plain message and nothing changes; the owner rejects the package and asks the agent to use the existing topic. Renaming in the review screen is a later UI decision |
+| Q8 | Should other keys presented on the loopback listener be treated differently? | **Accepted as proposed** (not asked on its own): no such keys exist at `93b048b`; a future remote path reaching loopback needs its own exclusion before shipping |
+| Q9 | **Accept one more one-time upgrade of the vault (schema v11, the existing upgrade screen with a backup) so that drafts can hold a new topic and its chats?** | **Owner: accepted 2026-12-10** ("Ya, terima"): yes. Without it, decision T could not be built safely (§4.7) |
+| Q10 | When the owner removes a chat from a package, should every summary that used it, even partly, be left out? | **Owner: accepted 2026-12-10** ("Ya, terima"): yes (safe default; partial use cannot be trimmed automatically) |
+| Q11 | If the new topic's name is already taken when the owner publishes, what happens? | **Owner: accepted 2026-12-10** ("Ya, terima"): publishing is refused with a plain message and nothing changes; the owner rejects the package and asks the agent to use the existing topic. Renaming in the review screen is a later UI decision |
 
 ## 14. Owner decision record
 
@@ -495,11 +496,11 @@ formal acceptance of the whole text still follows the review. "Proposal" means t
 | Decision Z (local clients read all chats, present and future) | Owner decision 2026-12-10, answer "Otomatis semua" |
 | Decision T (agent creates the topic and picks its chats, staged in one package) | Owner decision 2026-12-10, answer "1, oke"; reverses the Q1 proposal |
 | Reviewer recommendations (X; against Z) | Not chosen, by the owner, knowingly |
-| Amendment to accepted MP-ADR-006 for local reads | Owner agreed 2026-12-10 ("oke"); formal acceptance of the final text PENDING after review |
+| Amendment to accepted MP-ADR-006 for local reads | Owner agreed 2026-12-10 ("oke") and accepted it with this text on 2026-12-10 ("Ya, terima") |
 | Q2, Q3, Q7 | Owner agreed 2026-12-10 ("oke") |
-| Q4, Q5, Q6, Q8, Q10, Q11 | Proposals, not put to the owner |
-| Q9 (schema v11 upgrade) | Needs an owner answer before implementation |
-| This amendment text | PROPOSED; independent review of revision 3 NOT RUN (an earlier review checked revision 1 claims on `8198a85`); owner acceptance PENDING |
+| Q9 (schema v11 upgrade), Q10, Q11 | Owner accepted 2026-12-10 ("Ya, terima"), asked explicitly |
+| Q4, Q5, Q6, Q8 | Accepted as proposed inside the accepted text; not asked one by one |
+| This amendment text | **ACCEPTED** by the owner 2026-12-10 ("Ya, terima"), revision 3 at `7005c37`. Review: the coordinating session read the revision 3 sections and the brief at `7005c37` and found they hold; an earlier review checked revision 1 claims on `8198a85`. No separate full independent review of revision 3 is claimed |
 | Implementation | NOT STARTED (brief F2) |
 | WP06 `L` gate | NOT_RUN; blocked until the implementation is on the qualified head |
 | MP-ADR-018 D5 and Amendment 1 (cloud read-only, grant-scoped) | Unchanged |

@@ -1,10 +1,10 @@
 # MP-R1-WP05A — Implementation brief: local read of all chats, agent-proposed topics and curation without grants
 
-Status: **brief for a follow-up code task; not started.** It implements
-[Amendment A](../security/mp-7mcp-01-amendment-local-curation-without-grant.md) (PROPOSED, revision 3: decisions Y, Z and
-T). It is separate from the amendment on purpose: the amendment is the rule, this is how to build it. **Do not start
-coding until the owner has accepted Amendment A** and answered Q9 (schema v11 upgrade); Q4–Q6, Q8, Q10 and Q11 may stand as proposed. If an answer
-differs from the proposed one, change this brief first.
+Status: **brief for a follow-up code task; ready to claim, not started.** It implements
+[Amendment A](../security/mp-7mcp-01-amendment-local-curation-without-grant.md) (ACCEPTED by the owner 2026-12-10, revision 3: decisions
+Y, Z and T). It is separate from the amendment on purpose: the amendment is the rule, this is how to build it. The owner accepted
+Amendment A on 2026-12-10, including Q9 (schema v11 upgrade), Q10 and Q11; Q4–Q6 and Q8 stand as proposed. If the
+owner later changes an answer, change this brief first.
 
 Written by a planner-class model (Claude Opus 5.5), 2026-12-09, revised 2026-12-10 (twice).
 
@@ -21,7 +21,7 @@ in the real app until agents can propose a topic and its chats (Part D).
 | Base | `integration/r1-curation` at its tip when claimed (`93b048b` or later); Draft PR into it, never Ready, no 100K, implementor never merges (work-packages §7) |
 | Locks | Part A: `mcp-write-local`, `mcp-write-authority` (independent review required, `AGENTS.md` risk-tiered review). Part D: `topic-model`, `memory-state-schema` (schema v11). Part B: `ui-memory` (review screen) and the Connections UI owner of `src/ui2/connections/` |
 | Gates | **C** (synthetic tests), **IR** (independent read-only review on the exact head), then the WP06 **L** run |
-| Prerequisites | Amendment A ACCEPTED by the owner, including Q9; WP05, WP08 step 0 and WP03-F1 (consented upgrade screen) integrated (they are, at `93b048b`) |
+| Prerequisites | Amendment A ACCEPTED by the owner, including Q9 (done 2026-12-10); WP05, WP08 step 0 and WP03-F1 (consented upgrade screen) integrated (they are, at `93b048b`) |
 | Unblocks | `MP-R1-WP06` `L` gate |
 | Out of scope | Cloud tier behaviour (unchanged); a tier of its own for the hosted tunnel (F1);  MAIN-PLAN, MP-7MCP-02 note and parity-matrix edits (F3, F4) |
 

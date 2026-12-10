@@ -7,7 +7,7 @@ archive outside the run you start. Until the owner reports a result, the `L` gat
 > chats automatically (decision Z, 2026-12-10), may stage drafts **without** a per-topic grant and without any switch
 > in the app (decision Y, 2026-12-09), and **creates the topic and picks its chats itself**, all kept as one draft until
 > you publish (decision T, 2026-12-10) ([Amendment A](../../security/mp-7mcp-01-amendment-local-curation-without-grant.md),
-> PROPOSED). Today no topic in a real vault has any chats in it, so a run finds nothing to curate. Until the follow-up
+> ACCEPTED 2026-12-10). Today no topic in a real vault has any chats in it, so a run finds nothing to curate. Until the follow-up
 > code ([MP-R1-WP05A](../../implementation-plan/2026-12-09-mp-r1-wp05a-local-curation-without-grant-brief.md), including
 > the vault upgrade to v11) is on the PR head you qualify, you report `BLOCKED`.
 > Do not work around this by editing the store, by issuing a grant through the API, or by building a one-off tool.
