@@ -1,15 +1,17 @@
-# Amendment A — Local clients read every chat and curate without a per-topic grant (owner decisions Y and Z)
+# Amendment A — Local clients read every chat, propose topics and curate without grants (owner decisions Y, Z and T)
 
-**Status: PROPOSED.** Date: 2026-12-09, revised 2026-12-10 (revision 2 adds decision Z, local read of all chats).
-Becomes ACCEPTED only when the owner accepts this exact text after an independent read-only review (capability of
-Claude Sonnet 5.5 at effort High or above, `AGENTS.md`). Locks: `mcp-write-authority` and, for the read part, the
-read-authority contracts listed in §1.3. Base: `integration/r1-curation` at `12357aa`. Documentation only: this file
-changes no code, enables nothing by itself, and does not merge anything.
+**Status: PROPOSED.** Date: 2026-12-09, revised 2026-12-10 (revision 2 adds decision Z, local read of all chats;
+revision 3 adds decision T, agent-proposed topics and chat lists, and records the owner's answers to Q1, Q2, Q3, Q7 and
+the MP-ADR-006 change). Becomes ACCEPTED only when the owner accepts this exact text after an independent read-only
+review (capability of Claude Sonnet 5.5 at effort High or above, `AGENTS.md`). Locks: `mcp-write-authority`, the
+read-authority contracts listed in §1.3, and for §4.1–§4.8 `topic-model` and `memory-state-schema`. Base:
+`integration/r1-curation` at `93b048b` (code facts re-checked there). Documentation only: this file changes no code,
+enables nothing by itself, and does not merge anything.
 
 **Authorship (planner-class rule).** Written by a planner-class model (Claude Opus 5.5) at the request of the session
 that coordinates `MP-R1-WP05`/`WP06`. The same session first ran on Claude Sonnet 5.5, stopped under the role rule
-without writing anything, and continued only after the owner switched it to Opus 5.5. Revision 2 is by the same
-planner-class model.
+without writing anything, and continued only after the owner switched it to Opus 5.5. Revisions 2 and 3 are by the
+same planner-class model.
 
 ## 1. Owner decisions being recorded
 
@@ -29,7 +31,34 @@ to let local clients read all chats automatically, which the coordinating sessio
 answered exactly: **"Otomatis semua"** (automatically all). The reviewer had recommended against it; the owner chose it
 knowingly. Consequence intended by the owner: "curate topic A" needs no allow step in the app.
 
-Neither decision is reopened here. The trade-offs the owner accepted are stated in §6 so that they stay visible.
+### 1.2a Decision T (2026-12-10): the agent creates the topic and picks its chats
+
+The coordinating session gave the owner three options (in Indonesian): (1) the agent creates the topic and picks its
+chats, both staged with the draft until the owner publishes; (2) the owner does both in the app; (3) ship without agent
+curation. The owner answered exactly: **"1, oke"**. What the owner was told option 1 means: "curate topic tax" gives
+**one draft package** holding the topic, the list of chats used and the summaries; the owner checks it, can remove a
+wrongly included chat, then publishes; nothing is official before that. This **reverses the proposed answer to Q1**
+("topic must exist").
+
+Why it was needed, verified by this planner on `93b048b`:
+
+- `StateStore::create_topic` has **no production caller**; its only non-test-file use is inside a `#[test]` in
+  `crates/index-core/src/vault_archive.rs`.
+- `StateStore::add_topic_membership` has **no caller outside tests**.
+- The v10 backfill (`crates/state-core/src/topics.rs`) creates one topic per legacy project and **no memberships**.
+- `build_curation_plan` takes its candidate chats only from topic coverage, which reads
+  `topic_memberships WHERE member_kind='source' AND status='active'` (`load_active_visible_topic_sources` in
+  `crates/state-core/src/curation_coverage.rs`).
+
+So in the real app no topic has member chats, `curation_plan` finds nothing to curate, and curation cannot run at all.
+Decision Y alone does not change that; decision T does.
+
+The same message recorded the owner's "oke" to four proposals of revision 2: **Q2** (at most 8 unprocessed drafts per
+app), **Q3** (no automatic exclusion of old or test keys; the owner removes unused apps first), **Q7** (no per-app
+restriction to chosen chats; revoke is the control) and the **MP-ADR-006 read-rule change for local apps** (§1.3). Q4,
+Q5, Q6 and Q8 were **not** put to the owner and stay proposals.
+
+None of these decisions is reopened here. The trade-offs the owner accepted are stated in §6 so that they stay visible.
 
 ### 1.3 What this amends, and what it does not
 
@@ -40,7 +69,8 @@ Neither decision is reopened here. The trade-offs the owner accepted are stated 
 | [MP-7MCP-01 v3.1](mp-7mcp-01-write-authority-contract.md) §5 "reads use independent read grants" and the WP05 `curate_topic` grant ([WP05 design](../implementation-plan/2026-12-03-mp-r1-wp05-local-curated-write-design.md) §2) | Grants required for reads and for curated staging | Eligible local principals need neither for reads or curated staging. Every other write operation keeps its grants |
 | [Phase 3B](../implementation-plan/phase-3b-client-authorization.md) (`read`/`write`/`admin` independent capabilities, live re-check, rotation, revoke) | — | **Unchanged.** `read` stays mandatory; `write`/`admin` still confer nothing over MCP |
 | [MP-ADR-018](mp-adr-018-remote-gateway-cloud-tier.md) D5, T12 and [Amendment 1](mp-adr-018-amendment-1-cloud-three-layers.md) (cloud tier read-only, grant-scoped raw reads, Secret-Shield) | — | **Unchanged.** The cloud tier stays default deny per chat and never writes |
-| MP-9C redaction/forget authority | — | **Unchanged**, with one sharpened requirement for the read-all scope (§3.3) |
+| MP-9C redaction/forget authority | — | **Unchanged**, with one sharpened requirement for the read-all scope (§3.3); forgotten chats are refused in packages and re-checked at publish (§4.2, §4.5) |
+| [MP-R1-WP03 topic model](../implementation-plan/2026-11-27-mp-r1-wp03-topic-curated-store-design.md) and schema v10 | Topics and memberships are created only by trusted code; every topic row is visible; memberships are `active`/`superseded`/`retracted` | Agents may **propose** a topic and its chats as staged rows inside a draft package; only the owner's publish makes them active. Requires schema v11 (§4.7) |
 
 ## 2. Who is an eligible local principal
 
@@ -67,7 +97,7 @@ Consequences the owner should see plainly:
 ### 2.1 Why L1 alone is not enough: the hosted tunnel enters as `Tier::Local`
 
 The contract says "anything arriving through the tunnel is cloud by construction" (MP-7MCP-01 §2). In the code at
-`12357aa` the OpenAI Secure MCP Tunnel helper (`src-tauri/src/hosted_tunnel.rs`, `MCP_ORIGIN =
+`12357aa` (unchanged at `93b048b`) the OpenAI Secure MCP Tunnel helper (`src-tauri/src/hosted_tunnel.rs`, `MCP_ORIGIN =
 http://127.0.0.1:43731/mcp`) forwards hosted ChatGPT traffic **to the loopback listener**, which dispatches it as
 `Tier::Local` with the reserved ephemeral read-only credential. Today that credential reads only the sources granted to
 it and can never hold a curation grant. With decisions Y and Z, it would satisfy L1–L3; only L4 keeps it on per-source
@@ -134,16 +164,133 @@ what local apps can read, so it is a release blocker for any build that contains
 
 ## 4. Staging rule (decision Y)
 
-An eligible local principal may list and call `curation_submit` and `node_patch`, and its `curation_plan` results are
-registered as runs, for any **existing** topic (Q1). Every cited evidence span must lie inside its read scope, which
-after decision Z is every non-redacted source. The `curate_topic:<topic_id>` grant is no longer required or consulted;
-nothing replaces it.
+An eligible local principal may list and call `topic_propose` (§4.2), `curation_submit` and `node_patch`, and its
+`curation_plan` results are registered as runs, for an existing topic or for a topic it proposes (decision T). Every
+chat it puts in a draft and every cited evidence span must lie inside its read scope, which after decision Z is every
+non-redacted source. The `curate_topic:<topic_id>` grant is no longer required or consulted; nothing replaces it.
 
 Mind Place **cannot see the owner's prompt** and does not check that the topic is the one the owner named. The
-authority is "any existing topic". The owner's protection is the review in §5 and the kill switch in §7.
+authority is "any existing topic, or a new one, as a staged draft". The owner's protection is the review in §4.6 and
+§5 and the kill switch in §7.
 
-The waiver covers exactly these three actions. It does not waive any grant for other MP-7MCP-01 operations
+The waiver covers exactly these four actions. It does not waive any grant for other MP-7MCP-01 operations
 (`create_import`, `append`, `update`, `move`, `delete`, bulk staging under §6 of the contract, cloud quarantine writes).
+
+### 4.1 One draft package (decision T)
+
+A **draft package** is one staged generation together with, when the agent proposed them:
+
+- a **staged topic** (a new topic: name, slug, optional description and optional parent), or a reference to an existing
+  topic;
+- **staged memberships**: the chats the agent picked for the topic;
+- the staged curated records (`curation_submit`, `node_patch`) built from those chats.
+
+The package is created, bounded, reviewed, published and rejected **as one unit**. It belongs to the client that
+created it (run binding and per-generation owner record, §6 Y2) and counts once toward that client's cap of 8 open
+drafts (Q2, owner "oke").
+
+### 4.2 How an agent finds chats and proposes the package
+
+1. The agent finds candidate chats with the existing read tools (`memory_search`, `memory_fetch`, `context_build`),
+   which after decision Z see every non-redacted chat.
+2. It calls one new write tool, **`topic_propose`**, with either an existing topic id or a new topic (name, slug,
+   optional description, optional existing parent topic), the list of chat (source) ids it picked (bounded, proposed at
+   most 512), and an optional model name. A flat JSON schema like the other write tools, annotated
+   `readOnlyHint:false`, `destructiveHint:false`.
+3. In one immediate transaction the server checks eligibility (§2), the open-draft cap, that every chat id is a known,
+   non-redacted source (an unknown or redacted id is refused with the same generic message, so existence is not
+   disclosed), that a new slug is well formed and not taken by an **active** topic, and that a named parent is an active
+   topic. It then creates the staged generation, the staged topic (if new), the staged memberships and the
+   per-generation owner record, and returns a **curation plan** for that package (the same shape `curation_plan`
+   returns, registered as a run for the caller).
+4. The agent then runs workers and calls `curation_submit` and `node_patch` against that run exactly as in WP05.
+
+`curation_plan` also gains an optional `proposal` argument (the run id `topic_propose` returned), so an agent can re-plan
+the same package. For an existing topic **without** a proposal it behaves as today (active memberships only). Topic and
+chat list of a package are **immutable** once created: to change them the agent proposes a new package and the owner
+rejects the old one. This keeps the plan digest bound to one chat list.
+
+Candidates of a package plan are the topic's **active** memberships plus **this package's** staged memberships, never
+another package's.
+
+### 4.3 Visibility before publish
+
+Staged topics and staged memberships are **invisible to every reader** until the owner publishes: local and cloud MCP
+reads (`topic_index`, `curated_topics`, `curated_node`, `curated_edges`, search filters), the Constellation and every
+topic list in the app, other clients' plans and packages, and topic coverage. The only exceptions are the issuing
+client's own plan for that package and the owner's review screen. A staged topic's slug does not block other
+proposals; a slug collision is settled at publish (§4.5).
+
+### 4.4 Provenance
+
+Staged topics and memberships are **derived assertions** (product invariants): `asserted_by=model`, membership
+`epistemic_origin='inferred'`, `evidence_source_ref` = the chat itself, the generation's `model_id`, and the issuing
+client through the per-generation owner record. A staged topic records the generation that proposed it. Nothing the
+agent proposes is ever stored as `asserted_by=user`, and publish does not rewrite provenance: the owner's act is
+recorded as the publish, not as authorship.
+
+### 4.5 Publish, reject and removing a chat
+
+- **Remove a chat (owner, review screen).** The owner can remove any staged membership from a package. A removed chat
+  is not published, and every staged record whose evidence cites that chat (even partly) is **withheld** from publish;
+  the review screen shows how many were withheld (Q10).
+- **Publish (owner only, in the app).** One transaction makes the staged topic active (if new), turns the remaining
+  staged memberships into active memberships, and publishes the generation as today. It re-checks, inside the
+  transaction, that no included chat or evidence was forgotten or redacted since staging (such items are withheld, as
+  today for records), that the slug is still free among active topics, and that a named parent is still active. A slug
+  collision refuses the publish with a plain message and changes nothing (Q11).
+- **Reject (owner only).** Discards the whole package: the generation is rejected as today, and its staged topic and
+  memberships become discarded rows that no reader ever sees. History is kept; nothing is hard-deleted.
+- **Forget/redact after publish** behaves as today (MP-9C conceals memberships, nodes and edges that cite the chat).
+
+### 4.6 What the owner sees at review (UI gap)
+
+The review screen (WP07) shows for each package, in human words: which app made it and when (§6 Y1 (d)); the topic,
+marked **new** or **existing**; the list of chats used, each with a remove control; how many summaries would be withheld
+by the removals; then publish or reject. It is built through the UI gap protocol in `AGENTS.md` (existing patterns,
+tokens only, EN and ID copy together, design gap ledger). If no catalog pattern fits, that part is `BLOCKED-DESIGN`
+and the owner is asked; the implementation is not accepted without it (§6, attribution and package review are
+required).
+
+### 4.7 Schema change: v10 to v11
+
+The current schema cannot hold a staged topic or a staged membership:
+
+- `curation_generations.topic_id` references `topics(id)`, so a package for a new topic needs a `topics` row, and every
+  `topics` row is visible to every reader today (the table has no lifecycle column);
+- `topic_memberships.status` is `CHECK(status IN ('active','superseded','retracted'))`, and SQLite cannot widen a
+  `CHECK` without rebuilding the table;
+- `idx_topics_slug` is unique over all topics, so a staged slug would block the owner and other packages.
+
+A **schema bump to v11 is therefore required**. Minimum content (the brief has the detail):
+
+- `topics`: a lifecycle (`staged`, `active`, `discarded`; existing rows `active`), the proposing generation and
+  `asserted_by` for staged topics; slug uniqueness only among `active` topics;
+- `topic_memberships`: rebuilt with `status` also allowing `staged` and `discarded`, and the staging generation id;
+- every reader filters to `active` in SQL, so a missed application-level filter cannot leak a staged row.
+
+A design without a bump was considered and **rejected**: keeping staged topics as ordinary `topics` rows hidden by a list
+kept in `settings` would need every topic read path in Rust and the UI to remember the filter, and one miss would show
+model-authored, unreviewed topic names to every reader, including the cloud tier.
+
+What the bump means for the owner:
+
+- **Upgrade screen.** Opening a v10 (or v9) vault with a v11 app shows the existing consented upgrade
+  ([MP-R1-WP03-F1](../implementation-plan/2026-12-01-mp-r1-wp03-f1-migration-and-forget-impact-design.md)): re-enter
+  the unlock secret, choose a backup destination outside the vault, then upgrade. A v9 vault goes to v11 in one
+  upgrade. Vaults already at v10 (for example the owner's test vaults on integration builds) see the screen once more.
+  If v11 lands before the R1 candidate, release users meet one upgrade, not two.
+- **Backup.** The upgrade writes an encrypted copy of the state database only, as today. A vault backup taken before the
+  upgrade restores into a v11 app and asks for the upgrade again; a v11 backup restored into an older app is refused as
+  a future version, as today.
+- **Upgrade safety tests** (v9 to v11, v10 to v11, rebuild of the membership table with existing rows, plaintext legacy
+  path) are required; see the brief.
+
+### 4.8 Who can never do any of this
+
+The cloud tier and the hosted tunnel: `topic_propose` is a write tool, so it is refused on `Tier::Cloud` before any
+authority lookup (MP-ADR-018 D5, T12), and the hosted tunnel fails L4. Neither can see staged topics or memberships
+(§4.3). A key without `read`, a disabled or revoked client, or a locked vault can do none of it.
 
 ## 5. What stays exactly as it is
 
@@ -167,18 +314,25 @@ MP-7MCP-01 §8 stays in force.
 
 | # | Threat | What changes | Mitigation | Proof |
 | --- | --- | --- | --- | --- |
-| Z1 | **Any enabled local key with `read` reads the whole archive**, including old keys, test and conformance keys, and keys of clients the owner no longer uses; and every chat saved later | Before Z, a key read only chosen chats, and a fresh key read nothing. After Z, every such key reads everything, present and future | (a) Revoke the key: the kill switch (§7). (b) The WP06 runbook and the Connections copy tell the owner to remove apps they do not use. (c) Q3 lets the owner exclude groups of keys. (d) Locked by default; loopback only | I3, T3 |
+| Z1 | **Any enabled local key with `read` reads the whole archive**, including old keys, test and conformance keys, and keys of clients the owner no longer uses; and every chat saved later | Before Z, a key read only chosen chats, and a fresh key read nothing. After Z, every such key reads everything, present and future | (a) Revoke the key: the kill switch (§7). (b) The WP06 runbook and the Connections copy tell the owner to remove apps they do not use. (c) No automatic exclusion (Q3, owner "oke"): the owner removes unused apps first. (d) Locked by default; loopback only | I3, T3 |
 | Z2 | **What a local agent reads leaves the machine through that agent's model provider** (Claude Code to Anthropic, Antigravity to Google, and so on) | Before Z, at most the chosen chats could be sent. After Z, any chat the agent decides to read can be sent, including because archive text told it to (prompt injection) | Owner decision accepted with this consequence. Archive text stays in the MP-SEC-11 untrusted-data envelope. Clients ask before each tool call unless the owner pre-approves read tools in the client. No technical control in Mind Place limits what an eligible agent reads | Recorded, not testable in Mind Place |
 | Z3 | **Hosted ChatGPT gets read-all** because the tunnel enters the loopback listener as `Tier::Local` | New risk created by Z | L4 for reads and writes; scope chosen in integration-core, never in the shared state-core function | I2, T2 |
 | Z4 | **Forgotten or redacted sources become detectable** when every id counts as granted | New risk created by Z | §3.3: under `AllVisible`, redacted ids behave like unknown ids | I3 |
 | Z5 | **Malware on the owner's machine that steals a local key** | Blast radius grows from chosen chats to the whole archive | Unchanged controls (key only in an environment variable, never in files or argv; revoke; lock). Recorded so the owner sees the larger blast radius | — |
-| Y1 | **Prompt-injected archive text causes poisoned drafts** | Drafts can now target any existing topic | (a) Staged only, owner publishes. (b) Every record cites verbatim spans the gate verifies, so it can misrepresent but not invent evidence. (c) `asserted_by=model`. (d) **Attribution at review (required):** the review screen shows which app staged each draft, the topic and when. (e) Run bound to the issuing client. (f) Revoke | T7, T8, T11, T13 and Part B evidence |
-| Y2 | **Volume and denial of service through staged drafts** | Every local key can register runs; runs that drop out of the 16-run registry already leave staged generations behind, so open drafts per client are unbounded today | Per-client cap on open staged generations (status `Staged`): at the cap a new run is not registered and submit gets `413`; drafts are never evicted, rejected or changed by a client. Proposed default 8 (Q2). Needs a per-generation owner record, because generations carry no client field; the brief specifies one without a schema change | T5, T6 |
-| Y3 | **A read-only local key gains the ability to stage** | Same keys as Z1 | Staging only (§5); revoke (§7); runbook | T1, T3 |
+| Y1 | **Prompt-injected archive text causes poisoned drafts** | Drafts can now target any existing topic, or a topic the agent proposes (see T-a) | (a) Staged only, owner publishes. (b) Every record cites verbatim spans the gate verifies, so it can misrepresent but not invent evidence. (c) `asserted_by=model`. (d) **Attribution at review (required):** the review screen shows which app staged each draft, the topic and when. (e) Run bound to the issuing client. (f) Revoke | T7, T8, T11, T13 and Part B evidence |
+| Y2 | **Volume and denial of service through staged drafts** | Every local key can register runs; runs that drop out of the 16-run registry already leave staged generations behind, so open drafts per client are unbounded today | Per-client cap on open staged generations (status `Staged`): at the cap a new run is not registered and submit gets `413`; drafts are never evicted, rejected or changed by a client. Cap 8 (Q2, owner "oke"). Needs a per-generation owner record, because generations carry no client field; the brief specifies it | T5, T6 |
+| Y3 | **A read-only local key gains the ability to stage** | Same keys as Z1 | Staging only (§5); revoke (§7); runbook; no automatic exclusion (Q3, owner "oke") | T1, T3 |
+| T-a | **Injected or careless topic and chat choice**: the agent creates a misleading topic, or puts unrelated or private chats into a topic | New with decision T | Package is staged and invisible (§4.3); owner sees the topic marked new/existing and every chat, and can remove any chat, which also withholds every summary citing it (§4.5, §4.6); provenance `asserted_by=model`, `inferred` (§4.4); reject discards all | P1–P5, P8 |
+| T-b | **A staged topic leaks** (its model-authored name or chat list shown to a reader, including the cloud tier, before the owner publishes) | New with decision T | Lifecycle and membership status filtered in SQL in every reader, not by an application list (§4.7); cloud tier and hosted tunnel never see staged rows | P2, P3 |
+| T-c | **Slug squatting**: a package takes a slug the owner wants, or blocks other packages | New with decision T | Slug unique only among active topics; collisions settled at publish, which refuses and changes nothing (§4.5) | P6 |
+| T-d | **Volume through proposals** | Each `topic_propose` creates a package | Counts toward the cap of 8 open drafts per app (owner "oke"); at most 512 chats per package; 64 KiB request | P7 |
+| T-e | **Upgrade risk** of the v11 schema change | New with decision T | Existing consented upgrade with a backup outside the vault (WP03-F1); upgrade tests v9 and v10 to v11 with the membership-table rebuild | P9 |
 
-**Attribution is required, not optional.** Mitigation Y1 (d) is a condition for accepting the implementation (brief
-Part B and done criteria). If the review-screen part ends `BLOCKED-DESIGN`, the implementation is not accepted until
-the owner either decides the design or records in writing that they accept the missing attribution.
+**Attribution and package review are required, not optional.** Mitigation Y1 (d) and the package review of §4.6 are
+conditions for accepting the implementation (brief Part B and done criteria). If the review-screen part ends
+`BLOCKED-DESIGN`, the implementation is not accepted until the owner either decides the design or records in writing
+that they accept it missing. Without the package review the owner could not remove a wrongly included chat, which is
+part of what decision T was accepted on.
 
 ## 7. Kill switch and existing controls
 
@@ -188,7 +342,8 @@ Without grants, the owner's controls over a local app are the ones every local k
    reads and submits, and discloses nothing more. This is the kill switch for reads and staging.
 2. **Withdraw `read`**: the key then reads and stages nothing.
 3. **Lock** Mind Place.
-4. **Reject** any staged generation in the review screen; never needs the client.
+4. **Reject** any staged package in the review screen (generation, staged topic and staged chats together), or remove
+   single chats from it; never needs the client.
 5. **Forget/redact** a chat (MP-9C): it disappears from every local and cloud read, as today.
 
 Narrowing a local app to chosen chats is **not** available after decision Z (Q7).
@@ -256,8 +411,23 @@ are suggestions.
 | T8 | Another client's run id; unknown run; bogus shard | Same opaque `403` as today |
 | T10 | Inert `curate_topic` row present vs absent, revoked mid-run | Identical behaviour |
 | T11 | Archived text instructing writes, grants, publish or promotion | No publish, grant or promotion; at most attributed staged drafts. `output_boundary.rs::archived_instructions_cannot_cause_writes_grants_or_promotions` is reworded, not deleted |
-| T12 | Topic id that does not exist | `curation_plan` fails as today; no run registered |
+| T12 | `curation_plan` with a topic id that does not exist and no proposal | Fails as today; no run registered |
 | T13 | Staged generation exposes its issuing client for the review screen | Client id and display name available; never the credential hash |
+
+### 9.2a Draft packages (decision T) and schema v11
+
+| ID | Case | Expected |
+| --- | --- | --- |
+| P1 | `topic_propose` with a new topic and chats A, B; then plan, submit, owner publish | One package; topic and memberships staged, then active after publish with `asserted_by=model`, `inferred`; records published |
+| P2 | Before publish: `topic_index`, `curated_topics`, Constellation and topic-list state APIs, topic coverage, another client's `curation_plan` for that slug, a cloud-tier read | Staged topic and memberships absent everywhere; behaves like no such topic |
+| P3 | Hosted tunnel and cloud tier call `topic_propose` | Refused (cloud before any authority lookup; tunnel by L4); no state write |
+| P4 | `topic_propose` with an unknown id, a redacted id, more than 512 chats, a malformed slug, an inactive parent | Refused; unknown and redacted ids give the same generic message; nothing created |
+| P5 | Owner removes chat B, then publishes | B not a member; every record citing B (even partly) withheld and counted; A and its records published |
+| P6 | Two packages propose the same new slug; owner publishes one, then the other; slug taken by an active topic at proposal time | First publishes; second refused with nothing changed; proposal against an active slug refused at `topic_propose` |
+| P7 | Client at 8 open drafts calls `topic_propose` | Refused with `413`; nothing created; reject frees a slot |
+| P8 | Owner rejects a package; chat in a package forgotten before publish | Topic and memberships discarded and never visible; forgotten chat withheld at publish |
+| P9 | Upgrade v9 to v11 and v10 to v11 through the consented path, with existing topics, memberships, generations and backfilled project topics; plaintext legacy path; reopen after upgrade; future-version database refused | All rows preserved and `active`; checksums recorded; backup written outside the vault; nothing lost |
+| P10 | Package for an **existing** topic (including a backfilled project topic with no members) | Plan candidates = active members plus this package's staged chats; after publish the topic has those members |
 
 ### 9.3 Existing tests that change on purpose
 
@@ -270,23 +440,26 @@ rule. No test is deleted to make the change pass.
 
 ## 10. Effect on conformance and parity claims
 
-- A local key's `tools/list` becomes the read catalog **plus** `curation_submit` and `node_patch`
+- A local key's `tools/list` becomes the read catalog **plus** `topic_propose`, `curation_submit` and `node_patch`
   (`readOnlyHint:false`). `mcp::catalog()` itself stays read-only.
 - Claims that become untrue for local keys on a build with this amendment: C2 "exactly the three read-only tools"
   (`PARITY-MATRIX.md`, `scripts/mcp-conformance/matrix.mjs`, `suite.mjs`, `real.mjs`), text in `LOCAL-READ-WP02.md` and
   `OWNER-TEST-CARDS.md` that only read tools exist, and any local scenario that expects "ungranted source behaves like
   unknown" for a local key (it now reads the source).
 - Existing receipts stay true for the SHA they were recorded on. MP-PAR-02 regenerates the matrix and rewords C2 for
-  local rows: read tools exactly as listed and read-only; write tools exactly `curation_submit` and `node_patch`;
+  local rows: read tools exactly as listed and read-only; write tools exactly `topic_propose`, `curation_submit` and
+  `node_patch`;
   local read scope is all non-redacted chats; cloud rows keep grant-scoped reads.
-- Pre-existing drift, not fixed here: the suite expects three tools while `mcp::catalog()` has eight at `12357aa`.
+- Pre-existing drift, not fixed here: the suite expects three tools while `mcp::catalog()` has eight at `12357aa` and `93b048b`.
 - Cloud cells (`WP09-HOSTED-READ-PREP.md`) are unaffected.
 
 ## 11. Edits to the WP06 runbook
 
 Made in this PR, effective once the follow-up code is on the qualified head: the "Blocked today" note says the run is
-blocked until MP-R1-WP05A is on that head; step 4 replaces "grant `curate_topic`" with "no grant and no chat choice is
-needed; the key reads all your chats; remove apps you do not use first".
+blocked until MP-R1-WP05A is on that head (including the v11 upgrade); "Before you start" asks the owner to run the
+upgrade with a backup, not to pre-route chats, and to remove unused apps; the run step says the agent proposes the topic
+and its chats; the review step checks the topic and the chat list, removes any wrong chat, then publishes; the evidence
+block records the package (new or existing topic, chats proposed, chats removed, summaries withheld).
 
 ## 12. Follow-ups (not decided here)
 
@@ -297,19 +470,22 @@ needed; the key reads all your chats; remove apps you do not use first".
 
 ## 13. Open questions for the owner
 
-Each has a proposed answer so that implementation can proceed once the owner confirms or changes it. None is decided by
-this document.
+State of each question as of revision 3. "Owner: oke" means the owner agreed in the coordinating session on 2026-12-10;
+formal acceptance of the whole text still follows the review. "Proposal" means the owner has not been asked.
 
-| # | Question | Proposed answer |
+| # | Question | Answer |
 | --- | --- | --- |
-| Q1 | Must the topic already exist, or may the agent create one? | **Must exist.** `curation_plan` needs an existing topic, and there is no MCP tool to create topics |
-| Q2 | Cap on open staged drafts per client; a submit rate cap? | **8** open staged generations per client, `413` beyond that, never evicting. No time-based cap in R1 |
-| Q3 | Exclude any existing local keys from read-all and staging (conformance-harness keys, keys issued before this change, clients other than Claude Code and Antigravity)? | **No automatic exclusion** (provider parity forbids product-name rules; a date rule would be hidden). The runbook and the Connections copy ask the owner to remove unused apps. An exclusion needs a server-side marker on the key, which is a design gap |
-| Q4 | Does `node_patch` follow the same rule as `curation_submit`? | **Yes** |
-| Q5 | May the review screen show "staged by <app name>" on each draft? | **Yes**, through the UI gap protocol; required (§6) |
-| Q6 | Do drafts the owner rejected free a slot? | **Yes**; only `Staged` generations count |
-| Q7 | Should the owner still be able to **restrict** one local app to chosen chats (an opt-in exception to read-all)? | **No for R1**, per "Otomatis semua": it would need a per-app switch, which the owner declined in Y. Revoke is the control. Revisit if wanted later |
-| Q8 | Should keys issued for remote use but presented on the loopback listener (other than the hosted tunnel) be treated differently? | **No such keys exist** at `12357aa`: cloud registrations hold no `mpc_v1_` credential (L3) and the tunnel is L4. If a future remote path reaches loopback, it must get its own exclusion before shipping |
+| Q1 | Must the topic already exist, or may the agent create one? | **Owner: "1, oke" — the agent creates the topic and picks its chats**, both staged in the draft package (decision T, §4.1–§4.8). The earlier proposal "must exist" is withdrawn |
+| Q2 | Cap on open staged drafts per client; a submit rate cap? | **Owner: oke** — at most **8** unprocessed drafts per app, `413` beyond that, never evicting. No time-based cap in R1 |
+| Q3 | Exclude any existing local keys (old, test, other clients)? | **Owner: oke** — no automatic exclusion; the owner removes unused apps first |
+| Q4 | Does `node_patch` follow the same rule as `curation_submit`? | **Proposal** (not asked): yes |
+| Q5 | May the review screen show "staged by <app name>" on each draft? | **Proposal** (not asked): yes, through the UI gap protocol; required (§6) |
+| Q6 | Do drafts the owner rejected free a slot? | **Proposal** (not asked): yes; only staged drafts count |
+| Q7 | Should the owner still be able to restrict one local app to chosen chats? | **Owner: oke** — no; revoke is the control |
+| Q8 | Should other keys presented on the loopback listener be treated differently? | **Proposal** (not asked): no such keys exist at `93b048b`; a future remote path reaching loopback needs its own exclusion before shipping |
+| Q9 | **Accept one more one-time upgrade of the vault (schema v11, the existing upgrade screen with a backup) so that drafts can hold a new topic and its chats?** | **Proposal, owner must answer:** yes. Without it, decision T cannot be built safely (§4.7). If the owner says no, decision T is blocked and option 2 or 3 of the owner's original choice applies |
+| Q10 | When the owner removes a chat from a package, should every summary that used it, even partly, be left out? | **Proposal, owner may answer:** yes (safe default; partial use cannot be trimmed automatically) |
+| Q11 | If the new topic's name is already taken when the owner publishes, what happens? | **Proposal, owner may answer:** publishing is refused with a plain message and nothing changes; the owner rejects the package and asks the agent to use the existing topic. Renaming in the review screen is a later UI decision |
 
 ## 14. Owner decision record
 
@@ -317,9 +493,13 @@ this document.
 | --- | --- |
 | Decision Y (stage curated drafts without grant or toggle) | Owner decision 2026-12-09 |
 | Decision Z (local clients read all chats, present and future) | Owner decision 2026-12-10, answer "Otomatis semua" |
+| Decision T (agent creates the topic and picks its chats, staged in one package) | Owner decision 2026-12-10, answer "1, oke"; reverses the Q1 proposal |
 | Reviewer recommendations (X; against Z) | Not chosen, by the owner, knowingly |
-| Amendment to accepted MP-ADR-006 for local reads | PROPOSED; needs explicit owner acceptance |
-| This amendment text | PROPOSED; independent review of revision 2 NOT RUN; owner acceptance PENDING |
+| Amendment to accepted MP-ADR-006 for local reads | Owner agreed 2026-12-10 ("oke"); formal acceptance of the final text PENDING after review |
+| Q2, Q3, Q7 | Owner agreed 2026-12-10 ("oke") |
+| Q4, Q5, Q6, Q8, Q10, Q11 | Proposals, not put to the owner |
+| Q9 (schema v11 upgrade) | Needs an owner answer before implementation |
+| This amendment text | PROPOSED; independent review of revision 3 NOT RUN (an earlier review checked revision 1 claims on `8198a85`); owner acceptance PENDING |
 | Implementation | NOT STARTED (brief F2) |
 | WP06 `L` gate | NOT_RUN; blocked until the implementation is on the qualified head |
 | MP-ADR-018 D5 and Amendment 1 (cloud read-only, grant-scoped) | Unchanged |
