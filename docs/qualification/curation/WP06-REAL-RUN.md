@@ -3,9 +3,10 @@
 Owner-run, on Windows x64, on **one real topic of your own**. Agents never run this on their own and never see the
 archive outside the run you start. Until the owner reports a result, the `L` gate of MP-R1-WP06 is **`NOT_RUN`**.
 
-> **Blocked until MP-R1-WP05A is on the head you qualify.** The owner decided on 2026-12-09 (decision Y) that a local
-> client whose key can read the topic may stage drafts **without** a per-topic grant and without any switch in the app
-> ([MP-7MCP-01 Amendment A](../../security/mp-7mcp-01-amendment-local-curation-without-grant.md), PROPOSED). Until the
+> **Blocked until MP-R1-WP05A is on the head you qualify.** The owner decided that a local client reads **all** saved
+> chats automatically (decision Z, 2026-12-10) and may stage drafts **without** a per-topic grant and without any switch
+> in the app (decision Y, 2026-12-09) ([Amendment A](../../security/mp-7mcp-01-amendment-local-curation-without-grant.md),
+> PROPOSED). Until the
 > follow-up code ([MP-R1-WP05A](../../implementation-plan/2026-12-09-mp-r1-wp05a-local-curation-without-grant-brief.md))
 > is on the PR head you qualify, `curation_submit` still answers "Write not permitted" and you report `BLOCKED`.
 > Do not work around this by editing the store, by issuing a grant through the API, or by building a one-off tool.
@@ -26,9 +27,9 @@ archive outside the run you start. Until the owner reports a result, the `L` gat
    client you will use (`docs/setup/mcp-local-read.en.md`). The key is in the `MIND_PLACE_MCP_TOKEN` environment
    variable of the shell that starts the client. Never paste it into chat, a file in the repository, or a command line.
 3. Pick a small real topic (tens of conversations, not thousands) that already has its conversations routed to it.
-4. No grant is needed (see the note above). Instead, open the list of apps with access in Mind Place and revoke every
-   key you do not use: any key that can read a topic can now stage drafts for it. Make sure the key of the client you
-   will use can read the chats of the topic you picked.
+4. No grant and no chat choice is needed (see the note above): the client's key reads all your saved chats and can
+   stage drafts for any existing topic. Before the run, open the list of apps with access in Mind Place and remove
+   every app you do not use, because each of them can now read everything too. Removing an app is how you stop it.
 5. Install the kit into the project folder you will run the client from. It never overwrites and writes no key or
    permission rule:
 

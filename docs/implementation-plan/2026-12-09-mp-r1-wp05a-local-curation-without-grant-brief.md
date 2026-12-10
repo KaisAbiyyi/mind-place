@@ -1,94 +1,121 @@
-# MP-R1-WP05A — Implementation brief: local curation without a per-topic grant
+# MP-R1-WP05A — Implementation brief: local read of all chats and curation without a per-topic grant
 
 Status: **brief for a follow-up code task; not started.** It implements
-[MP-7MCP-01 Amendment A](../security/mp-7mcp-01-amendment-local-curation-without-grant.md) (PROPOSED). The brief is
-separate from the amendment on purpose: the amendment is the rule, this is how to build it. **Do not start coding until
-the owner has accepted Amendment A** and answered, or let stand, its open questions Q1–Q6. If an answer differs from
-the proposed one, change this brief first.
+[Amendment A](../security/mp-7mcp-01-amendment-local-curation-without-grant.md) (PROPOSED, revision 2: decisions Y and
+Z). It is separate from the amendment on purpose: the amendment is the rule, this is how to build it. **Do not start
+coding until the owner has accepted Amendment A** and answered, or let stand, its open questions Q1–Q8. If an answer
+differs from the proposed one, change this brief first.
 
-Written by a planner-class model (Claude Opus 5.5), 2026-12-09.
+Written by a planner-class model (Claude Opus 5.5), 2026-12-09, revised 2026-12-10.
 
 ## Card
 
 | Field | Value |
 | --- | --- |
-| Task id | `MP-R1-WP05A` (curated-write slice follow-up of `MP-R1-WP05`) |
+| Task id | `MP-R1-WP05A` |
 | Base | `integration/r1-curation` at its tip when claimed (`12357aa` or later); Draft PR into it, never Ready, no 100K, implementor never merges (work-packages §7) |
-| Locks | `mcp-write-local` (code), `mcp-write-authority` (contract semantics; independent review required, `AGENTS.md` risk-tiered review). Part B adds `ui-memory` |
-| Gates | **C** (synthetic tests below), **IR** (independent read-only review on the exact head), then the WP06 **L** run qualifies it in practice |
+| Locks | Part A: `mcp-write-local`, `mcp-write-authority` (independent review required, `AGENTS.md` risk-tiered review). Part B: `ui-memory` (review screen) and the Connections UI owner of `src/ui2/connections/` |
+| Gates | **C** (synthetic tests), **IR** (independent read-only review on the exact head), then the WP06 **L** run |
 | Prerequisites | Amendment A ACCEPTED by the owner; WP05 and WP08 step 0 integrated (they are, at `12357aa`) |
-| Unblocks | `MP-R1-WP06` `L` gate (real topic run) |
-| Out of scope | Cloud tier (stays read-only, MP-ADR-018 D5); a transport tier for the hosted tunnel (follow-up F1); topic creation over MCP; schema bump (`SCHEMA_VERSION` unchanged); MAIN-PLAN and parity-matrix edits (F3, F4) |
+| Unblocks | `MP-R1-WP06` `L` gate |
+| Out of scope | Cloud tier behaviour (unchanged); a tier of its own for the hosted tunnel (F1); topic creation over MCP; schema bump (`SCHEMA_VERSION` unchanged); MAIN-PLAN, MP-7MCP-02 note and parity-matrix edits (F3, F4) |
 
-## Part A — engine (locks `mcp-write-local`, `mcp-write-authority`)
+## Part A — engine
 
-### Files and changes
+### A1. One eligibility decision
 
-1. **`crates/integration-core/src/mcp.rs`**
-   - Replace the `tools/list` gate `state.client_has_curation_grant(&client_id)` with an eligibility check computed
-     from the tier and the authenticated caller: `Tier::Local` **and** `Authenticated::Local` **and** the client is
-     neither a cloud registration nor the hosted-tunnel client (R1–R4). Keep `catalog_for` so that `Tier::Cloud`
-     never evaluates the closure.
-   - Keep the cloud pre-authentication refusals for write tools and `curation_plan` exactly as they are.
-   - Where `curation_plan` results are registered (`register_issued_plan`, around line 535), call it only for an
-     eligible local curator; never for the hosted-tunnel client.
+- **`crates/integration-core/src/clients.rs`**: add one helper used everywhere, for example
+  `fn local_principal_eligible(tier_is_local: bool, client: &ClientRecord) -> bool`, true only when the tier is local
+  and the client is neither a cloud registration (`is_cloud_client_id`) nor the hosted tunnel
+  (`is_reserved_hosted_tunnel_name(&client.display_name)`). L2 (`read`, enabled) stays in the existing
+  `authorize`/`authorize_client_read_scope` calls. The tier must be passed in explicitly from `mcp::dispatch`; never
+  inferred from the credential.
+- Pass the tier (or the eligibility bit) from `mcp.rs` into `execute_client_batch` and `execute_client_curation_write`.
+  `execute_client_batch_hash` (cloud) never receives an eligible bit.
 
-2. **`crates/integration-core/src/clients.rs`**
-   - Add one helper, for example `is_local_curator_ineligible(client: &ClientRecord) -> bool`, that returns true for
-     `is_cloud_client_id(&client.id)` or `is_reserved_hosted_tunnel_name(&client.display_name)`. Use it everywhere R3/R4
-     are needed so the two tests cannot drift apart.
-   - `grant_curation_topic`: stop creating rows. Prefer returning `InvalidValue` (no side effect) over deleting the
-     method, so any caller fails closed and visibly; keep `revoke_curation_topic` and `curation_topics` for clean-up
-     and inventory (amendment §6.1).
+### A2. Read scope (decision Z)
 
-3. **`crates/integration-core/src/curation_write.rs`**
-   - `execute_client_curation_write`: replace `state.authorize_client_curation(&hash, &plan.topic_id)` with an
-     authorization that requires the read scope (already loaded as `scope`), the client record not ineligible
-     (helper above), and an unchanged policy revision. Keep the run lookup under the caller's own client id, the plan
-     MAC and `scope_digest` checks, the `live()` closure before each line, before the write, inside the writer and
-     before disclosure.
-   - Update the module comment: authority is the local transport tier plus `read` and read scope, not a grant.
+- **`crates/integration-core/src/clients.rs`** (credentialed batch): replace the `granted: Vec<String>` with a scope
+  enum, for example `ReadScope::AllVisible` / `ReadScope::Sources(Vec<String>)`, chosen **here** from A1.
+  `state.authorize_client_read_scope` in state-core keeps returning the per-source list and is **not** changed to mean
+  "all".
+  - `AllVisible`: call the index with no source allow-list (`None`) while keeping `AuthorityVisibility`; skip
+    `reject_out_of_scope_results`; keep `reject_redacted_sources` and the live `authorize` callback.
+  - **Concealment (amendment §3.3):** for `AllVisible`, a redacted or forgotten id in a filter or fetch must produce
+    the same result as an unknown id (not `AccessDenied`). Change the pre-check accordingly for `AllVisible` only; keep
+    today's behaviour for `Sources`.
+  - Never build a list of every source id.
+- **`crates/integration-core/src/curation_gate.rs`**: `compute_scope_digest` gains a domain-separated `AllVisible`
+  form (constant label plus client id); plan authentication rejects a digest of the other kind. Topic coverage and
+  shard building use the same scope enum.
+- Curated reads on the local tier use the same scope.
 
-4. **`crates/state-core/src/curation_runs.rs`**
-   - `grant_active` is no longer the authority. Replace its use in `fence_holds`, `register_curation_run` and
-     `authorize_client_curation` with a predicate "client enabled, `read` capability active, policy revision as
-     expected". The caller passes the eligibility decision for R3/R4 (state-core does not know the hosted-tunnel
-     name); alternatively state-core receives a boolean `eligible` computed by integration-core. Do not move the
-     hosted-tunnel naming rule into state-core.
-   - `register_curation_run`: add the **open-generation cap** (Q2, proposed 8): inside the same immediate
-     transaction, count this client's generations with status `Staged` across **all** its runs, including runs that
-     already fell out of the 16-run registry. `CurationGeneration` has no client field at `12357aa`, and the
-     `gen:v1:` id is a one-way hash, so the count cannot come from the generation table or from registry rows alone.
-     Without a schema change, record the owner of each staged generation in a namespaced `settings` row (for example
+### A3. Curated staging (decision Y)
+
+1. **`crates/integration-core/src/mcp.rs`**: the `tools/list` gate becomes A1 eligibility instead of
+   `client_has_curation_grant`; keep `catalog_for` so `Tier::Cloud` never evaluates it; keep the cloud
+   pre-authentication refusals; call `register_issued_plan` only for an eligible principal.
+2. **`crates/integration-core/src/clients.rs`**: `grant_curation_topic` returns `InvalidValue` with no side effect;
+   `revoke_curation_topic` and `curation_topics` stay.
+3. **`crates/integration-core/src/curation_write.rs`**: replace `authorize_client_curation` with: read scope present,
+   A1 eligible, policy revision unchanged. Keep run lookup under the caller's client id, plan MAC, `scope_digest`, and
+   the `live()` closure at every step. Update the module comment.
+4. **`crates/state-core/src/curation_runs.rs`**:
+   - Replace `grant_active` in `fence_holds`, `register_curation_run` and `authorize_client_curation` with "client
+     enabled, `read` active, policy revision as expected". The L3/L4 decision is passed in from integration-core; do
+     not move the hosted-tunnel naming rule into state-core.
+   - **Open-draft cap** (Q2, proposed 8): in `register_curation_run`'s immediate transaction, count this client's
+     generations with status `Staged`. `CurationGeneration` has no client field and `gen:v1:` ids are one-way, so record
+     the owner of each staged generation in a namespaced `settings` row (for example
      `curation:gen-client:v1:<generation_id>` → client id), written in the **same transaction** that creates the
-     staged generation (`create_staged_generation_in_tx`). This row is append-once and also serves attribution
-     (Part B, T13). Generations created before this change have no such row: they are not counted toward any client's
-     cap and are shown to the owner without an app name. At the cap, register nothing and return a limit error that
-     maps to `413`. Never evict, reject or modify an existing generation.
-   - Keep `MAX_RUNS_PER_CLIENT`, `MAX_RUN_STAGED_OPS`, `MAX_RUN_PLAN_BYTES` as they are.
-   - `client_has_curation_grant` and `grant_client_curation_topic`: remove from the authority path; keep
-     `revoke_client_curation_topic` and `client_curation_topics` (inert rows, §6.1).
-   - Expose, for the review screen, the issuing client id of a staged generation through a read-only state API
-     (amendment T13). Never expose the credential hash.
+     generation (`create_staged_generation_in_tx`). Generations created before this change have no row: not counted,
+     shown without an app name. At the cap, register nothing and return a limit error mapped to `413`. Never evict,
+     reject or modify a generation.
+   - Read-only state API exposing a staged generation's issuing client id (for Part B); never the credential hash.
+   - Keep `MAX_RUNS_PER_CLIENT`, `MAX_RUN_STAGED_OPS`, `MAX_RUN_PLAN_BYTES`.
+5. **`crates/integration-core/src/lib.rs`**: re-exports follow; no new error codes.
 
-5. **`crates/integration-core/src/lib.rs`**: re-exports follow the renames; no new error codes are needed (`413`
-   exists as `ResourceLimit`).
+### A4. Tests (gate C)
 
-### Tests (gate C)
+Implement amendment §9: invariants **I1–I3**, new behaviour **R1–R5** and **T1–T13**, and the deliberate changes in
+§9.3. I2 asserts state, not only replies (no new `settings` row from the tunnel). Every existing cloud-tier test stays
+unchanged and green. No test is deleted to make the change pass.
 
-Implement amendment §7 T1–T13 in `crates/state-core/tests/curation_runs.rs` and
-`crates/integration-core/tests/{curation_write,cloud_tier,curation_gate,output_boundary}.rs`, and update the three
-existing tests listed there. Keep every existing cloud-tier test unchanged and green. T2 must assert state, not only
-the reply: the hosted-tunnel ephemeral credential on `Tier::Local` leaves **no** new `settings` row when it calls
-`curation_plan`.
+## Part B — UI (required)
 
-### Required verification
+Both items follow the UI gap protocol in `AGENTS.md`: job sentence, an existing pattern, tokens only, EN and ID copy
+together through i18n, design gap ledger with light/dark, EN/ID, wide/laptop/narrow screenshots. No hashes, ids or
+protocol names in default views. The guide is not edited.
 
-Run and record in the PR (a check not run is `NOT_RUN`):
+- **B1 Connections (amendment §3.5).** Local apps stop saying "Cannot read any chats yet" / "Can read {chats}" and stop
+  offering **Choose chats**; they say in plain words that they can read all saved chats and that removing the app
+  stops it. Remote apps keep their copy and **Choose chats**. Files: `src/ui2/connections/ai-access.ts`,
+  `src/ui2/i18n/catalog-en.ts`, `src/ui2/i18n/catalog-id.ts` (keys `conn.allowed`, `conn.allowedNone`,
+  `conn.chooseChats` or new keys), plus their UI tests.
+- **B2 Review attribution (amendment Y1 (d), Q5).** The WP07 review screen shows, for each staged generation, which app
+  staged it ("Staged by Claude Code" and the Indonesian equivalent), the topic and when, using the client display name
+  only.
+
+**Part B is required.** If either item ends `BLOCKED-DESIGN`, WP05A is **not accepted** until the owner decides the
+design or records in writing that they accept that item missing; the WP06 `L` run may be performed for evidence but
+cannot be reported PASS for the release while B1 is missing, because the Connections page would misstate what local
+apps can read.
+
+## Part C — docs that follow the code (same PR, docs only)
+
+- `docs/qualification/curation/WP06-REAL-RUN.md`: drop the "blocked until MP-R1-WP05A" note once Parts A and B are on
+  the qualified head.
+- `docs/implementation-plan/2026-12-03-mp-r1-wp05-local-curated-write-design.md` §2 and §6.6: replace the pointer
+  notes with the implemented rule.
+- `scripts/mcp-conformance` C2 is **not** changed here (MP-PAR-02, F4).
+
+## Required verification
+
+Record in the PR; a check not run is `NOT_RUN`:
 
 ```text
 cargo fmt --all -- --check
-cargo test -p mind-place-state curation_runs
+cargo test -p mind-place-state
 cargo test -p mind-place-integration
 npm run verify:repo
 npm run typecheck
@@ -96,35 +123,17 @@ npm test
 npm run build
 ```
 
-Exact-head cheap CI must be green. Windows-native CI dispatch is optional (no `src-tauri`/security-core change
-expected); if Part A ends up touching `src-tauri/`, dispatch it per work-packages §7 rule 7.
-
-## Part B — review attribution (lock `ui-memory`)
-
-Amendment D1 (d) and Q5: the WP07 review screen shows, for each staged generation, which app staged it, in human words
-("Staged by Claude Code" / Indonesian equivalent), using the client's display name only. Follow the UI gap protocol
-in `AGENTS.md`: job sentence, existing pattern, tokens only, EN and ID copy through i18n, design gap ledger with light
-and dark, EN and ID, wide/laptop/narrow screenshots. If no catalog pattern fits, mark Part B `BLOCKED-DESIGN` and ask
-the owner; Part A does not wait for Part B, but the WP06 `L` run should not be called PASS for D1 until Part B lands or
-the owner accepts it missing.
-
-## Part C — docs that follow the code (same PR as Part A, docs only)
-
-- `docs/qualification/curation/WP06-REAL-RUN.md`: drop the remaining "blocked until the implementation reaches the
-  head" sentence once Part A is on the qualified head.
-- `docs/implementation-plan/2026-12-03-mp-r1-wp05-local-curated-write-design.md` §2 and §6.6: replace the pointer
-  note with a short statement of the implemented rule.
-- `scripts/mcp-conformance` C2 wording is **not** changed here; that is MP-PAR-02 (amendment §8, F4).
+Exact-head cheap CI green. Windows-native CI dispatch per work-packages §7 rule 7 if `src-tauri/` is touched.
 
 ## Done when
 
-1. A local key with `read` and no `curate_topic` row lists the two write tools, plans, and stages one generation for
-   an existing topic inside its read scope; nothing is published (T1).
-2. The hosted-tunnel credential and every cloud-tier request still see the read catalog only and cannot register a
-   run or stage (T2, T9).
-3. Revoke, disable, withdraw `read`, narrow read sources, rotate and lock all win races exactly as before (T4).
-4. A client at the open-generation cap cannot register a new run and gets `413`; no draft is ever evicted (T5, T6).
-5. Every amendment §7 test passes, the three updated tests are reworded rather than deleted, and the full baseline is
-   recorded with no hidden `NOT_RUN`.
-6. Independent read-only review passes on the exact head; the reviewer merges into `integration/r1-curation` under the
-   reviewer-merge rule. Part B either landed or is recorded as `BLOCKED-DESIGN` with the owner's answer.
+1. A local `read` key with no grants of any kind reads every non-redacted chat, including chats saved after it was
+   issued, and stages one generation for an existing topic; nothing is published (R1, R2, T1).
+2. The cloud tier stays default deny per chat and the hosted tunnel keeps per-source grants and cannot stage (I1, I2,
+   T2).
+3. Forgotten and redacted chats stay concealed, and lock, revoke, disable, rotation and withdrawn `read` deny exactly
+   as before, including mid-request (I3, T3, T4).
+4. A client at the open-draft cap cannot register a run and gets `413`; no draft is ever evicted (T5, T6).
+5. Parts B1 and B2 landed with ledger evidence, or each missing item has the owner's written decision.
+6. All amendment §9 tests pass, the full baseline is recorded with no hidden `NOT_RUN`, and the independent read-only
+   review passes on the exact head; the reviewer merges into `integration/r1-curation` under the reviewer-merge rule.

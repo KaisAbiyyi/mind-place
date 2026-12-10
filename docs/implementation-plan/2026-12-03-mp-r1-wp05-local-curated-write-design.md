@@ -21,10 +21,11 @@ They stage `asserted_by=model` ops into one **staged** generation. They can neve
 
 ## 2. Authority model
 
-> **Superseded in part (PROPOSED, 2026-12-09).** Owner decision Y replaces the per-topic `curate_topic:<topic_id>`
-> grant below with "local transport tier + `read` capability + read scope, excluding cloud registrations and the
-> hosted-tunnel client"; everything else in this section stays. See
-> [MP-7MCP-01 Amendment A](../security/mp-7mcp-01-amendment-local-curation-without-grant.md) and the follow-up brief
+> **Superseded in part (PROPOSED, 2026-12-09, revised 2026-12-10).** Owner decision Y replaces the per-topic
+> `curate_topic:<topic_id>` grant below with "local transport tier + `read` capability, excluding cloud registrations
+> and the hosted-tunnel client", and decision Z makes such a client's read scope every non-redacted chat instead of its
+> per-source grants; everything else in this section stays. See
+> [Amendment A](../security/mp-7mcp-01-amendment-local-curation-without-grant.md) and the follow-up brief
 > [MP-R1-WP05A](2026-12-09-mp-r1-wp05a-local-curation-without-grant-brief.md). Until the amendment is accepted and
 > implemented, the code behaves as written here.
 
