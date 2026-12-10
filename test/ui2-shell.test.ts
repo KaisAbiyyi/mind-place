@@ -177,7 +177,7 @@ test("MP-UI2-04/12: locked startup never mounts UI2; verified unlock mounts UI2,
       // MP-R1-WP09: the watch hands the Windows notification its words first.
       "get_security_status", "unlock_security", "set_sign_in_notice_text", "get_cloud_gateway_status",
       "get_archive_index_stats", "list_memory_inspection", "list_conversations", "list_document_roots",
-      "get_security_status", "get_setup", "get_local_mcp_status",
+      "get_security_status", "get_setup", "get_local_mcp_status", "get_vault_state_migration_status",
       // The shell repaints the watch once its language settles; the words are resent.
       "set_sign_in_notice_text",
       // MP-UI2-12: the derived index refresh starts once the first library read settles.

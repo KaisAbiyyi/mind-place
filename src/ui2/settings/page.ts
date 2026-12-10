@@ -16,6 +16,8 @@ import {
   type Ui2TechnicalEntry,
 } from "../ui-kit/index.js";
 import { createBackupDialog } from "./backup-dialog.js";
+import { asMigrationStatus, type MigrationStatus } from "./migration.js";
+import { createMigrationDialog } from "./migration-dialog.js";
 import {
   asHelperStatus,
   asIndexStats,
@@ -37,6 +39,9 @@ type Loaded<T> = { state: "loading" } | { state: "ready"; value: T } | { state: 
 
 const LOCALES = ["en", "id"] as const;
 
+/** Legacy (unencrypted) vaults upgrade by themselves; only encrypted ones need the owner. */
+type MigrationView = MigrationStatus | { kind: "notNeeded" };
+
 /**
  * MP-UI2-10: Settings with Health. Preferences apply at once (they are local);
  * rows that need the backend say "Checking…" until answered and never guess.
@@ -50,6 +55,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
   let stats: Loaded<IndexStats> = { state: "loading" };
   let listener: Loaded<ListenerStatus> = { state: "loading" };
   let helper: Loaded<HelperStatus> = { state: "loading" };
+  let migration: Loaded<MigrationView> = { state: "loading" };
   let rebuilding = false;
   let notice: { kind: "ok" | "warn"; text: () => string } | null = null;
   let techOpen = false;
@@ -75,6 +81,23 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     now,
     onSaved: (name) => { setNotice("ok", () => i18n.t("set.bk.saved", { name })); },
     onFailedClosed: (key) => { setNotice("warn", () => i18n.t(key)); },
+  });
+
+  const upgrade = createMigrationDialog({
+    doc,
+    i18n,
+    invoke,
+    host: root,
+    now,
+    onDone: ({ receipt, name, folder }) => {
+      setNotice("ok", () => receipt.backupWritten ? i18n.t("set.mig.done", { name, folder }) : i18n.t("set.mig.doneNoBackup"));
+      void recheckMigration();
+    },
+    onFailedClosed: (key, recheck) => {
+      setNotice("warn", () => i18n.t(key));
+      if (recheck) void recheckMigration();
+    },
+    onFailed: (recheck) => { if (recheck) void recheckMigration(); },
   });
 
   function setNotice(kind: "ok" | "warn", text: () => string): void {
@@ -247,6 +270,37 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     };
   }
 
+  /**
+   * MP-R1-WP03-F1: one row. The words say what is true now; the Upgrade button
+   * only exists while an upgrade is needed. Versions live in Technical details.
+   */
+  function upgradeRow(): Ui2SettingsRowOptions {
+    const title = i18n.t("set.mig.title");
+    const view = migration.state === "ready" ? migration.value : null;
+    if (migration.state === "loading") {
+      return { title, description: i18n.t("set.checking"), control: checkingTag() };
+    }
+    if (view === null) {
+      return { title, description: i18n.t("set.unknownV"), control: createUi2Tag(doc, { label: i18n.t("state.unknown"), tone: "muted" }) };
+    }
+    if (view.kind === "required") {
+      const button = control(createUi2Button(doc, {
+        label: i18n.t("set.mig.btn"),
+        onClick: () => upgrade.open(button),
+      }), "upgrade");
+      return { title, description: i18n.t("set.mig.requiredV"), control: button };
+    }
+    const tag = view.kind === "notNeeded"
+      ? createUi2Tag(doc, { label: i18n.t("set.mig.tagNotNeeded"), tone: "muted" })
+      : createUi2Tag(doc, { label: i18n.t("set.mig.tagCurrent"), tone: "ok" });
+    tag.dataset.ui2Control = "upgrade-status";
+    return {
+      title,
+      description: i18n.t(view.kind === "notNeeded" ? "set.mig.notNeededV" : view.kind === "none" ? "set.mig.noneV" : "set.mig.currentV"),
+      control: tag,
+    };
+  }
+
   function maintenanceRows(): Ui2SettingsRowOptions[] {
     const search = searchSentence();
     search.tag.dataset.ui2Control = "search-status";
@@ -292,6 +346,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
 
     return [
       { title: i18n.t("set.search"), description: search.text, control: search.tag },
+      upgradeRow(),
       { title: i18n.t("set.rebuild"), description: i18n.t("set.rebuildV"), control: rebuildControl },
       {
         title: i18n.t("set.recovery"),
@@ -314,6 +369,14 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
       { label: i18n.t("set.tech.sources"), value: stats.state === "ready" ? i18n.formatNumber(stats.value.sources) : unknown },
       { label: i18n.t("set.tech.revisions"), value: stats.state === "ready" ? i18n.formatNumber(stats.value.revisions) : unknown },
       { label: i18n.t("set.tech.chunks"), value: stats.state === "ready" ? i18n.formatNumber(stats.value.chunks) : unknown },
+      {
+        label: i18n.t("set.tech.dataVersion"),
+        value: migration.state === "ready" && (migration.value.kind === "current" || migration.value.kind === "required") ? String(migration.value.currentVersion) : unknown,
+      },
+      {
+        label: i18n.t("set.tech.dataTarget"),
+        value: migration.state === "ready" && (migration.value.kind === "current" || migration.value.kind === "required") ? String(migration.value.targetVersion) : unknown,
+      },
       { label: i18n.t("set.tech.local"), value: listener.state === "ready" ? runStop(listener.value.running) : unknown },
       { label: i18n.t("set.tech.remote"), value: helper.state === "ready" ? runStop(helper.value.running) : unknown },
       { label: i18n.t("set.tech.verified"), value: helper.state === "ready" ? yesNo(helper.value.verified) : unknown },
@@ -344,6 +407,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     );
     paintStatus();
     backup.rebuild();
+    upgrade.rebuild();
     if (focused) refocus(focused);
   }
 
@@ -357,17 +421,38 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
   }
 
   async function refresh(): Promise<void> {
-    const [nextVault, nextStats, nextListener, nextHelper] = await Promise.all([
+    const [nextVault, nextStats, nextListener, nextHelper, nextMigration] = await Promise.all([
       load("get_security_status", asVaultMode),
       load("get_archive_index_stats", asIndexStats),
       load("get_local_mcp_status", asListenerStatus),
       load("get_hosted_tunnel_status", asHelperStatus),
+      load("get_vault_state_migration_status", asMigrationStatus),
     ]);
     if (!alive) return;
     vault = nextVault;
+    migration = migrationFor(nextVault, nextMigration);
     stats = nextStats;
     listener = nextListener;
     helper = nextHelper;
+    paint();
+  }
+
+  /** A legacy vault is never asked; everything else shows only what the backend answered. */
+  function migrationFor(current: Loaded<VaultMode>, answer: Loaded<MigrationStatus>): Loaded<MigrationView> {
+    if (current.state === "ready" && current.value === "legacy") return { state: "ready", value: { kind: "notNeeded" } };
+    return answer;
+  }
+
+  /** Ask again after an upgrade or a stop whose outcome is not known to be "unchanged". */
+  async function recheckMigration(): Promise<void> {
+    const answer = await load("get_vault_state_migration_status", asMigrationStatus);
+    if (!alive) return;
+    migration = migrationFor(vault, answer);
+    if (!(answer.state === "ready" && answer.value.kind === "required") && upgrade.isOpen() && !upgrade.isBusy()) {
+      // The upgrade is no longer needed (it finished); do not leave its dialog up.
+      upgrade.close();
+      if (answer.state === "ready") setNotice("ok", () => i18n.t("set.mig.nowCurrent"));
+    }
     paint();
   }
 
@@ -405,6 +490,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
       unsubscribeLocale();
       unsubscribePreferences();
       backup.destroy();
+      upgrade.destroy();
       root.replaceChildren();
       root.remove();
     },
