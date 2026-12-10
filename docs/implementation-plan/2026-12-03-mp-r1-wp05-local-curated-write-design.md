@@ -21,6 +21,15 @@ They stage `asserted_by=model` ops into one **staged** generation. They can neve
 
 ## 2. Authority model
 
+> **Superseded in part (ACCEPTED by the owner 2026-12-10; written 2026-12-09).** Owner decision Y replaces the per-topic
+> `curate_topic:<topic_id>` grant below with "local transport tier + `read` capability, excluding cloud registrations
+> and the hosted-tunnel client", and decision Z makes such a client's read scope every non-redacted chat instead of its
+> per-source grants; decision T adds agent-proposed topics and chats, staged with the draft (`topic_propose`,
+> schema v11); everything else in this section stays. See
+> [Amendment A](../security/mp-7mcp-01-amendment-local-curation-without-grant.md) and the follow-up brief
+> [MP-R1-WP05A](2026-12-09-mp-r1-wp05a-local-curation-without-grant-brief.md). Until the amendment is accepted and
+> implemented, the code behaves as written here.
+
 - **Per-topic grant** `curate_topic:<topic_id>`, stored as a namespaced `client_capabilities` row. The legacy `read`/`write`/`admin` bits confer **zero** MCP write authority (tested). A grant for one topic is not a grant for another.
 - **Write never confers read.** A write call must also pass the client's `read` capability and its read grants (`authorize_client_read_scope`); the real grants are passed to the WP04 gate as `caller_scope`. Withdrawing `read` withdraws write.
 - **Run binding.** `curation_plan` registers the issued plan under the *issuing client's id* (`settings` row `curation:run:v1:<client>:<run>`), only if that client holds a grant for the plan's topic (so ordinary read-only planning writes nothing). Another client's run id is indistinguishable from an unknown one (same 403 body, tested).
@@ -64,5 +73,5 @@ Error mapping (`mcp.rs`): `AccessDenied`/`Locked` 403 "Write not permitted"; bad
 3. **No hourly rate limit.** Per-run caps and the request envelope bound a single run; a time-based limit needs a policy decision.
 4. **Shard-limit edge.** A generation holds at most 64 shards (`MAX_SHARDS_PER_GENERATION`). A maximum-size plan (64 shards) that also uses the `reconcile` shard would need a 65th, and the append is refused with a limit error (`413`) instead of being truncated. Untested at that size.
 5. **`model_id` is per generation** (the first submit's `model`); later calls with a different `model` are accepted but do not rewrite it.
-6. **Owner grant surface.** The grant/revoke API exists on `ClientAuthority`; there is **no UI** for it. Per the gap protocol this is `BLOCKED-DESIGN`: the guide shows no curation-grant control, so none was improvised. Until the owner decides a placement, grants are issued through the API only.
+6. **Owner grant surface.** The grant/revoke API exists on `ClientAuthority`; there is **no UI** for it. Per the gap protocol this is `BLOCKED-DESIGN`: the guide shows no curation-grant control, so none was improvised. Until the owner decides a placement, grants are issued through the API only. **Resolved by owner decision Y (2026-12-09, MP-7MCP-01 Amendment A, ACCEPTED 2026-12-10):** no grant and no UI toggle; the grant becomes inert once the amendment is implemented (MP-R1-WP05A).
 7. **Real-client `L` gate: `NOT_RUN`.** No real Claude Code / second client was run. Only synthetic fixtures exercised `mcp::dispatch`.
