@@ -134,8 +134,9 @@ impl Harness {
         IntegrationCore::new(&self.archive, &self.index, &self.security)
     }
 
-    /// The kit's credential: read grants on the topic's chats plus the owner's
-    /// per-topic curation grant (issued through the API; there is no UI yet).
+    /// The kit's credential: an ordinary local app key with `read`. The source
+    /// grant rows are the kit's documented setup and are inert for it; no
+    /// per-topic grant exists (Amendment A).
     fn curator(&self) -> IssuedClient {
         let owner = ClientAuthority::new(&self.state, &self.security);
         let issued = owner
@@ -144,9 +145,6 @@ impl Harness {
         owner
             .grant_read_sources(&issued.client.id, &self.sources)
             .unwrap();
-        assert!(owner
-            .grant_curation_topic(&issued.client.id, &self.topic_id)
-            .unwrap());
         issued
     }
 

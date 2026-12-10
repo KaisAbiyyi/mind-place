@@ -2,7 +2,7 @@
 //! parallel-shard key/alias convergence prior to staging or publishing a
 //! generation in [`mind_place_state::StateStore`].
 
-use crate::{ArchiveSource, IntegrationCore, IntegrationError, Result};
+use crate::{ArchiveSource, BatchScope, IntegrationCore, IntegrationError, ReadScope, Result};
 use mind_place_index::{CurrentRevisionRef, IndexError, SourceVisibility, VerifiedIndexedCapture};
 use mind_place_state::{
     AssertionSource, AttrValue, CnfRecord, CuratedEdgeRel, CuratedKey, CuratedNodeKind,
@@ -283,6 +283,23 @@ fn compute_scope_digest(scope: &[String]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Scope digest of a read-all plan (Amendment A §3.2): its own domain, bound
+/// to the client, so a plan issued under one scope kind never authenticates
+/// under the other. Chats saved later do not invalidate it (shards are fixed).
+fn compute_all_visible_digest(client_id: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"mind-place:curation-scope:all-visible:v1\0");
+    update_len_prefixed(&mut hash, client_id.as_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+fn read_scope_digest(read: &ReadScope) -> String {
+    match read {
+        ReadScope::AllVisible { client_id } => compute_all_visible_digest(client_id),
+        ReadScope::Sources(sources) => compute_scope_digest(sources),
+    }
+}
+
 fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
     let mut ipad = Zeroizing::new([0x36u8; 64]);
     let mut opad = Zeroizing::new([0x5cu8; 64]);
@@ -374,6 +391,25 @@ pub fn build_curation_plan(
     visible: &mut (impl SourceVisibility + ?Sized),
     scope: Option<&[String]>,
 ) -> Result<CurationPlan> {
+    build_curation_plan_for(
+        core,
+        state,
+        request,
+        authorize_read,
+        visible,
+        BatchScope::internal(scope),
+    )
+}
+
+pub(crate) fn build_curation_plan_for(
+    core: &IntegrationCore<'_>,
+    state: &StateStore,
+    request: &CurationPlanRequest,
+    authorize_read: &mut impl FnMut() -> Result<()>,
+    visible: &mut (impl SourceVisibility + ?Sized),
+    batch_scope: BatchScope<'_>,
+) -> Result<CurationPlan> {
+    let scope = batch_scope.allow_list();
     if request.topic.trim().is_empty()
         || request.max_msgs_per_shard == 0
         || request.max_msgs_per_shard > MAX_ALLOWED_MSGS_PER_SHARD
@@ -438,8 +474,25 @@ pub fn build_curation_plan(
     let plan_sha256 =
         compute_plan_sha256(&coverage.topic_id, &coverage.topic_slug, profile, &shards);
     let run_id = format!("run:v1:{}", &plan_sha256[..24]);
-    let scope_digest = scope.map(compute_scope_digest);
-    let mac_key = state.plan_mac_key()?;
+    let scope_digest = match batch_scope {
+        BatchScope::Owner => None,
+        BatchScope::Allow(sources) => Some(compute_scope_digest(sources)),
+        BatchScope::Client(read) => Some(read_scope_digest(read)),
+    };
+    // A client held to per-source grants (the hosted tunnel) can never submit,
+    // so its planning stays a pure read: it never creates the install's plan
+    // key. Without one its plan is tagged with a throwaway key.
+    let mac_key = match batch_scope {
+        BatchScope::Client(ReadScope::Sources(_)) => match state.read_plan_mac_key()? {
+            Some(key) => key,
+            None => {
+                let mut key = Zeroizing::new([0u8; 32]);
+                getrandom::fill(&mut *key).map_err(|_| IntegrationError::CredentialGeneration)?;
+                key
+            }
+        },
+        _ => state.plan_mac_key()?,
+    };
     let plan_mac = compute_plan_mac(
         &mac_key,
         &run_id,
@@ -798,9 +851,9 @@ pub(crate) fn authenticate_plan(state: &StateStore, plan: &CurationPlan) -> Resu
     Ok(())
 }
 
-/// Whether `granted` is exactly the grant set the plan was issued for.
-pub(crate) fn plan_scope_matches(plan: &CurationPlan, granted: &[String]) -> bool {
-    plan.scope_digest.as_deref() == Some(compute_scope_digest(granted).as_str())
+/// Whether `read` is exactly the scope the plan was issued for.
+pub(crate) fn plan_scope_matches(plan: &CurationPlan, read: &ReadScope) -> bool {
+    plan.scope_digest.as_deref() == Some(read_scope_digest(read).as_str())
 }
 
 /// Verifies every submitted line of the given shards against the plan windows
@@ -814,6 +867,7 @@ fn verify_submissions(
     plan: &CurationPlan,
     submissions: &[CurationSubmission],
     caller_allow: Option<&BTreeSet<&str>>,
+    conceal_hidden: bool,
     lease: mind_place_security::UnlockLease,
     live_check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(Vec<VerifiedRecord>, Vec<RejectedRecord>)> {
@@ -868,6 +922,7 @@ fn verify_submissions(
                 raw_line,
                 &allowed_slices,
                 caller_allow,
+                conceal_hidden,
                 lease,
                 &mut capture_cache,
             )? {
@@ -941,6 +996,7 @@ pub fn ingest_curation_submissions(
         &request.plan,
         &request.submissions,
         caller_allow.as_ref(),
+        false,
         lease,
         &mut || Ok(()),
     )?;
@@ -1045,6 +1101,7 @@ fn validate_and_verify_line(
     raw_line: &str,
     allowed_slices: &[&ShardSourceSlice],
     caller_allow: Option<&BTreeSet<&str>>,
+    conceal_hidden: bool,
     lease: mind_place_security::UnlockLease,
     cache: &mut HashMap<(String, String, String), VerifiedIndexedCapture>,
 ) -> Result<std::result::Result<CnfRecord, RejectedRecord>> {
@@ -1138,7 +1195,10 @@ fn validate_and_verify_line(
                 "evidence source is outside the caller's read grants".to_owned(),
             )));
         }
-        if state.source_is_redacted(&span.src)? {
+        // Read-all has no allow-list in front of this check, so there a
+        // forgotten source falls through to the same rejection as an unknown
+        // one (it is not an active member of the visible topic).
+        if !conceal_hidden && state.source_is_redacted(&span.src)? {
             return Ok(Err(make_err(
                 primary_key,
                 op_name,
@@ -2007,8 +2067,8 @@ pub struct RunSubmission<'a> {
     pub lines: &'a [String],
     pub client_id: &'a str,
     pub policy_revision: i64,
-    /// The client's current read grants (sorted); the evidence scope.
-    pub granted: &'a [String],
+    /// What the client may read right now; the evidence scope.
+    pub scope: &'a ReadScope,
     pub model_id: &'a str,
 }
 
@@ -2163,9 +2223,9 @@ pub fn stage_curation_run_submission(
     let lease = core.security.require_unlocked()?;
     let plan = input.plan;
     authenticate_plan(state, plan)?;
-    // The plan was issued for an exact grant set; any change since means the
+    // The plan was issued for an exact scope; any change since means the
     // credential must plan again.
-    if !plan_scope_matches(plan, input.granted) {
+    if !plan_scope_matches(plan, input.scope) {
         return Err(IntegrationError::AccessDenied);
     }
     if input.model_id.trim().is_empty()
@@ -2175,7 +2235,9 @@ pub fn stage_curation_run_submission(
     {
         return Err(IntegrationError::InvalidArguments);
     }
-    let caller_allow: BTreeSet<&str> = input.granted.iter().map(String::as_str).collect();
+    let granted = input.scope.allow_list();
+    let caller_allow: Option<BTreeSet<&str>> =
+        granted.map(|items| items.iter().map(String::as_str).collect());
 
     let snapshot = state
         .published_topic_curation_snapshot(&plan.topic_id)
@@ -2203,7 +2265,8 @@ pub fn stage_curation_run_submission(
         &effective,
         plan,
         &submissions,
-        Some(&caller_allow),
+        caller_allow.as_ref(),
+        granted.is_none(),
         lease,
         live_check,
     )?;
@@ -2236,6 +2299,9 @@ pub fn stage_curation_run_submission(
                     client_id: input.client_id,
                     policy_revision: input.policy_revision,
                     topic_id: &plan.topic_id,
+                    // Only the credentialed write path reaches here, after the
+                    // eligibility decision (`curation_write`).
+                    local_principal: matches!(input.scope, ReadScope::AllVisible { .. }),
                 },
                 run_id: &plan.run_id,
                 profile: plan.profile,
@@ -2250,7 +2316,7 @@ pub fn stage_curation_run_submission(
         status = Some(GenerationStatus::Staged);
     }
 
-    let final_cov = state.topic_coverage_scoped(&snapshot.topic.id, Some(input.granted))?;
+    let final_cov = state.topic_coverage_scoped(&snapshot.topic.id, granted)?;
     Ok(RunSubmissionReceipt {
         receipt: CurationIngestReceipt {
             run_id: plan.run_id.clone(),

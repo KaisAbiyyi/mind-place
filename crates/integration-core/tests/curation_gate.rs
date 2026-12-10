@@ -196,9 +196,10 @@ fn plan_shards_and_enforces_scope_boundary_and_flat_schemas() {
     let s1 = &sources[0];
     let s2 = &sources[1];
 
-    // Issue read grant for ONLY source 1 (`s1`); source 2 (`s2`) stays ungranted.
+    // A grant-scoped principal (the hosted tunnel), with a read grant for ONLY
+    // source 1 (`s1`); source 2 (`s2`) stays ungranted.
     let issued = ClientAuthority::new(&h.state, &h.security)
-        .issue("Worker Agent", &[ClientCapability::Read])
+        .issue_ephemeral_hosted_tunnel()
         .unwrap();
     ClientAuthority::new(&h.state, &h.security)
         .grant_read_sources(&issued.client.id, std::slice::from_ref(s1))
@@ -254,6 +255,43 @@ fn plan_shards_and_enforces_scope_boundary_and_flat_schemas() {
     assert_eq!(boundary["provenance_complete"], true);
     assert_eq!(boundary["provenance"].as_array().unwrap().len(), 1);
     assert_eq!(boundary["provenance"][0]["source_id"], *s1);
+
+    // Amendment A: a local app key with no grant at all plans over every chat
+    // of the topic.
+    let local = ClientAuthority::new(&h.state, &h.security)
+        .issue("Local worker", &[ClientCapability::Read])
+        .unwrap();
+    let local_plan = mcp::dispatch(
+        &core,
+        &h.state,
+        mcp::Tier::Local,
+        local.credential(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta,
+                "name": "curation_plan",
+                "arguments": {
+                    "topic": "alpha",
+                    "max_msgs_per_shard": 1,
+                    "include_covered": false
+                }
+            }
+        }),
+        mcp::MODERN,
+        Some("tools/call"),
+        Some("curation_plan"),
+    );
+    assert_eq!(local_plan.status, 200);
+    let local_body = local_plan.body.unwrap();
+    assert_eq!(
+        local_body["result"]["structuredContent"]["total_topic_sources"],
+        2
+    );
+    assert_eq!(local_body["result"]["structuredContent"]["shard_count"], 3);
+    assert!(local_body.to_string().contains(s2));
 
     // Unknown topic returns JSON-RPC invalid params (400).
     let missing_topic = mcp::dispatch(
@@ -1462,10 +1500,6 @@ fn hosted_tunnel_client_cannot_receive_a_curation_grant() {
         .client_curation_topics(&tunnel.client.id)
         .unwrap()
         .is_empty());
-    assert!(!h
-        .state
-        .client_has_curation_grant(&tunnel.client.id)
-        .unwrap());
     assert_eq!(
         h.state.client_policy_revision(&tunnel.client.id).unwrap(),
         revision_before
@@ -1485,22 +1519,18 @@ fn hosted_tunnel_client_cannot_receive_a_curation_grant() {
         )
         .is_err());
 
-    // Regression: an ordinary client is granted exactly as before and its
-    // catalog opens to the write tools.
+    // An ordinary local key needs no grant (Amendment A): the owner API
+    // creates no row for anyone, and the write tools are already listed.
     let worker = owner
         .issue("Worker Agent", &[ClientCapability::Read])
         .unwrap();
-    owner.grant_read_sources(&worker.client.id, &sids).unwrap();
-    assert!(owner
-        .grant_curation_topic(&worker.client.id, TOPIC)
-        .unwrap());
-    assert!(!owner
-        .grant_curation_topic(&worker.client.id, TOPIC)
-        .unwrap());
-    assert_eq!(
-        owner.curation_topics(&worker.client.id).unwrap(),
-        vec![TOPIC.to_owned()]
-    );
+    assert!(matches!(
+        owner.grant_curation_topic(&worker.client.id, TOPIC),
+        Err(IntegrationError::Authority(
+            mind_place_state::StateError::InvalidValue
+        ))
+    ));
+    assert!(owner.curation_topics(&worker.client.id).unwrap().is_empty());
     for tools in listed_tools(&h, worker.credential()) {
         assert_eq!(tools.len(), 10);
         assert!(tools.contains(&"curation_submit".to_owned()));

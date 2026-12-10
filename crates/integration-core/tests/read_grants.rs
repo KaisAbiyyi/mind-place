@@ -1,10 +1,16 @@
 //! MP-7MCP-02 / MP-ADR-006: per-client, per-source read grants (default deny)
 //! and the negative / revocation matrix for the credentialed read dispatcher.
+//!
+//! Accepted Amendment A: grants still decide for every principal that is not
+//! an eligible local one, so the grant cases use the hosted tunnel's
+//! credential (same listener, default deny). Each has a counterpart for an
+//! eligible local key, which reads every chat that is not forgotten.
 //! Synthetic data only; this is not evidence about a real Claude client.
 use mind_place_archive::{ArchiveStore, Capture, Message};
 use mind_place_index::{IndexError, IndexStore};
 use mind_place_integration::{
-    ClientAuthority, IntegrationCore, IntegrationError, ToolBatch, ToolCall, ToolName,
+    mcp::Tier, ClientAuthority, IntegrationCore, IntegrationError, IssuedClient, ToolBatch,
+    ToolCall, ToolName,
 };
 use mind_place_security::SecurityGate;
 use mind_place_state::{ClientCapability as Cap, StateError, StateStore};
@@ -79,6 +85,15 @@ impl Fixture {
     fn core(&self) -> IntegrationCore<'_> {
         IntegrationCore::new(&self.archive, &self.index, &self.security)
     }
+    /// A principal that is not eligible for read-all: the hosted tunnel's
+    /// ephemeral read-only credential, which arrives on the local listener.
+    fn tunnel(&self) -> IssuedClient {
+        self.owner().issue_ephemeral_hosted_tunnel().unwrap()
+    }
+    /// An ordinary local app key with `read` and nothing else.
+    fn local(&self) -> IssuedClient {
+        self.owner().issue("Local app", &[Cap::Read]).unwrap()
+    }
     fn call(name: ToolName, arguments: Value) -> ToolBatch {
         ToolBatch {
             calls: vec![ToolCall { name, arguments }],
@@ -105,6 +120,7 @@ impl Fixture {
         self.core()
             .execute_client_batch(
                 &self.state,
+                Tier::Local,
                 credential,
                 &Self::call(ToolName::MemorySearch, json!({"queries": [text]})),
             )
@@ -114,6 +130,7 @@ impl Fixture {
         self.core()
             .execute_client_batch(
                 &self.state,
+                Tier::Local,
                 credential,
                 &Self::call(
                     ToolName::MemoryFetch,
@@ -129,6 +146,7 @@ impl Fixture {
         self.core()
             .execute_client_batch(
                 &self.state,
+                Tier::Local,
                 credential,
                 &Self::call(ToolName::ContextBuild, json!({"queries": [text]})),
             )
@@ -153,7 +171,7 @@ fn is_unknown_source_error(error: &IntegrationError) -> bool {
 fn default_deny_reads_nothing_across_search_fetch_and_context() {
     let f = Fixture::new();
     let (a, b) = (f.evidence(TEXT_A), f.evidence(TEXT_B));
-    let client = f.owner().issue("No grants", &[Cap::Read]).unwrap();
+    let client = f.tunnel();
     let cred = client.credential();
     assert!(hit_sources(&f.search(cred, "violet").unwrap()).is_empty());
     assert!(hit_sources(&f.search(cred, "amber").unwrap()).is_empty());
@@ -167,7 +185,7 @@ fn default_deny_reads_nothing_across_search_fetch_and_context() {
 fn only_granted_sources_are_visible_and_denial_is_indistinguishable_from_unknown() {
     let f = Fixture::new();
     let (a, b) = (f.evidence(TEXT_A), f.evidence(TEXT_B));
-    let client = f.owner().issue("Reader A", &[Cap::Read]).unwrap();
+    let client = f.tunnel();
     let cred = client.credential();
     assert_eq!(
         f.owner()
@@ -207,7 +225,7 @@ fn only_granted_sources_are_visible_and_denial_is_indistinguishable_from_unknown
 fn request_filters_cannot_widen_the_grant() {
     let f = Fixture::new();
     let (a, b) = (f.evidence(TEXT_A), f.evidence(TEXT_B));
-    let client = f.owner().issue("Reader A", &[Cap::Read]).unwrap();
+    let client = f.tunnel();
     f.owner()
         .grant_read_sources(&client.client.id, std::slice::from_ref(&a.source))
         .unwrap();
@@ -215,6 +233,7 @@ fn request_filters_cannot_widen_the_grant() {
         .core()
         .execute_client_batch(
             &f.state,
+            Tier::Local,
             client.credential(),
             &Fixture::call(
                 ToolName::MemorySearch,
@@ -228,6 +247,7 @@ fn request_filters_cannot_widen_the_grant() {
         .core()
         .execute_client_batch(
             &f.state,
+            Tier::Local,
             client.credential(),
             &Fixture::call(
                 ToolName::MemorySearch,
@@ -242,8 +262,8 @@ fn request_filters_cannot_widen_the_grant() {
 fn clients_are_isolated_from_each_other_and_other_credentials_do_not_inherit() {
     let f = Fixture::new();
     let (a, b) = (f.evidence(TEXT_A), f.evidence(TEXT_B));
-    let one = f.owner().issue("One", &[Cap::Read]).unwrap();
-    let two = f.owner().issue("Two", &[Cap::Read]).unwrap();
+    let one = f.tunnel();
+    let two = f.tunnel();
     f.owner()
         .grant_read_sources(&one.client.id, std::slice::from_ref(&a.source))
         .unwrap();
@@ -268,7 +288,7 @@ fn clients_are_isolated_from_each_other_and_other_credentials_do_not_inherit() {
         &f.fetch(one.credential(), &b).unwrap_err()
     ));
     // A freshly issued client never inherits anyone's grants.
-    let three = f.owner().issue("Three", &[Cap::Read]).unwrap();
+    let three = f.tunnel();
     assert!(hit_sources(&f.search(three.credential(), "violet").unwrap()).is_empty());
 }
 
@@ -310,7 +330,7 @@ fn grants_are_not_a_capability_and_legacy_bits_confer_no_scope() {
 fn revoke_applies_to_the_next_request_and_regrant_restores_it() {
     let f = Fixture::new();
     let a = f.evidence(TEXT_A);
-    let client = f.owner().issue("Reader", &[Cap::Read]).unwrap();
+    let client = f.tunnel();
     let cred = client.credential();
     f.owner()
         .grant_read_sources(&client.client.id, std::slice::from_ref(&a.source))
@@ -359,13 +379,14 @@ fn grant_change_during_an_in_flight_request_fails_closed_without_evidence() {
         ],
     };
     for trigger in [2usize, 4, 6] {
-        let client = f.owner().issue("In flight", &[Cap::Read]).unwrap();
+        let client = f.tunnel();
         f.owner()
             .grant_read_sources(&client.client.id, std::slice::from_ref(&a.source))
             .unwrap();
         let mut seen = 0usize;
         let outcome = f.core().execute_client_batch_observed(
             &f.state,
+            Tier::Local,
             client.credential(),
             &batch,
             &mut || {
@@ -385,21 +406,25 @@ fn grant_change_during_an_in_flight_request_fails_closed_without_evidence() {
     }
     // Granting (a policy change too) during a request also fails closed.
     let other = f.evidence(TEXT_B);
-    let client = f.owner().issue("In flight grant", &[Cap::Read]).unwrap();
+    let client = f.tunnel();
     f.owner()
         .grant_read_sources(&client.client.id, std::slice::from_ref(&a.source))
         .unwrap();
     let mut seen = 0usize;
-    let outcome =
-        f.core()
-            .execute_client_batch_observed(&f.state, client.credential(), &batch, &mut || {
-                seen += 1;
-                if seen == 3 {
-                    f.owner()
-                        .grant_read_sources(&client.client.id, std::slice::from_ref(&other.source))
-                        .unwrap();
-                }
-            });
+    let outcome = f.core().execute_client_batch_observed(
+        &f.state,
+        Tier::Local,
+        client.credential(),
+        &batch,
+        &mut || {
+            seen += 1;
+            if seen == 3 {
+                f.owner()
+                    .grant_read_sources(&client.client.id, std::slice::from_ref(&other.source))
+                    .unwrap();
+            }
+        },
+    );
     assert!(matches!(outcome, Err(IntegrationError::AccessDenied)));
 }
 
@@ -407,7 +432,7 @@ fn grant_change_during_an_in_flight_request_fails_closed_without_evidence() {
 fn rotation_keeps_grants_for_the_new_credential_and_kills_the_old_one() {
     let f = Fixture::new();
     let a = f.evidence(TEXT_A);
-    let client = f.owner().issue("Rotating", &[Cap::Read]).unwrap();
+    let client = f.tunnel();
     f.owner()
         .grant_read_sources(&client.client.id, std::slice::from_ref(&a.source))
         .unwrap();
@@ -550,4 +575,202 @@ fn owner_ui_source_id_matches_the_id_the_index_and_mcp_use() {
     );
     // Providers without a canonical namespace are never offered for grants.
     assert!(mind_place_index::conversation_source_id("unknown-provider", CONV_A).is_none());
+}
+
+// ---- Amendment A: the eligible local key ---------------------------------
+
+fn unknown_evidence(like: &Evidence) -> Evidence {
+    Evidence {
+        source: format!("src:v1:{}", "0".repeat(64)),
+        archive: like.archive.clone(),
+        snapshot: like.snapshot.clone(),
+    }
+}
+
+#[test]
+fn a_local_read_key_with_no_grant_rows_reads_every_chat_including_later_imports() {
+    let f = Fixture::new();
+    let (a, b) = (f.evidence(TEXT_A), f.evidence(TEXT_B));
+    let client = f.local();
+    let cred = client.credential();
+    assert!(f
+        .owner()
+        .read_sources(&client.client.id)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        hit_sources(&f.search(cred, "violet").unwrap()),
+        [a.source.clone()]
+    );
+    assert_eq!(
+        hit_sources(&f.search(cred, "amber").unwrap()),
+        [b.source.clone()]
+    );
+    assert!(f.fetch(cred, &a).is_ok() && f.fetch(cred, &b).is_ok());
+    let context = f.context(cred, "amber lighthouse").unwrap().to_string();
+    assert!(context.contains(&b.source));
+    // A chat imported after the key was issued is readable at once.
+    f.archive
+        .save(capture(
+            "33333333-4444-4555-8666-777777777777",
+            "mC",
+            "teal harbour charlie",
+        ))
+        .unwrap();
+    f.index.sync(&f.archive, &f.state).unwrap();
+    assert_eq!(hit_sources(&f.search(cred, "harbour").unwrap()).len(), 1);
+}
+
+#[test]
+fn rows_do_not_narrow_a_local_key_and_an_unknown_id_stays_unknown() {
+    let f = Fixture::new();
+    let (a, b) = (f.evidence(TEXT_A), f.evidence(TEXT_B));
+    let client = f.local();
+    let cred = client.credential();
+    f.owner()
+        .grant_read_sources(&client.client.id, std::slice::from_ref(&a.source))
+        .unwrap();
+    assert!(f.fetch(cred, &a).is_ok() && f.fetch(cred, &b).is_ok());
+    assert!(is_unknown_source_error(
+        &f.fetch(cred, &unknown_evidence(&b)).unwrap_err()
+    ));
+    f.owner()
+        .revoke_all_read_sources(&client.client.id)
+        .unwrap();
+    assert!(f.fetch(cred, &a).is_ok() && f.fetch(cred, &b).is_ok());
+}
+
+#[test]
+fn request_filters_narrow_but_never_widen_a_local_key() {
+    let f = Fixture::new();
+    let (a, b) = (f.evidence(TEXT_A), f.evidence(TEXT_B));
+    let client = f.local();
+    let only_b = f
+        .core()
+        .execute_client_batch(
+            &f.state,
+            Tier::Local,
+            client.credential(),
+            &Fixture::call(
+                ToolName::MemorySearch,
+                json!({"queries": ["lighthouse", "spacecraft"],
+                       "filters": {"source_ids": [b.source]}}),
+            ),
+        )
+        .unwrap();
+    let hits = hit_sources(&only_b.results[0].result);
+    assert_eq!(hits, [b.source.clone()]);
+    assert!(!hits.contains(&a.source));
+}
+
+#[test]
+fn withdrawing_read_disabling_rotating_and_locking_still_stop_a_local_key() {
+    let f = Fixture::new();
+    let a = f.evidence(TEXT_A);
+    let client = f.local();
+    let id = client.client.id.clone();
+    let denied = |result: Result<Value, IntegrationError>| {
+        matches!(result, Err(IntegrationError::AccessDenied))
+    };
+    f.owner().set_capability(&id, Cap::Read, false).unwrap();
+    assert!(denied(f.search(client.credential(), "violet")));
+    f.owner().set_capability(&id, Cap::Read, true).unwrap();
+    let rotated = f.owner().rotate(&id).unwrap();
+    assert!(denied(f.search(client.credential(), "violet")));
+    assert!(f.fetch(rotated.credential(), &a).is_ok());
+    f.owner().set_enabled(&id, false).unwrap();
+    assert!(denied(f.search(rotated.credential(), "violet")));
+    f.owner().set_enabled(&id, true).unwrap();
+    f.security.lock();
+    assert!(matches!(
+        f.search(rotated.credential(), "violet"),
+        Err(IntegrationError::Locked)
+    ));
+}
+
+#[test]
+fn a_policy_change_racing_a_local_read_discards_the_batch() {
+    let f = Fixture::new();
+    let batch = ToolBatch {
+        calls: vec![
+            ToolCall {
+                name: ToolName::MemorySearch,
+                arguments: json!({"queries": ["violet"]}),
+            };
+            2
+        ],
+    };
+    let a = f.evidence(TEXT_A);
+    // Revoke, disable, withdraw read, and add a (for this key inert) grant row.
+    for change in 0..4 {
+        for trigger in [2usize, 4, 6] {
+            let client = f.local();
+            let id = client.client.id.clone();
+            let mut seen = 0usize;
+            let outcome = f.core().execute_client_batch_observed(
+                &f.state,
+                Tier::Local,
+                client.credential(),
+                &batch,
+                &mut || {
+                    seen += 1;
+                    if seen == trigger {
+                        match change {
+                            0 => f.owner().revoke(&id).unwrap(),
+                            1 => f.owner().set_enabled(&id, false).unwrap(),
+                            2 => f.owner().set_capability(&id, Cap::Read, false).unwrap(),
+                            _ => {
+                                f.owner()
+                                    .grant_read_sources(&id, std::slice::from_ref(&a.source))
+                                    .unwrap();
+                            }
+                        }
+                    }
+                },
+            );
+            assert!(
+                matches!(outcome, Err(IntegrationError::AccessDenied)),
+                "change {change} at recheck {trigger} must discard the whole batch"
+            );
+        }
+    }
+}
+
+/// R5: read-all never materializes ids, so a library larger than the per-client
+/// grant cap is readable in full.
+#[test]
+#[ignore = "slow (about 15 minutes in a debug build): writes 10,001 synthetic captures"]
+fn a_library_larger_than_the_grant_cap_is_readable_by_a_local_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = ArchiveStore::open(dir.path().join("archive-v1")).unwrap();
+    let state = StateStore::open(dir.path().join("state.sqlite3")).unwrap();
+    let index = IndexStore::open(dir.path().join("index.sqlite3")).unwrap();
+    let total = mind_place_state::MAX_READ_GRANTS_PER_CLIENT + 1;
+    for n in 0..total {
+        let conversation = format!("{n:08x}-2222-4333-8444-555555555555");
+        let text = if n + 1 == total {
+            "uniqueneedle last chat".to_owned()
+        } else {
+            format!("filler chat {n}")
+        };
+        archive
+            .save(capture(&conversation, &format!("m{n}"), &text))
+            .unwrap();
+    }
+    index.sync(&archive, &state).unwrap();
+    let security = SecurityGate::open(dir.path().join("security.json")).unwrap();
+    security.initialize(b"test-secret-123").unwrap();
+    let client = ClientAuthority::new(&state, &security)
+        .issue("Local app", &[Cap::Read])
+        .unwrap();
+    let core = IntegrationCore::new(&archive, &index, &security);
+    let reply = core
+        .execute_client_batch(
+            &state,
+            Tier::Local,
+            client.credential(),
+            &Fixture::call(ToolName::MemorySearch, json!({"queries": ["uniqueneedle"]})),
+        )
+        .unwrap();
+    assert_eq!(hit_sources(&reply.results[0].result).len(), 1);
 }

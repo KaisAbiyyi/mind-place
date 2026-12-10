@@ -1,7 +1,7 @@
 use mind_place_archive::{ArchiveStore, Capture, Message};
 use mind_place_index::IndexStore;
 use mind_place_integration::{
-    ClientAuthority, IntegrationCore, IntegrationError, ToolBatch, ToolCall, ToolName,
+    mcp::Tier, ClientAuthority, IntegrationCore, IntegrationError, ToolBatch, ToolCall, ToolName,
 };
 use mind_place_security::SecurityGate;
 use mind_place_state::{ClientCapability as Cap, StateStore};
@@ -107,8 +107,12 @@ fn locked_owner_cannot_issue_or_read_and_tokens_are_never_stored_plaintext() {
     );
     f.security.lock();
     assert!(matches!(
-        f.core()
-            .execute_client_batch(&f.state, client.credential(), &Fixture::batch()),
+        f.core().execute_client_batch(
+            &f.state,
+            Tier::Local,
+            client.credential(),
+            &Fixture::batch()
+        ),
         Err(IntegrationError::Locked)
     ));
 }
@@ -132,27 +136,51 @@ fn read_is_not_write_or_admin_and_admin_is_not_implicit_read() {
         .unwrap();
     assert!(matches!(
         f.core()
-            .execute_client_batch(&f.state, admin.credential(), &Fixture::batch()),
+            .execute_client_batch(&f.state, Tier::Local, admin.credential(), &Fixture::batch()),
         Err(IntegrationError::AccessDenied)
     ));
-    // Default deny: a read credential with no source grants discloses nothing.
+    // An eligible local key reads every chat with no source grant at all
+    // (Amendment A).
+    let local = f
+        .core()
+        .execute_client_batch(
+            &f.state,
+            Tier::Local,
+            reader.credential(),
+            &Fixture::batch(),
+        )
+        .unwrap();
+    assert_eq!(local.results[0].result["hits"][0]["message_id"], "msg-1");
+    // Default deny is unchanged for any other principal: the hosted tunnel's
+    // credential discloses nothing without source grants.
+    let scoped = f.owner().issue_ephemeral_hosted_tunnel().unwrap();
     let denied = f
         .core()
-        .execute_client_batch(&f.state, reader.credential(), &Fixture::batch())
+        .execute_client_batch(
+            &f.state,
+            Tier::Local,
+            scoped.credential(),
+            &Fixture::batch(),
+        )
         .unwrap();
     assert!(denied.results[0].result["hits"]
         .as_array()
         .unwrap()
         .is_empty());
     f.owner()
-        .grant_read_sources(&reader.client.id, &[f.source_id()])
+        .grant_read_sources(&scoped.client.id, &[f.source_id()])
         .unwrap();
     let result = f
         .core()
-        .execute_client_batch(&f.state, reader.credential(), &Fixture::batch())
+        .execute_client_batch(
+            &f.state,
+            Tier::Local,
+            scoped.credential(),
+            &Fixture::batch(),
+        )
         .unwrap();
     assert_eq!(result.results[0].result["hits"][0]["message_id"], "msg-1");
-    let audit = f.state.client_audit(&reader.client.id, 10).unwrap();
+    let audit = f.state.client_audit(&scoped.client.id, 10).unwrap();
     assert_eq!(audit[0].event, "read_completed");
     assert_eq!(audit[1].event, "read_attempt");
     assert_eq!(audit[2].event, "capability_granted");
@@ -172,12 +200,21 @@ fn immediate_capability_revoke_disable_rotation_and_terminal_revoke() {
     let id = &client.client.id;
     assert!(f
         .core()
-        .execute_client_batch(&f.state, client.credential(), &Fixture::batch())
+        .execute_client_batch(
+            &f.state,
+            Tier::Local,
+            client.credential(),
+            &Fixture::batch()
+        )
         .is_ok());
     f.owner().set_capability(id, Cap::Read, false).unwrap();
     assert!(matches!(
-        f.core()
-            .execute_client_batch(&f.state, client.credential(), &Fixture::batch()),
+        f.core().execute_client_batch(
+            &f.state,
+            Tier::Local,
+            client.credential(),
+            &Fixture::batch()
+        ),
         Err(IntegrationError::AccessDenied)
     ));
     assert!(f.owner().authorize(client.credential(), Cap::Write).is_ok());
@@ -196,8 +233,12 @@ fn immediate_capability_revoke_disable_rotation_and_terminal_revoke() {
     assert!(f.owner().authorize(rotated.credential(), Cap::Read).is_ok());
     f.owner().revoke(id).unwrap();
     assert!(matches!(
-        f.core()
-            .execute_client_batch(&f.state, rotated.credential(), &Fixture::batch()),
+        f.core().execute_client_batch(
+            &f.state,
+            Tier::Local,
+            rotated.credential(),
+            &Fixture::batch()
+        ),
         Err(IntegrationError::AccessDenied)
     ));
     assert!(f.owner().set_enabled(id, true).is_err());
@@ -254,7 +295,7 @@ fn malformed_and_unknown_credentials_are_not_accepted() {
     ] {
         assert!(f
             .core()
-            .execute_client_batch(&f.state, &fake, &Fixture::batch())
+            .execute_client_batch(&f.state, Tier::Local, &fake, &Fixture::batch())
             .is_err());
     }
     assert!(f.owner().issue("No grant", &[]).is_err());

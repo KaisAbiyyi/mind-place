@@ -24,7 +24,7 @@ pub mod output_boundary;
 pub mod remote_read;
 pub mod secret_shield;
 pub mod transport;
-pub use clients::{ClientAuthority, IssuedClient, CREDENTIAL_PREFIX};
+pub use clients::{ClientAuthority, IssuedClient, ReadScope, CREDENTIAL_PREFIX};
 pub use curation_gate::{
     build_curation_plan, compute_plan_sha256, extract_char_span, ingest_curation_submissions,
     sha256_span_digest, ConflictReason, CurationIngestReceipt, CurationIngestRequest, CurationPlan,
@@ -46,6 +46,47 @@ const REMOTE_SNIPPET: &str = "[snippet withheld: open the message with memory_fe
 pub(crate) enum Disclosure {
     Local,
     Remote,
+}
+
+/// Where one batch's source scope comes from.
+#[derive(Clone, Copy)]
+pub(crate) enum BatchScope<'a> {
+    /// Trusted internal caller: no allow-list.
+    Owner,
+    /// Trusted internal caller with a server-derived allow-list.
+    Allow(&'a [String]),
+    /// A credentialed client, scope chosen by `clients` (Amendment A).
+    Client(&'a ReadScope),
+}
+
+impl<'a> BatchScope<'a> {
+    fn internal(scope: Option<&'a [String]>) -> Self {
+        scope.map_or(Self::Owner, Self::Allow)
+    }
+
+    pub(crate) fn allow_list(self) -> Option<&'a [String]> {
+        match self {
+            Self::Owner => None,
+            Self::Allow(sources) => Some(sources),
+            Self::Client(read) => read.allow_list(),
+        }
+    }
+
+    /// Under read-all there is no allow-list to hide a forgotten source behind,
+    /// so it has to be made to look unknown explicitly.
+    fn conceals_hidden_ids(self) -> bool {
+        matches!(self, Self::Client(ReadScope::AllVisible { .. }))
+    }
+}
+
+/// A canonical source id, the only form redaction authority accepts.
+fn is_canonical_source_id(id: &str) -> bool {
+    id.strip_prefix("src:v1:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 pub const CONTRACT_VERSION: u32 = 1;
@@ -453,7 +494,7 @@ impl<'a> IntegrationCore<'a> {
             batch,
             authorize_read,
             visible,
-            scope,
+            BatchScope::internal(scope),
         )
     }
 
@@ -473,7 +514,7 @@ impl<'a> IntegrationCore<'a> {
             batch,
             authorize_read,
             visible,
-            scope,
+            BatchScope::internal(scope),
         )
     }
 
@@ -484,8 +525,9 @@ impl<'a> IntegrationCore<'a> {
         batch: &ToolBatch,
         mut authorize_read: impl FnMut() -> Result<()>,
         visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
-        scope: Option<&[String]>,
+        batch_scope: BatchScope<'_>,
     ) -> Result<ToolBatchResponse> {
+        let scope = batch_scope.allow_list();
         if batch.calls.is_empty() || batch.calls.len() > MAX_BATCH_CALLS {
             return Err(IntegrationError::InvalidRequest);
         }
@@ -542,6 +584,14 @@ impl<'a> IntegrationCore<'a> {
                         if granted.binary_search(&request.source_id).is_err() {
                             return Err(IntegrationError::Index(IndexError::InvalidQuery));
                         }
+                    }
+                    // Amendment A §3.3: a forgotten source fails exactly like
+                    // an unknown one, before any stale index row is followed.
+                    if batch_scope.conceals_hidden_ids()
+                        && is_canonical_source_id(&request.source_id)
+                        && !visible.is_visible(&request.source_id)?
+                    {
+                        return Err(IntegrationError::Index(IndexError::InvalidQuery));
                     }
                     let mut check = || self.check_index(lease, &mut authorize_read);
                     // Remote replies mask each whole message before the
@@ -607,13 +657,13 @@ impl<'a> IntegrationCore<'a> {
                     let request: CurationPlanRequest =
                         serde_json::from_value(call.arguments.clone())
                             .map_err(|_| IntegrationError::InvalidArguments)?;
-                    let plan = curation_gate::build_curation_plan(
+                    let plan = curation_gate::build_curation_plan_for(
                         self,
                         state,
                         &request,
                         &mut authorize_read,
                         visible,
-                        scope,
+                        batch_scope,
                     )?;
                     serde_json::to_value(plan).map_err(|_| IntegrationError::Serialization)?
                 }

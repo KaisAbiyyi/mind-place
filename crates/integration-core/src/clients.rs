@@ -1,6 +1,9 @@
 //! Phase 3B trusted-owner provisioning and credential-gated reads.
 //! No network transport; never expose owner methods to external clients.
-use crate::{Disclosure, IntegrationCore, IntegrationError, Result, ToolBatch, ToolBatchResponse};
+use crate::{
+    mcp, BatchScope, Disclosure, IntegrationCore, IntegrationError, Result, ToolBatch,
+    ToolBatchResponse,
+};
 use mind_place_security::SecurityGate;
 use mind_place_state::{ClientCapability, ClientRecord, StateStore};
 use serde_json::Value;
@@ -22,6 +25,56 @@ pub fn is_cloud_client_id(id: &str) -> bool {
 /// inventory management or startup orphan sweeps cannot collide with user clients.
 pub fn is_reserved_hosted_tunnel_name(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(HOSTED_TUNNEL_CLIENT_NAME)
+}
+
+/// Amendment A §2, conditions L1, L3 and L4 of an "eligible local principal":
+/// the request arrived on the local listener and the client is neither a cloud
+/// registration nor the hosted tunnel. The tunnel helper dials the same loopback
+/// listener, so L4 is what keeps hosted ChatGPT on its per-source grants. L2 (an
+/// enabled client holding `read`) is checked live by the caller's authorization.
+///
+/// `tier_is_local` always comes from the listener the request arrived on, never
+/// from the credential or anything the caller sends.
+pub(crate) fn local_principal_eligible(tier_is_local: bool, client: &ClientRecord) -> bool {
+    tier_is_local
+        && !is_cloud_client_id(&client.id)
+        && !is_reserved_hosted_tunnel_name(&client.display_name)
+}
+
+/// [`local_principal_eligible`] for an already authenticated client id. An
+/// unknown client is not eligible.
+pub(crate) fn is_eligible_local_principal(
+    state: &StateStore,
+    tier_is_local: bool,
+    client_id: &str,
+) -> Result<bool> {
+    Ok(state
+        .client(client_id)?
+        .is_some_and(|client| local_principal_eligible(tier_is_local, &client)))
+}
+
+/// Which sources one credentialed request may read (Amendment A §3). Chosen
+/// here from the tier and the principal; the state layer keeps returning the
+/// per-source grant list and never means "all".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadScope {
+    /// An eligible local principal: every source that is not redacted or
+    /// forgotten, including ones saved later. Never materialized as a list.
+    AllVisible { client_id: String },
+    /// Everyone else: exactly the owner's per-source grants (sorted), default
+    /// deny.
+    Sources(Vec<String>),
+}
+
+impl ReadScope {
+    /// The hard source allow-list, or `None` when every visible source is in
+    /// scope. Redaction is enforced separately in both cases.
+    pub fn allow_list(&self) -> Option<&[String]> {
+        match self {
+            Self::AllVisible { .. } => None,
+            Self::Sources(sources) => Some(sources),
+        }
+    }
 }
 
 /// Secret is intentionally not Debug/Serialize/Clone.
@@ -158,31 +211,12 @@ impl<'a> ClientAuthority<'a> {
         self.security.validate_lease(lease)?;
         Ok(sources)
     }
-    /// MP-R1-WP05: let a client stage curated records for exactly one topic.
-    /// Owner-only, requires a live unlock lease. The legacy `write`/`admin`
-    /// capability bits confer nothing; only this explicit grant does, and the
-    /// client still needs read grants for every source it cites.
-    ///
-    /// MP-R1-WP08: the ephemeral hosted-tunnel credential is read-only by
-    /// contract and must never receive curation write authority. The reserved
-    /// display name is checked before any state mutation (no side effect on
-    /// rejection) and an unknown client or failed lookup fails closed. Display
-    /// names are immutable after issue and `issue()` refuses the reserved
-    /// name, so the name identifies only `issue_ephemeral_hosted_tunnel()`.
-    pub fn grant_curation_topic(&self, id: &str, topic_id: &str) -> Result<bool> {
-        let lease = self.security.require_unlocked()?;
-        let client = self
-            .state
-            .client(id)?
-            .ok_or(mind_place_state::StateError::InvalidValue)?;
-        // MP-ADR-018 D5: the cloud tier is read-only, so a cloud registration
-        // never receives curation write authority either.
-        if is_reserved_hosted_tunnel_name(&client.display_name) || is_cloud_client_id(id) {
-            return Err(mind_place_state::StateError::InvalidValue.into());
-        }
-        let changed = self.state.grant_client_curation_topic(id, topic_id)?;
-        self.security.validate_lease(lease)?;
-        Ok(changed)
+    /// Retired by Amendment A (decision Y): curated staging needs no per-topic
+    /// grant, so this fails closed with no side effect. Existing
+    /// `curate_topic:` rows are inert; they can still be listed and revoked.
+    pub fn grant_curation_topic(&self, _id: &str, _topic_id: &str) -> Result<bool> {
+        self.security.require_unlocked()?;
+        Err(mind_place_state::StateError::InvalidValue.into())
     }
     pub fn revoke_curation_topic(&self, id: &str, topic_id: &str) -> Result<bool> {
         let lease = self.security.require_unlocked()?;
@@ -278,13 +312,18 @@ impl IntegrationCore<'_> {
     /// Read requests use the SAME unlock lease as Phase 3A, and current
     /// authoritative client capability is checked at every callback.
     /// No credentials, queries or source contents enter the audit.
+    ///
+    /// `tier` is the listener the request arrived on. Only on [`mcp::Tier::Local`]
+    /// can the credential be an eligible local principal that reads every
+    /// visible source (Amendment A decision Z).
     pub fn execute_client_batch(
         &self,
         state: &StateStore,
+        tier: mcp::Tier<'_>,
         credential: &str,
         batch: &ToolBatch,
     ) -> Result<ToolBatchResponse> {
-        self.execute_client_batch_observed(state, credential, batch, &mut || {})
+        self.execute_client_batch_observed(state, tier, credential, batch, &mut || {})
     }
 
     /// Test seam (not for production callers): `observe` runs at the start of
@@ -294,6 +333,7 @@ impl IntegrationCore<'_> {
     pub fn execute_client_batch_observed(
         &self,
         state: &StateStore,
+        tier: mcp::Tier<'_>,
         credential: &str,
         batch: &ToolBatch,
         observe: &mut dyn FnMut(),
@@ -303,7 +343,15 @@ impl IntegrationCore<'_> {
         let _privacy = self.disclosure_fence()?;
         self.security.require_unlocked()?;
         let hash = credential_hash(credential)?;
-        self.execute_client_batch_hash_observed(state, &hash, batch, Disclosure::Local, observe)
+        let local_listener = matches!(tier, mcp::Tier::Local);
+        self.execute_client_batch_hash_observed(
+            state,
+            &hash,
+            batch,
+            Disclosure::Local,
+            local_listener,
+            observe,
+        )
     }
 
     /// MP-R1-WP08: the same credential-gated read, keyed by the stored
@@ -317,7 +365,14 @@ impl IntegrationCore<'_> {
         hash: &str,
         batch: &ToolBatch,
     ) -> Result<ToolBatchResponse> {
-        self.execute_client_batch_hash_observed(state, hash, batch, Disclosure::Remote, &mut || {})
+        self.execute_client_batch_hash_observed(
+            state,
+            hash,
+            batch,
+            Disclosure::Remote,
+            false,
+            &mut || {},
+        )
     }
 
     fn execute_client_batch_hash_observed(
@@ -326,6 +381,7 @@ impl IntegrationCore<'_> {
         hash: &str,
         batch: &ToolBatch,
         disclosure: Disclosure,
+        local_listener: bool,
         observe: &mut dyn FnMut(),
     ) -> Result<ToolBatchResponse> {
         let observe = std::cell::RefCell::new(observe);
@@ -339,8 +395,9 @@ impl IntegrationCore<'_> {
         self.security.require_unlocked()?;
         let hash = hash.to_owned();
         // One consistent snapshot of the credential, its policy revision and
-        // its read grants. A credential with no grants reads nothing (default
-        // deny) but is otherwise a normal, authenticated client.
+        // its read grants. Outside the eligible local principals a credential
+        // with no grants reads nothing (default deny) but is otherwise a
+        // normal, authenticated client.
         let scope = match state.authorize_client_read_scope(&hash)? {
             Some(scope) => scope,
             None => {
@@ -350,18 +407,32 @@ impl IntegrationCore<'_> {
         };
         let client = scope.client_id.clone();
         let revision = scope.policy_revision;
-        let mut granted = scope.sources;
-        granted.sort();
-        granted.dedup();
+        // Decision Z: an eligible local principal reads every visible source and
+        // its grant rows are inert. Client id and display name are immutable,
+        // so this cannot change during the request.
+        let read = if is_eligible_local_principal(state, local_listener, &client)? {
+            ReadScope::AllVisible {
+                client_id: client.clone(),
+            }
+        } else {
+            let mut granted = scope.sources;
+            granted.sort();
+            granted.dedup();
+            ReadScope::Sources(granted)
+        };
         state.audit_client_read(Some(&client), "read_attempt")?;
         // Check direct source filters before accessing any raw/index bytes.
         // Only ids the client is GRANTED are tested for redaction: an ungranted
         // id must behave exactly like an unknown one (empty result or
         // InvalidQuery), so a forgotten source it never had access to is not
-        // distinguishable from a source that was merely never granted.
+        // distinguishable from a source that was merely never granted. Under
+        // `AllVisible` every id would count as granted, so nothing is tested
+        // here: a forgotten source must behave like an unknown one.
         for call in &batch.calls {
             for_each_source_ref(&call.arguments, |source| {
-                if granted.binary_search(&source.to_owned()).is_ok()
+                if read
+                    .allow_list()
+                    .is_some_and(|granted| granted.binary_search(&source.to_owned()).is_ok())
                     && state.source_is_redacted(source)?
                 {
                     return Err(IntegrationError::AccessDenied);
@@ -398,7 +469,7 @@ impl IntegrationCore<'_> {
                 batch,
                 authorize,
                 &mut mind_place_index::AuthorityVisibility(state),
-                Some(&granted),
+                BatchScope::Client(&read),
             )
         };
         let result = match run() {
@@ -413,7 +484,9 @@ impl IntegrationCore<'_> {
         let result = result.and_then(|response| {
             for item in &response.results {
                 reject_redacted_sources(state, &item.result)?;
-                reject_out_of_scope_results(&granted, &item.result)?;
+                if let Some(granted) = read.allow_list() {
+                    reject_out_of_scope_results(granted, &item.result)?;
+                }
             }
             authorize()?;
             Ok(response)

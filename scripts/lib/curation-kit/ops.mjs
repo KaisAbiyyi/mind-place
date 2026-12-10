@@ -74,7 +74,7 @@ function planSummary(plan, existing) {
   };
 }
 
-/** `plan`: calls curation_plan (this registers the run for this key when it holds the topic grant). */
+/** `plan`: calls curation_plan (this registers the run for this key when it is a local app key with read). */
 export async function planRun(client, { topic, profile, sources, includeCovered, maxShards }) {
   const args = { topic };
   if (profile) args.profile = profile;

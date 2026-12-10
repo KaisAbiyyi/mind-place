@@ -1074,10 +1074,21 @@ mod tests {
     async fn grant_revocation_during_queueing_denies_revoked_grant_without_affecting_disjoint_client(
     ) {
         let f = setup_concurrency_fixture();
+        // Grant rows decide only for a principal that is not an eligible local
+        // one, so client A here is the hosted tunnel's credential.
+        let tunnel = {
+            let state = StateStore::open(&f.state_path).unwrap();
+            let owner = crate::ClientAuthority::new(&state, &f.security);
+            let issued = owner.issue_ephemeral_hosted_tunnel().unwrap();
+            owner
+                .grant_read_sources(&issued.client.id, std::slice::from_ref(&f.source_a))
+                .unwrap();
+            issued
+        };
         let guard = f.ctx.serial.clone().lock_owned().await;
         let task_a = tokio::spawn(dispatch_parsed_request(
             f.ctx.clone(),
-            Zeroizing::new(f.token_a.clone()),
+            Zeroizing::new(tunnel.credential().to_owned()),
             search_rpc("alpha-secret-phrase"),
             mcp::CLAUDE_LEGACY.to_string(),
             None,
@@ -1095,7 +1106,7 @@ mod tests {
         {
             let state = StateStore::open(&f.state_path).unwrap();
             crate::ClientAuthority::new(&state, &f.security)
-                .revoke_read_sources(&f.client_a_id, std::slice::from_ref(&f.source_a))
+                .revoke_read_sources(&tunnel.client.id, std::slice::from_ref(&f.source_a))
                 .unwrap();
         }
         drop(guard);

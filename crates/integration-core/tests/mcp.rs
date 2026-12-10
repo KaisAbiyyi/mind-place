@@ -121,7 +121,8 @@ fn modern_wire_has_discovery_tools_and_verified_evidence() {
             .as_array()
             .unwrap()
             .len(),
-        8
+        // Amendment A: a local app key also sees the two staging tools.
+        10
     );
     let hit = f.call(
         "tools/call",
@@ -220,10 +221,15 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
             .as_array()
             .unwrap()
             .clone();
-        assert_eq!(tools.len(), 8);
-        assert!(tools
-            .iter()
-            .all(|tool| tool["annotations"]["readOnlyHint"] == true));
+        // Eight reads plus the two staging tools a local app key sees.
+        assert_eq!(tools.len(), 10);
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+                .count(),
+            8
+        );
 
         let search = dispatch(
             &f.core(),
@@ -460,8 +466,10 @@ async fn real_http_deny_rebinding_origin_and_locked_epoch() {
 
     // 3E: simulate remote tunnel requests at the sole local origin, without
     // pretending that an external OpenAI account/network has been exercised.
+    // The real hosted-tunnel issuance path: the same listener as local apps,
+    // so only its identity keeps it default deny and read-only.
     let hosted = ClientAuthority::new(&f.state, &f.security)
-        .issue("Simulated hosted reader", &[ClientCapability::Read])
+        .issue_ephemeral_hosted_tunnel()
         .unwrap();
     ClientAuthority::new(&f.state, &f.security)
         .grant_read_sources(&hosted.client.id, std::slice::from_ref(&f.source))
@@ -739,18 +747,23 @@ async fn real_http_deny_rebinding_origin_and_locked_epoch() {
         .as_str()
         .unwrap()
         .to_owned();
-    let client_b = ClientAuthority::new(&f.state, &f.security)
-        .issue("Disjoint client B", &[ClientCapability::Read])
-        .unwrap();
-    ClientAuthority::new(&f.state, &f.security)
-        .grant_read_sources(&client_b.client.id, std::slice::from_ref(&source2))
-        .unwrap();
-    let token_b = client_b.credential().to_string();
+    // Disjoint scopes exist only for grant-scoped principals (a local app key
+    // reads every chat), so both sides here are hosted-tunnel credentials.
+    let scoped = |source: &String| {
+        let owner = ClientAuthority::new(&f.state, &f.security);
+        let issued = owner.issue_ephemeral_hosted_tunnel().unwrap();
+        owner
+            .grant_read_sources(&issued.client.id, std::slice::from_ref(source))
+            .unwrap();
+        issued.credential().to_string()
+    };
+    let token_a = scoped(&f.source);
+    let token_b = scoped(&source2);
     let mut disjoint_tasks = Vec::new();
     for i in 0..8 {
         let (tok, q) = if i % 2 == 0 {
             (
-                f.token.clone(),
+                token_a.clone(),
                 if i % 4 == 0 {
                     "amber eclipse"
                 } else {

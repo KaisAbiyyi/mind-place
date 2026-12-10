@@ -139,8 +139,8 @@ fn read_catalog(include: impl Fn(ToolName) -> bool) -> Vec<Value> {
 }
 
 /// The curated write tools. Not annotated read-only, so clients can ask the
-/// owner before running them. Listed only to credentials that hold a
-/// curation grant (see `dispatch`).
+/// owner before running them. Listed only to eligible local principals (see
+/// `dispatch`).
 pub fn write_catalog() -> Vec<Value> {
     write_tool_catalog()
         .into_iter()
@@ -272,12 +272,12 @@ fn still_authorized(
 }
 
 /// The tool catalog for a tier. On the cloud tier the write catalog is never
-/// added and the curation grant is not even consulted.
-fn catalog_for(tier: Tier<'_>, has_curation_grant: impl FnOnce() -> bool) -> Vec<Value> {
+/// added and eligibility is not even consulted.
+fn catalog_for(tier: Tier<'_>, eligible_local: impl FnOnce() -> bool) -> Vec<Value> {
     match tier {
         Tier::Local => {
             let mut tools = catalog();
-            if has_curation_grant() {
+            if eligible_local() {
                 tools.extend(write_catalog());
             }
             tools
@@ -453,11 +453,12 @@ pub fn dispatch(
             if params.get("cursor").is_some() {
                 return McpReply::error(400, id, -32602, "Invalid params");
             }
-            // Local tier: write tools are advertised only to a credential that
-            // holds an owner-issued curation grant; everyone else sees the
-            // read-only catalog exactly as before. Cloud tier: read only.
+            // Local tier: write tools are advertised only to an eligible local
+            // principal; everyone else on this listener (the hosted tunnel
+            // included) sees the read-only catalog. Cloud tier: read only.
             let tools = catalog_for(tier, || {
-                state.client_has_curation_grant(&client_id).unwrap_or(false)
+                crate::clients::is_eligible_local_principal(state, true, &client_id)
+                    .unwrap_or(false)
             });
             if modern {
                 json!({"resultType":"complete","tools":tools,"ttlMs":0,"cacheScope":"private","_meta":meta()})
@@ -480,7 +481,9 @@ pub fn dispatch(
                     // can never be reached with a cloud principal.
                     Authenticated::Cloud { .. } => return cloud_write_refused(id),
                 };
-                match core.execute_client_curation_write(state, bearer, write_tool, &arguments) {
+                match core
+                    .execute_client_curation_write(state, tier, bearer, write_tool, &arguments)
+                {
                     Ok(receipt) => (
                         write_tool.as_str(),
                         output_boundary::ORIGIN_MEMORY_CLAIM,
@@ -506,7 +509,7 @@ pub fn dispatch(
                 };
                 let executed = match &caller {
                     Authenticated::Local { bearer } => {
-                        core.execute_client_batch(state, bearer, &batch)
+                        core.execute_client_batch(state, tier, bearer, &batch)
                     }
                     Authenticated::Cloud { hash } => {
                         core.execute_client_batch_hash(state, hash, &batch)
@@ -528,11 +531,16 @@ pub fn dispatch(
                     Err(_) => return McpReply::error(500, id, -32603, "Internal error"),
                 };
                 if tool == ToolName::CurationPlan && matches!(caller, Authenticated::Local { .. }) {
-                    // Issuing a plan to a credential that holds a curation
-                    // grant for its topic is what lets that credential (and
-                    // only it) submit records for the run. The cloud tier has
-                    // no write path, so it never registers a plan.
-                    crate::register_issued_plan(state, &client_id, &response.results[0].result);
+                    // Issuing a plan to an eligible local principal is what
+                    // lets that credential (and only it) submit records for
+                    // the run; the hosted tunnel registers nothing. The cloud
+                    // tier has no write path, so it never registers a plan.
+                    crate::register_issued_plan(
+                        state,
+                        tier,
+                        &client_id,
+                        &response.results[0].result,
+                    );
                 }
                 let origin = if tool.is_curated_read() {
                     output_boundary::ORIGIN_MEMORY_CLAIM
