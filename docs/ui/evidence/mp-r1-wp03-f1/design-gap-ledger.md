@@ -11,10 +11,11 @@ Screens touched: Settings (one new row in Storage & maintenance, one new dialog)
 
 Technical strings visible in default view: none. Versions appear only in the collapsed Technical details. Backend codes map to fixed EN/ID sentences. The folder is shown only as typed (trailing separator tidied); the backup file name is generated.
 
-i18n: 32 `set.mig.*`/`set.tech.data*` keys in both catalogs; parity, placeholder and raw-detail checks in `test/ui2-vault-migration.test.ts`.
+i18n: 33 `set.mig.*`/`set.tech.data*` keys in both catalogs; parity, placeholder and raw-detail checks in `test/ui2-vault-migration.test.ts`.
 
 Evidence:
-- Screenshots (light/dark, EN/ID, wide/laptop/narrow): **NOT_RUN** (usage limit hit before the visual harness run; a harness like `scripts/ui2-constellation-visual.mjs` is needed).
-- `tsc --noEmit`, `verify-ui-rules`, `verify-repo`, and all `test/ui2-*.test.ts` (193 tests): pass locally.
-- Full `test:web`, cargo, native Windows/WebView2: **NOT_RUN** (covered by the WP10 Gate L).
-- Keyboard/focus: covered in tests (focus return, Enter once, Escape clears secret); screen-reader pass NOT_RUN.
+- Screenshots in this folder (60): `home-*` (pointer), `settings-*` (upgrade needed), `choose-*`, `review-*`, `done-*` (result and up-to-date row), in light and dark, English and Indonesian, wide (1440), laptop (1024) and narrow (390). Produced by `scripts/ui2-vault-migration-visual.mjs` from the real shell, tokens and primitives with a mocked native layer and synthetic data. Settings captures use a taller window of the same width, because the shell scrolls its own content. The script reports no horizontal overflow and no browser errors.
+- Seen in the narrow Indonesian captures: the top-bar breadcrumb shortens "Pengaturan". That is the existing shell, not changed here.
+- `tsc --noEmit`, `verify-ui-rules`, `verify-repo` and all `test/ui2-*.test.ts`: pass locally.
+- Full `test:web` and cargo locally: **NOT_RUN** (CI runs them). Native Windows/WebView2: **NOT_RUN** (covered by the WP10 Gate L).
+- Keyboard/focus: covered in tests (focus return, Enter once, Escape clears the secret); screen-reader pass **NOT_RUN**.

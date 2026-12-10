@@ -115,6 +115,9 @@ test("helpers: status and receipt guards, one fixed sentence per backend code", 
     ["MP_VAULT_BACKUP_ABSOLUTE_DESTINATION_REQUIRED", "set.mig.errPath", "folder", false],
     ["MP_VAULT_BACKUP_DESTINATION_EXISTS:choose a backup file that does not exist yet", "set.mig.errExists", "folder", false],
     ["MP_INDEX_AUTHORITY:unsafe state path", "set.mig.errUnsafe", "folder", false],
+    ["MP_INDEX_AUTHORITY:invalid authoritative state or migration checksum", "set.mig.errSave", "review", true],
+    ["MP_INDEX_AUTHORITY:another state operation is running", "set.mig.errSave", "review", true],
+    ["MP_INDEX_AUTHORITY:bundled SQLite version is below the supported floor", "set.mig.errSave", "review", true],
     ["MP_STATE_MIGRATION_REQUIRED", "set.mig.errRequired", "review", true],
     ["MP_UI_SESSION_EXPIRED", "set.mig.errLocked", "review", true],
     ["MP_VAULT_NOT_READY:encrypted vault is not unlocked", "set.mig.errLocked", "review", true],
@@ -212,7 +215,7 @@ test("upgrade: Choose, Review, then one call; nothing runs before Review is appr
   assert.match(r.dialog().textContent ?? "", /1 Choose.*2 Review.*3 Upgrading/);
   assert.equal(r.input("migration-folder").value, "", "starts empty; nothing is guessed");
   assert.equal(r.dialog().querySelector<HTMLButtonElement>('[data-ui2-control="migration-next"]')!.disabled, true);
-  assert.match(r.dialog().textContent ?? "", new RegExp(`named ${FILE.replace(/[.]/g, "\\.")}`), "the hint says the file name that will be used");
+  assert.ok((r.dialog().textContent ?? "").includes(`named ${FILE}`), "the hint says the file name that will be used");
 
   r.type(r.input("migration-folder"), "Backups");
   r.click("migration-next");
@@ -223,7 +226,7 @@ test("upgrade: Choose, Review, then one call; nothing runs before Review is appr
   assert.equal(r.dialog().querySelector("[data-ui2-error]"), null, "typing clears the error");
   r.click("migration-next");
   assert.match(r.dialog().textContent ?? "", /protected backup copy of your memory data.*Your chats and files are not changed\./);
-  assert.match(r.dialog().textContent ?? "", new RegExp(FILE.replace(/[.]/g, "\\.")));
+  assert.ok((r.dialog().textContent ?? "").includes(FILE));
   assert.equal(r.input("migration-secret").type, "password");
   assert.equal(r.migrateCalls().length, 0, "nothing is called before the owner confirms");
 
@@ -252,7 +255,7 @@ test("upgrade: Choose, Review, then one call; nothing runs before Review is appr
   await r.settle();
   assert.equal(r.dialogOpen(), false, "the dialog closes when the upgrade finishes");
   const status = r.page.element.querySelector('[data-ui2-status="settings"]')!.textContent ?? "";
-  assert.match(status, new RegExp(`Your saved data was upgraded\\. A backup was saved as ${FILE.replace(/[.]/g, "\\.")} in ${FOLDER.replace(/[\\]/g, "\\\\")}\\.`),
+  assert.ok(status.includes(`Your saved data was upgraded. A backup was saved as ${FILE} in ${FOLDER}.`),
     "the backup is named, and its folder is shown only as the owner typed it");
   assert.match(r.rowText("Upgrade your saved data"), /Up to date/, "the card asks again and shows the truth");
   assert.equal(r.control("upgrade"), null);
@@ -300,6 +303,20 @@ test("errors: each backend reason is one fixed sentence; native text never shows
     assert.match(r.rowText("Upgrade your saved data"), /older version/, `${reason}: nothing changed, the upgrade is still offered`);
     r.page.destroy();
   }
+});
+
+test("errors: a state failure that is not about the folder never blames the folder", async () => {
+  const r = rig({ migrate: () => new Error("MP_INDEX_AUTHORITY:invalid authoritative state or migration checksum") });
+  await r.settle();
+  await toReview(r);
+  r.click("migration-start");
+  await r.settle();
+  const error = r.dialog().querySelector("[data-ui2-error]")!.textContent ?? "";
+  assert.match(error, /The upgrade did not finish\./);
+  assert.doesNotMatch(error, /backup there|folder that exists/i);
+  assert.ok(r.input("migration-secret"), "stays on Review, not sent back to Choose");
+  assert.doesNotMatch(r.dialog().innerHTML, /MP_|checksum|authoritative/);
+  r.page.destroy();
 });
 
 test("errors: a name collision picks a fresh file name on the next try and never overwrites", async () => {

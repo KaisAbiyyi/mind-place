@@ -63,7 +63,9 @@ const ERRORS: ReadonlyArray<readonly [RegExp, MigrationError]> = [
   [/\bMP_SECURITY_INVALID_CREDENTIALS\b/, { key: "set.mig.errSecret", step: "secret", recheck: false }],
   [/\bMP_VAULT_BACKUP_ABSOLUTE_DESTINATION_REQUIRED\b/, { key: "set.mig.errPath", step: "folder", recheck: false }],
   [/\bMP_VAULT_BACKUP_DESTINATION_EXISTS\b/, { key: "set.mig.errExists", step: "folder", recheck: false }],
-  [/\bMP_INDEX_AUTHORITY\b/, { key: "set.mig.errUnsafe", step: "folder", recheck: false }],
+  // MP_INDEX_AUTHORITY covers many state failures (corrupt, busy, SQLite too old);
+  // only the unsafe-path one is about the folder the owner chose.
+  [/\bMP_INDEX_AUTHORITY:unsafe state path\b/, { key: "set.mig.errUnsafe", step: "folder", recheck: false }],
   [/\bMP_STATE_MIGRATION_REQUIRED\b/, { key: "set.mig.errRequired", step: "review", recheck: true }],
   [/SESSION_EXPIRED|LOCKED|REVOKED|NOT_READY|NOT_UNLOCKED/, { key: "set.mig.errLocked", step: "review", recheck: true }],
 ];
