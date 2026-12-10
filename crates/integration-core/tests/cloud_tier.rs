@@ -138,8 +138,8 @@ impl Harness {
         ClientAuthority::new(&self.state, &self.security)
     }
 
-    /// A local read client granted the source and the per-topic curation
-    /// grant: the strongest grant set a local client can hold.
+    /// A local app key that can read and stage curation (Amendment A), with a
+    /// source grant row as an earlier build would have left it.
     fn local_curator(&self) -> IssuedClient {
         let issued = self
             .owner()
@@ -148,10 +148,6 @@ impl Harness {
         self.owner()
             .grant_read_sources(&issued.client.id, std::slice::from_ref(&self.source))
             .unwrap();
-        assert!(self
-            .owner()
-            .grant_curation_topic(&issued.client.id, TOPIC)
-            .unwrap());
         issued
     }
 
@@ -170,7 +166,10 @@ impl Harness {
             let id = client.registered.record.id.clone();
             assert!(self.owner().grant_curation_topic(&id, TOPIC).is_err());
             assert!(self.state.grant_client_curation_topic(&id, TOPIC).unwrap());
-            assert!(self.state.client_has_curation_grant(&id).unwrap());
+            assert_eq!(
+                self.state.client_curation_topics(&id).unwrap(),
+                vec![TOPIC.to_owned()]
+            );
         }
         client
     }
@@ -502,7 +501,7 @@ fn cloud_tier_lists_curated_reads_and_grant_scoped_raw_reads_even_with_a_curatio
     assert!(!write_names().is_empty());
     assert!(read_names().is_disjoint(&write_names()));
     for modern in [true, false] {
-        // Local tier: unchanged, the grant opens the write catalog.
+        // Local tier: a local app key sees the write catalog.
         let local = h.tool_names(h.call(
             Tier::Local,
             curator.credential(),
@@ -545,7 +544,7 @@ fn cloud_tier_refuses_write_tools_before_any_authority_lookup_and_changes_nothin
     let cloud = h.cloud_client(true);
     let cloud_id = cloud.registered.record.id.clone();
 
-    // A real plan, registered as a write run for the cloud client, so a write
+    // A real plan, planted as a write run for the cloud client, so a write
     // would otherwise have somewhere to land.
     let plan = h.call(
         Tier::Local,
@@ -558,7 +557,24 @@ fn cloud_tier_refuses_write_tools_before_any_authority_lookup_and_changes_nothin
     let plan = plan.body.unwrap()["result"]["structuredContent"].clone();
     let mut plan_body = plan.clone();
     plan_body.as_object_mut().unwrap().remove("_mp_boundary");
-    assert!(register_issued_plan(&h.state, &cloud_id, &plan_body));
+    // The ordinary registration path refuses a cloud client outright...
+    assert!(!register_issued_plan(
+        &h.state,
+        Tier::Local,
+        &cloud_id,
+        &plan_body
+    ));
+    // ...so the run is written straight into state.
+    assert!(h
+        .state
+        .register_curation_run(
+            &cloud_id,
+            true,
+            TOPIC,
+            plan["run_id"].as_str().unwrap(),
+            &plan_body.to_string()
+        )
+        .unwrap());
     let run_id = plan["run_id"].as_str().unwrap().to_owned();
     let shard_id = plan["shards"][0]["shard_id"].as_str().unwrap().to_owned();
     let submit = json!({"run_id": run_id, "shard_id": shard_id, "records": []});
@@ -1273,4 +1289,79 @@ fn cloud_tier_redacted_granted_source_has_no_hits_and_fetch_fails_closed() {
         !body.contains("forget") && !body.contains("segments"),
         "{body}"
     );
+}
+
+/// Amendment A, invariant 1: a local key that reads every chat changes nothing
+/// for the cloud tier, which stays default deny per chat.
+#[test]
+fn a_local_read_all_key_leaves_the_cloud_tier_default_deny_per_chat() {
+    let h = Harness::new();
+    let other = "99999999-8888-4777-8666-555555555555";
+    h.archive
+        .save(Capture {
+            schema_version: 1,
+            provider: "chatgpt".into(),
+            conversation_id: other.into(),
+            source_url: format!("https://chatgpt.com/c/{other}"),
+            title: "Local only".into(),
+            conversation_created_at: None,
+            conversation_updated_at: None,
+            captured_at: "2026-12-05T10:00:00Z".into(),
+            capture_method: "manual-dom".into(),
+            completeness: "partial".into(),
+            warnings: vec![],
+            messages: vec![Message {
+                id: format!("msg-{other}-0"),
+                role: "user".into(),
+                text: HIDDEN_MSG.into(),
+                format: "plain".into(),
+                authored_at: None,
+                model: None,
+                attachments: vec![],
+            }],
+        })
+        .unwrap();
+    h.index.sync(&h.archive, &h.state).unwrap();
+    let local = h
+        .owner()
+        .issue("Local app", &[ClientCapability::Read])
+        .unwrap();
+    let found = h.call(
+        Tier::Local,
+        local.credential(),
+        true,
+        "tools/call",
+        json!({"name":"memory_search","arguments":{"queries":["private vault layout"]}}),
+    );
+    let hit = found.body.unwrap()["result"]["structuredContent"]["hits"][0].clone();
+    let hidden = conversation_source_id("chatgpt", other).unwrap();
+    assert_eq!(hit["source_id"], json!(hidden));
+
+    let cloud = h.cloud_client(false);
+    for modern in [true, false] {
+        let search = h.cloud(
+            &cloud.access,
+            modern,
+            "tools/call",
+            json!({"name":"memory_search","arguments":{"queries":["private vault layout"]}}),
+        );
+        assert_eq!(search.status, 200, "{:?}", search.body);
+        assert!(!search.body.unwrap().to_string().contains(&hidden));
+        let fetch = |source: &str| {
+            h.cloud(
+                &cloud.access,
+                modern,
+                "tools/call",
+                json!({"name":"memory_fetch","arguments":{
+                    "source_id": source, "archive_id": hit["archive_id"],
+                    "snapshot_id": hit["snapshot_id"], "granularity": "message",
+                    "message_id": hit["message_id"]
+                }}),
+            )
+        };
+        let denied = fetch(&hidden);
+        let unknown = fetch(&format!("src:v1:{}", "0".repeat(64)));
+        assert_eq!(denied.status, 400, "{:?}", denied.body);
+        assert_eq!((denied.status, denied.body), (unknown.status, unknown.body));
+    }
 }

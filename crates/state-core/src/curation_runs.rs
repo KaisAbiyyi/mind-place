@@ -1,17 +1,21 @@
-//! MP-R1-WP05: owner-issued per-topic curation write grants, the issued-run
-//! registry and atomic, fenced staging of one run's ops.
+//! MP-R1-WP05 / WP05A: the issued-run registry, the open-draft cap and
+//! atomic, fenced staging of one run's ops.
 //!
-//! No schema change: encrypted state cannot be migrated in place and a version
-//! bump would stop existing encrypted vaults from opening. Grants are
-//! namespaced `client_capabilities` rows (`curate_topic:<topic id>`), exactly
-//! like the per-source read grants of MP-7MCP-02; the closed
-//! `read`/`write`/`admin` capability queries never match them, so the legacy
-//! `write` and `admin` bits still confer **zero** write authority.
+//! Who may stage (accepted Amendment A to MP-7MCP-01): an eligible local
+//! principal that is enabled and holds the live `read` capability. Eligibility
+//! depends on the transport the request arrived on, which state cannot see, so
+//! the caller passes it in (`local_principal`) and state re-checks the rest
+//! inside every transaction. No per-topic grant is read: the legacy `write` and
+//! `admin` bits still confer **zero** write authority, and the
+//! `curate_topic:<topic id>` rows of earlier builds are inert. They stay
+//! listable and revocable so the owner can see and clear them.
 //!
 //! The run registry lives in `settings` (`curation:run:v1:<client>:<run>`).
 //! A run is the plan this very client was issued; the staged generation that
-//! collects its ops has a deterministic id derived from client and run, so a
-//! credential can only ever reach the generation of a run it was given.
+//! collects its ops has a deterministic id derived from client, run and epoch,
+//! so a credential can only ever reach the generation of a run it was given.
+//! The same derivation says which client staged a draft, so the per-client cap
+//! counts drafts whose run has already left the registry, with no new storage.
 //!
 //! The curated op log is append-only (delete/update triggers). Staging only
 //! appends; cross-call convergence is therefore computed by the caller against
@@ -24,9 +28,9 @@ use crate::curated::{
 };
 use crate::topics::fetch_topic;
 use crate::{
-    valid_id, AssertionSource, ClientCapability, CnfRecord, CurationGeneration, CurationProfile,
-    GenerationStatus, NewCurationGeneration, RecordedCuratedOp, Result, StateError, StateStore,
-    MAX_RECORDS_PER_APPEND,
+    valid_id, AssertionSource, ClientCapability, ClientRecord, CnfRecord, CurationGeneration,
+    CurationProfile, GenerationStatus, NewCurationGeneration, RecordedCuratedOp, Result,
+    StateError, StateStore, MAX_RECORDS_PER_APPEND,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -36,17 +40,21 @@ pub const MAX_CURATION_GRANTS_PER_CLIENT: usize = 64;
 pub const MAX_RUNS_PER_CLIENT: usize = 16;
 pub const MAX_RUN_PLAN_BYTES: usize = 512 * 1024;
 pub const MAX_RUN_STAGED_OPS: usize = 5_000;
+/// Staged model drafts one client may have waiting for the owner. At the cap a
+/// run that would start another draft is refused; no draft is ever evicted,
+/// rejected or changed to make room.
+pub const MAX_OPEN_DRAFTS_PER_CLIENT: usize = 8;
+/// Re-plan epochs of one run. Bounded so the issuer of a draft stays derivable.
+const MAX_RUN_EPOCH: u32 = 256;
 const GRANT_PREFIX: &str = "curate_topic:";
 const RUN_KEY_PREFIX: &str = "curation:run:v1:";
 
-/// The point-in-time write authority of one credential over one topic.
+/// The point-in-time write authority of one credential.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CurationWriteAuth {
     pub client_id: String,
     /// Changes on ANY policy mutation of this client; compared to fail closed.
     pub policy_revision: i64,
-    /// Sorted, de-duplicated source ids the client may read (the evidence scope).
-    pub sources: Vec<String>,
 }
 
 /// The authority a staging transaction re-verifies before it writes.
@@ -55,6 +63,9 @@ pub struct CurationWriteFence<'a> {
     pub client_id: &'a str,
     pub policy_revision: i64,
     pub topic_id: &'a str,
+    /// The caller's transport-level eligibility decision (Amendment A L1-L4).
+    /// `false` fails the fence whatever the database says.
+    pub local_principal: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,23 +159,26 @@ fn ops_digest(ops: &[crate::curated::StagedOpRecord]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn grant_active(db: &Connection, client_id: &str, topic_id: &str) -> Result<bool> {
+/// L2 of the eligibility rule: an enabled client with the live `read`
+/// capability. The rest of the rule belongs to the transport.
+fn read_active(db: &Connection, client_id: &str) -> Result<bool> {
     db.query_row(
         "SELECT EXISTS(
-           SELECT 1 FROM client_capabilities g
-           JOIN client_capabilities r ON r.client_id=g.client_id
-           JOIN clients c ON c.id=g.client_id
-           WHERE g.client_id=?1 AND g.capability=?2 AND g.revoked_at IS NULL
+           SELECT 1 FROM clients c
+           JOIN client_capabilities r ON r.client_id=c.id
+           WHERE c.id=?1 AND c.state='enabled'
              AND r.capability='read' AND r.revoked_at IS NULL
-             AND c.state='enabled'
          )",
-        params![client_id, format!("{GRANT_PREFIX}{topic_id}")],
+        [client_id],
         |r| r.get(0),
     )
     .map_err(StateError::from)
 }
 
 fn fence_holds(db: &Connection, fence: &CurationWriteFence<'_>) -> Result<bool> {
+    if !fence.local_principal {
+        return Ok(false);
+    }
     let revision: Option<i64> = db
         .query_row(
             "SELECT policy_revision FROM clients WHERE id=?1",
@@ -175,7 +189,32 @@ fn fence_holds(db: &Connection, fence: &CurationWriteFence<'_>) -> Result<bool> 
     if revision != Some(fence.policy_revision) {
         return Ok(false);
     }
-    grant_active(db, fence.client_id, fence.topic_id)
+    read_active(db, fence.client_id)
+}
+
+/// Whether this client's run, in any epoch, is the one that made `generation_id`.
+fn staged_by(client_id: &str, run_id: &str, generation_id: &str) -> bool {
+    (0..=MAX_RUN_EPOCH).any(|epoch| {
+        curation_run_generation_id_for_epoch(client_id, run_id, epoch) == generation_id
+    })
+}
+
+/// Staged model drafts this client has waiting. Derived from the generations
+/// themselves, so forgetting a run in the registry frees nothing.
+fn open_draft_count(db: &Connection, client_id: &str) -> Result<usize> {
+    let mut statement = db.prepare(
+        "SELECT id,run_id FROM curation_generations
+         WHERE status='staged' AND asserted_by='model'",
+    )?;
+    let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut count = 0;
+    for row in rows {
+        let (generation_id, run_id) = row?;
+        if staged_by(client_id, &run_id, &generation_id) {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn load_run(db: &Connection, client_id: &str, run_id: &str) -> Result<Option<CurationRunRecord>> {
@@ -218,11 +257,11 @@ fn now_ms() -> Result<i64> {
 }
 
 impl StateStore {
-    /// Trusted unlocked owner code only. Grants one client the right to stage
-    /// curated records for exactly one existing topic (no wildcard, no
-    /// prefix). The client still needs its `read` capability and read grants
-    /// for every source it cites. Returns whether the grant became newly
-    /// active; re-granting is a no-op.
+    /// Trusted unlocked owner code only. Writes one `curate_topic` row for
+    /// exactly one existing topic. Since Amendment A the row authorizes
+    /// nothing and no integration path creates one; this stays so tests can
+    /// reproduce rows left by earlier builds. Returns whether the row became
+    /// newly active; re-granting is a no-op.
     pub fn grant_client_curation_topic(&self, client_id: &str, topic_id: &str) -> Result<bool> {
         valid_id(client_id)?;
         valid_id(topic_id)?;
@@ -338,29 +377,24 @@ impl StateStore {
         Ok(topics)
     }
 
-    /// One consistent decision: the credential is an enabled client holding
-    /// the global `read` capability AND an active grant for `topic_id`. The
-    /// legacy `write`/`admin` capability bits are never consulted.
+    /// One consistent decision: an eligible local principal
+    /// (`local_principal`, decided by the transport) whose credential belongs
+    /// to an enabled client holding the live `read` capability. No per-topic
+    /// grant and no `write`/`admin` bit is consulted.
     pub fn authorize_client_curation(
         &self,
         token_sha256: &str,
-        topic_id: &str,
+        local_principal: bool,
     ) -> Result<Option<CurationWriteAuth>> {
-        valid_id(topic_id)?;
+        if !local_principal {
+            return Ok(None);
+        }
         let Some(scope) = self.authorize_client_read_scope(token_sha256)? else {
             return Ok(None);
         };
-        let db = self.read_connection()?;
-        if !grant_active(&db, &scope.client_id, topic_id)? {
-            return Ok(None);
-        }
-        if self.client_policy_revision(&scope.client_id)? != Some(scope.policy_revision) {
-            return Ok(None);
-        }
         Ok(Some(CurationWriteAuth {
             client_id: scope.client_id,
             policy_revision: scope.policy_revision,
-            sources: scope.sources,
         }))
     }
 
@@ -372,36 +406,55 @@ impl StateStore {
         fence_holds(&db, fence)
     }
 
-    /// Whether `client_id` currently holds any curation write grant (used to
-    /// decide whether the write tools are advertised to it at all).
-    pub fn client_has_curation_grant(&self, client_id: &str) -> Result<bool> {
+    /// Whether this client already has [`MAX_OPEN_DRAFTS_PER_CLIENT`] staged
+    /// drafts waiting for the owner.
+    pub fn curation_draft_cap_reached(&self, client_id: &str) -> Result<bool> {
         valid_id(client_id)?;
         let db = self.read_connection()?;
-        db.query_row(
-            "SELECT EXISTS(
-               SELECT 1 FROM client_capabilities g
-               JOIN client_capabilities r ON r.client_id=g.client_id
-               JOIN clients c ON c.id=g.client_id
-               WHERE g.client_id=?1 AND substr(g.capability,1,?2)=?3
-                 AND g.revoked_at IS NULL AND r.capability='read'
-                 AND r.revoked_at IS NULL AND c.state='enabled'
-             )",
-            params![client_id, GRANT_PREFIX.len() as i64, GRANT_PREFIX],
-            |r| r.get(0),
-        )
-        .map_err(StateError::from)
+        Ok(open_draft_count(&db, client_id)? >= MAX_OPEN_DRAFTS_PER_CLIENT)
+    }
+
+    /// The client that staged a draft, for the owner's review screen (its id
+    /// and display name; a [`ClientRecord`] carries no credential material),
+    /// or `None` for an unknown or owner-made generation.
+    pub fn curation_generation_staged_by(
+        &self,
+        generation_id: &str,
+    ) -> Result<Option<ClientRecord>> {
+        valid_id(generation_id)?;
+        let issuer = {
+            let db = self.read_connection()?;
+            let Some(generation) = fetch_generation(&db, generation_id)? else {
+                return Ok(None);
+            };
+            if generation.asserted_by != AssertionSource::Model {
+                return Ok(None);
+            }
+            let mut statement = db.prepare("SELECT id FROM clients ORDER BY id")?;
+            let ids = statement
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            ids.into_iter()
+                .find(|id| staged_by(id, &generation.run_id, &generation.id))
+        };
+        match issuer {
+            Some(id) => self.client(&id),
+            None => Ok(None),
+        }
     }
 
     /// Records the plan a client was just issued so only that client can
-    /// stage records for that run. Returns `false` (and writes nothing) when
-    /// the client has no curation grant for the plan's topic, so ordinary
-    /// read-only planning never touches state. Re-issuing the same run keeps
-    /// its progress counters. The oldest runs beyond
-    /// [`MAX_RUNS_PER_CLIENT`] are forgotten (their staged generations stay
-    /// for the owner to review or reject).
+    /// stage records for that run. Returns `false` (and writes nothing) for a
+    /// caller that is not an eligible local principal with the live `read`
+    /// capability, so its planning never touches state. At the open-draft cap
+    /// a run that would start another draft is refused with `CuratedLimit`.
+    /// Re-issuing the same run keeps its progress counters. The oldest runs
+    /// beyond [`MAX_RUNS_PER_CLIENT`] are forgotten (their staged generations
+    /// stay for the owner to review or reject).
     pub fn register_curation_run(
         &self,
         client_id: &str,
+        local_principal: bool,
         topic_id: &str,
         run_id: &str,
         plan_json: &str,
@@ -412,9 +465,12 @@ impl StateStore {
         if plan_json.is_empty() || plan_json.len() > MAX_RUN_PLAN_BYTES {
             return Err(StateError::CuratedLimit);
         }
+        if !local_principal {
+            return Ok(false);
+        }
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !grant_active(&tx, client_id, topic_id)? {
+        if !read_active(&tx, client_id)? {
             return Ok(false);
         }
         let mut record = match load_run(&tx, client_id, run_id)? {
@@ -428,7 +484,10 @@ impl StateStore {
                 let closed = fetch_generation(&tx, &existing.generation_id)?
                     .is_some_and(|g| g.status != GenerationStatus::Staged);
                 if closed {
-                    existing.epoch = existing.epoch.checked_add(1).ok_or(StateError::Corrupt)?;
+                    if existing.epoch >= MAX_RUN_EPOCH {
+                        return Err(StateError::CuratedLimit);
+                    }
+                    existing.epoch += 1;
                     existing.generation_id =
                         curation_run_generation_id_for_epoch(client_id, run_id, existing.epoch);
                     existing.issued_at_ms = now_ms()?;
@@ -478,6 +537,11 @@ impl StateStore {
             }
         };
         record.client_id = client_id.to_owned();
+        let has_draft = fetch_generation(&tx, &record.generation_id)?
+            .is_some_and(|g| g.status == GenerationStatus::Staged);
+        if !has_draft && open_draft_count(&tx, client_id)? >= MAX_OPEN_DRAFTS_PER_CLIENT {
+            return Err(StateError::CuratedLimit);
+        }
         store_run(&tx, &record)?;
         tx.commit()?;
         Ok(true)
@@ -531,9 +595,10 @@ impl StateStore {
 
     /// Appends already gate-verified ops to the run's staged generation in ONE
     /// transaction that first re-verifies the caller's live authority (client
-    /// enabled, unchanged policy revision, active grant) and that the staged
-    /// log still has the digest the ops were computed against. Publishing is
-    /// never reachable from here.
+    /// enabled, `read` active, unchanged policy revision), that a new draft
+    /// stays within the open-draft cap, and that the staged log still has the
+    /// digest the ops were computed against. Publishing is never reachable
+    /// from here.
     pub fn stage_curation_run_ops(
         &self,
         input: &CurationRunStage<'_>,
@@ -584,6 +649,11 @@ impl StateStore {
                 (existing, false)
             }
             None => {
+                // Several runs can be registered below the cap, so the cap is
+                // enforced again where a draft actually comes into being.
+                if open_draft_count(&tx, input.fence.client_id)? >= MAX_OPEN_DRAFTS_PER_CLIENT {
+                    return Err(StateError::CuratedLimit);
+                }
                 let new = NewCurationGeneration {
                     id: &generation_id,
                     topic_id: input.fence.topic_id,

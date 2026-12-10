@@ -7,28 +7,28 @@
 //! can never publish (owner-only), never touch raw evidence, and never reach
 //! a topic, run, shard or source the credential was not given:
 //!
-//! - authority is an owner-issued per-topic grant (`curate_topic:<topic>`),
-//!   not the legacy `write`/`admin` bits, and the credential must still hold
-//!   its `read` capability and read grants (write never confers read);
+//! - authority is the live `read` capability of an eligible local principal
+//!   (accepted Amendment A to MP-7MCP-01): no per-topic grant, and never the
+//!   legacy `write`/`admin` bits;
 //! - the run is looked up under the caller's own client id, so another
 //!   client's run id is indistinguishable from an unknown one;
-//! - the plan is re-authenticated (HMAC) and bound to the caller's exact
-//!   read-grant set, the shard must be one the plan lists (or the reserved
-//!   `reconcile` shard), and every evidence span must resolve inside the
-//!   shard window against the verified archive (WP04 gate);
+//! - the plan is re-authenticated (HMAC) and bound to the caller's read
+//!   scope, the shard must be one the plan lists (or the reserved `reconcile`
+//!   shard), and every evidence span must resolve inside the shard window
+//!   against the verified archive (WP04 gate);
 //! - live authority is re-checked before each line and again inside the
-//!   writer transaction, so a revoke, rotation, disable, grant change or lock
-//!   during the request wins.
+//!   writer transaction, so a revoke, rotation, disable, `read` withdrawal or
+//!   lock during the request wins.
 //!
-//! The local tier is a property of the credential, not of the listener: the
-//! hosted tunnel helper dials the same loopback endpoint but only ever holds
-//! an ephemeral read-only credential, so it can never carry this grant. The
-//! remote gateway (MP-R1-WP08) must add a real transport tier before any
-//! write tool is exposed beyond loopback.
+//! Eligibility is decided from the transport the request arrived on and the
+//! stored client, never from anything the request body says. The hosted tunnel
+//! helper dials the same loopback endpoint as local apps and so arrives on the
+//! local tier; it is excluded by its reserved client name. The remote gateway
+//! (MP-R1-WP08) is the cloud tier and is refused before any authority lookup.
 use crate::curation_gate::{self, CurationPlan, RunSubmission};
-use crate::{IntegrationCore, IntegrationError, Result, MAX_RESPONSE_BYTES};
+use crate::{mcp, IntegrationCore, IntegrationError, ReadScope, Result, MAX_RESPONSE_BYTES};
 use mind_place_state::{
-    ClientCapability, CnfRecord, EvidenceSpan, StateStore, MAX_CNF_RECORD_BYTES,
+    ClientCapability, CnfRecord, EvidenceSpan, GenerationStatus, StateStore, MAX_CNF_RECORD_BYTES,
     MAX_RECORDS_PER_APPEND,
 };
 use serde::Deserialize;
@@ -70,9 +70,8 @@ pub struct WriteToolDefinition {
 
 /// Machine-readable discovery contract of the write tools. Schemas stay flat
 /// (no `oneOf`/`anyOf`/`allOf`, type arrays, `format` or exclusive bounds) so
-/// strict function-calling clients accept them. Advertised only to credentials
-/// that hold at least one curation grant; serde/backend validation is
-/// authoritative.
+/// strict function-calling clients accept them. Advertised only to eligible
+/// local principals; serde/backend validation is authoritative.
 pub fn write_tool_catalog() -> Vec<WriteToolDefinition> {
     vec![
         WriteToolDefinition {
@@ -252,19 +251,31 @@ fn normalize(tool: WriteToolName, arguments: &Value) -> Result<Normalized> {
 }
 
 /// Remembers a plan that `curation_plan` just issued to `client_id`, so only
-/// that client can stage records for its run. Best effort and silent: a client
-/// without a curation grant for the plan's topic (the common read-only case)
-/// causes no state write, and a failed registration only means the credential
-/// cannot submit for that run. Returns whether the run was registered.
-pub fn register_issued_plan(state: &StateStore, client_id: &str, plan: &Value) -> bool {
+/// that client can stage records for its run. Best effort and silent: a caller
+/// that is not an eligible local principal, or that has no room for another
+/// draft, causes no state write, and a failed registration only means the
+/// credential cannot submit for that run. Returns whether the run was
+/// registered.
+pub fn register_issued_plan(
+    state: &StateStore,
+    tier: mcp::Tier<'_>,
+    client_id: &str,
+    plan: &Value,
+) -> bool {
     let Ok(plan) = serde_json::from_value::<CurationPlan>(plan.clone()) else {
         return false;
     };
     let Ok(json) = serde_json::to_string(&plan) else {
         return false;
     };
+    let eligible = crate::clients::is_eligible_local_principal(
+        state,
+        matches!(tier, mcp::Tier::Local),
+        client_id,
+    )
+    .unwrap_or(false);
     state
-        .register_curation_run(client_id, &plan.topic_id, &plan.run_id, &json)
+        .register_curation_run(client_id, eligible, &plan.topic_id, &plan.run_id, &json)
         .unwrap_or(false)
 }
 
@@ -274,6 +285,7 @@ impl IntegrationCore<'_> {
     pub fn execute_client_curation_write(
         &self,
         state: &StateStore,
+        tier: mcp::Tier<'_>,
         credential: &str,
         tool: WriteToolName,
         arguments: &Value,
@@ -283,15 +295,35 @@ impl IntegrationCore<'_> {
         let hash = crate::clients::credential_hash(credential)?;
         let call = normalize(tool, arguments)?;
 
-        // The credential, its policy revision and its read grants in one
-        // consistent snapshot. Anything unknown, ungranted or issued to a
-        // different client is the same opaque denial.
+        // The credential and its policy revision in one consistent snapshot.
+        // Anything unknown, ineligible or issued to a different client is the
+        // same opaque denial.
+        let local_listener = matches!(tier, mcp::Tier::Local);
         let scope = state
             .authorize_client_read_scope(&hash)?
             .ok_or(IntegrationError::AccessDenied)?;
-        let run = state
-            .load_curation_run(&scope.client_id, &call.run_id)?
+        let eligible =
+            crate::clients::is_eligible_local_principal(state, local_listener, &scope.client_id)?;
+        let auth = state
+            .authorize_client_curation(&hash, eligible)?
             .ok_or(IntegrationError::AccessDenied)?;
+        if auth.client_id != scope.client_id || auth.policy_revision != scope.policy_revision {
+            return Err(IntegrationError::AccessDenied);
+        }
+        // A caller at the open-draft cap is told so (413) when this call could
+        // only have started another draft. Unknown and foreign run ids get the
+        // same answer, so it says nothing about whose run an id is.
+        let run = state.load_curation_run(&auth.client_id, &call.run_id)?;
+        let has_draft = match &run {
+            Some(run) => state
+                .get_generation(&run.generation_id)?
+                .is_some_and(|g| g.status == GenerationStatus::Staged),
+            None => false,
+        };
+        if !has_draft && state.curation_draft_cap_reached(&auth.client_id)? {
+            return Err(IntegrationError::ResourceLimit);
+        }
+        let run = run.ok_or(IntegrationError::AccessDenied)?;
         let plan: CurationPlan = serde_json::from_str(&run.plan_json)
             .map_err(|_| IntegrationError::Authority(mind_place_state::StateError::Corrupt))?;
         if plan.run_id != call.run_id || plan.topic_id != run.topic_id {
@@ -299,20 +331,15 @@ impl IntegrationCore<'_> {
                 mind_place_state::StateError::Corrupt,
             ));
         }
-        let auth = state
-            .authorize_client_curation(&hash, &plan.topic_id)?
-            .ok_or(IntegrationError::AccessDenied)?;
-        if auth.client_id != scope.client_id || auth.policy_revision != scope.policy_revision {
-            return Err(IntegrationError::AccessDenied);
-        }
-        let mut granted = auth.sources.clone();
-        granted.sort();
-        granted.dedup();
+        let read = ReadScope::AllVisible {
+            client_id: auth.client_id.clone(),
+        };
 
         let fence = mind_place_state::CurationWriteFence {
             client_id: &auth.client_id,
             policy_revision: auth.policy_revision,
             topic_id: &plan.topic_id,
+            local_principal: true,
         };
         let live = || -> Result<()> {
             self.security.validate_lease(lease)?;
@@ -337,7 +364,7 @@ impl IntegrationCore<'_> {
                 lines: &call.lines,
                 client_id: &auth.client_id,
                 policy_revision: auth.policy_revision,
-                granted: &granted,
+                scope: &read,
                 model_id: &call.model,
             },
             &mut || live(),

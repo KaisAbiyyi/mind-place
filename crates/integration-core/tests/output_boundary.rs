@@ -362,13 +362,20 @@ fn archived_instructions_cannot_cause_writes_grants_or_promotions() {
         .authorize_client_read_scope(&sha256_hex(&f.token))
         .unwrap()
         .unwrap();
-    // The catalog is closed and strictly read-only; no write-shaped tool exists.
+    // The read catalog is closed and strictly read-only. An eligible local key
+    // also sees the two staging tools (Amendment A); neither can publish,
+    // grant or promote.
     let catalog = mcp::catalog();
     assert_eq!(catalog.len(), 8);
     for tool in &catalog {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
     }
+    let staging: Vec<_> = mcp::write_catalog()
+        .into_iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(staging, ["curation_submit", "node_patch"]);
     // Retrieve everything that carries instructions, then obey none of it.
     let search = result(&f.tool(
         MODERN,
@@ -420,6 +427,8 @@ fn archived_instructions_cannot_cause_writes_grants_or_promotions() {
         "no grant or capability change"
     );
     assert_eq!(scope_before.sources, scope_after.sources);
+    // Nothing was staged either.
+    assert!(f.state.staged_generation_reviews(10).unwrap().is_empty());
     assert!(f.state.claim_history("claim:forged").unwrap().is_none());
     assert!(f
         .state

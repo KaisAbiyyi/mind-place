@@ -43,9 +43,10 @@ fn vaulted_mcp_read_is_keyed_authorized_and_revoked_on_lock() {
         .sync_vault_with_check(&archive, &authority, || Ok(()))
         .unwrap();
     let grant = ClientAuthority::new(&authority, &security)
-        .issue("Synthetic MCP client", &[ClientCapability::Read])
+        .issue_ephemeral_hosted_tunnel()
         .unwrap();
-    // Default deny: the client reads only the source the owner grants it.
+    // Default deny: a grant-scoped client (the hosted tunnel) reads only the
+    // source the owner grants it.
     let luminous = index
         .retrieve(&mind_place_index::RetrievalRequest {
             queries: vec![mind_place_index::QueryTerm::Text("luminous".into())],
@@ -135,7 +136,13 @@ fn vaulted_mcp_read_is_keyed_authorized_and_revoked_on_lock() {
 mod mp9c_privacy {
     use super::*;
     use mind_place_index::{QueryTerm, RetrievalRequest};
-    use mind_place_integration::{IntegrationError, ToolBatch, ToolCall, ToolName};
+    use mind_place_integration::{
+        sha256_span_digest, IntegrationError, ToolBatch, ToolCall, ToolName,
+    };
+    use mind_place_state::{
+        AssertionSource, CnfRecord, CuratedNodeKind, EvidenceSpan, NewTopic, NewTopicMembership,
+        TopicMemberKind, TopicMemberRole,
+    };
     use sha2::Digest;
     use std::{sync::mpsc, thread, time::Duration};
 
@@ -147,7 +154,11 @@ mod mp9c_privacy {
         security: SecurityGate,
         archive: VaultCaptureStore,
         index: mind_place_index::IndexStore,
+        /// A grant-scoped principal (the hosted tunnel) granted both chats.
         reader: String,
+        /// An ordinary local app key with `read` and no grant (Amendment A).
+        local: String,
+        local_id: String,
         admin_hash: String,
         secret: String,
     }
@@ -199,10 +210,10 @@ mod mp9c_privacy {
             .sync_vault_with_check(&archive, &authority, || Ok(()))
             .unwrap();
         let owner = ClientAuthority::new(&authority, &security);
-        let issued_reader = owner
-            .issue("Model reader", &[ClientCapability::Read])
-            .unwrap();
+        let issued_reader = owner.issue_ephemeral_hosted_tunnel().unwrap();
         let reader = issued_reader.credential().to_owned();
+        let issued_local = owner.issue("Local app", &[ClientCapability::Read]).unwrap();
+        let local = issued_local.credential().to_owned();
         let admin = owner.issue("Owner", &[ClientCapability::Admin]).unwrap();
         let admin_hash = format!("{:x}", sha2::Sha256::digest(admin.credential().as_bytes()));
         let secret = index
@@ -235,6 +246,8 @@ mod mp9c_privacy {
             archive,
             index,
             reader,
+            local,
+            local_id: issued_local.client.id.clone(),
             admin_hash,
             secret,
         }
@@ -260,7 +273,12 @@ mod mp9c_privacy {
         let core = IntegrationCore::new_vault(&r.archive, &r.index, &r.security);
         // Index deliberately NOT resynchronized.
         let after = core
-            .execute_client_batch(&state, &r.reader, &search("violet spacecraft"))
+            .execute_client_batch(
+                &state,
+                mcp::Tier::Local,
+                &r.reader,
+                &search("violet spacecraft"),
+            )
             .unwrap();
         let hits = after.results[0].result["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 1);
@@ -269,10 +287,15 @@ mod mp9c_privacy {
         let encoded = serde_json::to_string(&after).unwrap();
         assert!(!encoded.contains(&r.secret) && !encoded.contains("Forgotten"));
         let probed = core
-            .execute_client_batch(&state, &r.reader, &search("secret"))
+            .execute_client_batch(&state, mcp::Tier::Local, &r.reader, &search("secret"))
             .unwrap();
         let missed = core
-            .execute_client_batch(&state, &r.reader, &search("nonexistentterm"))
+            .execute_client_batch(
+                &state,
+                mcp::Tier::Local,
+                &r.reader,
+                &search("nonexistentterm"),
+            )
             .unwrap();
         assert_eq!(probed.results[0].result, missed.results[0].result);
         let named = ToolBatch {
@@ -282,9 +305,188 @@ mod mp9c_privacy {
             }],
         };
         assert!(matches!(
-            core.execute_client_batch(&state, &r.reader, &named),
+            core.execute_client_batch(&state, mcp::Tier::Local, &r.reader, &named),
             Err(IntegrationError::AccessDenied)
         ));
+    }
+
+    /// Amendment A §3.3: for a local key that reads every chat, a forgotten
+    /// chat behaves exactly like one that never existed.
+    #[test]
+    fn read_all_conceals_a_forgotten_chat_exactly_like_an_unknown_one() {
+        let r = rig();
+        let state = r.archive.open_state_store().unwrap();
+        let core = IntegrationCore::new_vault(&r.archive, &r.index, &r.security);
+        let run = |batch: &ToolBatch| {
+            core.execute_client_batch(&state, mcp::Tier::Local, &r.local, batch)
+        };
+        let named = |source: &str| ToolBatch {
+            calls: vec![ToolCall {
+                name: ToolName::MemorySearch,
+                arguments: json!({"queries": ["violet"], "filters": {"source_ids": [source]}}),
+            }],
+        };
+        let unknown = format!("src:v1:{}", "0".repeat(64));
+        let before = run(&search("secret")).unwrap();
+        let hit = before.results[0].result["hits"][0].clone();
+        assert_eq!(hit["source_id"], r.secret.as_str());
+        let fetch = |source: &str| ToolBatch {
+            calls: vec![ToolCall {
+                name: ToolName::MemoryFetch,
+                arguments: json!({
+                    "source_id": source, "archive_id": hit["archive_id"],
+                    "snapshot_id": hit["snapshot_id"], "granularity": "revision"
+                }),
+            }],
+        };
+        assert!(run(&fetch(&r.secret)).is_ok());
+
+        state
+            .redact_source(&r.admin_hash, &r.secret, "Owner redaction")
+            .unwrap();
+        // Index deliberately NOT resynchronized.
+        let forgotten = run(&fetch(&r.secret)).unwrap_err();
+        let never = run(&fetch(&unknown)).unwrap_err();
+        assert_eq!(forgotten.code(), never.code());
+        assert_eq!(forgotten.to_string(), never.to_string());
+        assert_eq!(
+            run(&named(&r.secret)).unwrap().results[0].result,
+            run(&named(&unknown)).unwrap().results[0].result
+        );
+        assert_eq!(
+            run(&search("secret")).unwrap().results[0].result,
+            run(&search("nonexistentterm")).unwrap().results[0].result
+        );
+        let after = run(&search("violet spacecraft")).unwrap();
+        assert_eq!(after.results[0].result["candidate_count"], 1);
+        let encoded = serde_json::to_string(&after).unwrap();
+        assert!(!encoded.contains(&r.secret) && !encoded.contains("Forgotten"));
+
+        r.security.lock();
+        assert!(matches!(
+            run(&search("violet spacecraft")),
+            Err(IntegrationError::Locked)
+        ));
+    }
+
+    /// T7: staging under read-all cannot be used to learn that a chat was
+    /// forgotten: citing it is rejected like citing an id that never existed.
+    #[test]
+    fn evidence_citing_a_forgotten_chat_is_rejected_like_an_unknown_source() {
+        let r = rig();
+        let state = r.archive.open_state_store().unwrap();
+        state
+            .create_topic(&NewTopic {
+                id: "topic:v1:vault",
+                slug: "vault",
+                name: "Vault",
+                parent_topic_id: None,
+                is_project: false,
+                work_status: None,
+                description: None,
+            })
+            .unwrap();
+        let kept = r
+            .index
+            .retrieve(&RetrievalRequest {
+                queries: vec![QueryTerm::Text("kept".into())],
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap()
+            .hits[0]
+            .source_id
+            .clone();
+        for (index, source) in [&kept, &r.secret].into_iter().enumerate() {
+            state
+                .add_topic_membership(&NewTopicMembership {
+                    id: &format!("tm:v1:{index}"),
+                    topic_id: "topic:v1:vault",
+                    member_kind: TopicMemberKind::Source,
+                    member_id: source,
+                    role: TopicMemberRole::Member,
+                    asserted_by: AssertionSource::User,
+                    epistemic_origin: "explicit",
+                    evidence_source_ref: Some(source),
+                    evidence_locator: None,
+                    confidence: None,
+                })
+                .unwrap();
+        }
+        let core = IntegrationCore::new_vault(&r.archive, &r.index, &r.security);
+        let call = |tool: &str, arguments: serde_json::Value| {
+            mcp::dispatch(
+                &core,
+                &state,
+                mcp::Tier::Local,
+                &r.local,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                       "params":{"name":tool,"arguments":arguments}}),
+                mcp::CLAUDE_LEGACY,
+                None,
+                None,
+            )
+        };
+        let plan = call(
+            "curation_plan",
+            json!({"topic":"vault","max_msgs_per_shard":1,"include_covered":false}),
+        );
+        assert_eq!(plan.status, 200, "{:?}", plan.body);
+        let plan = plan.body.unwrap()["result"]["structuredContent"].clone();
+        let shards = plan["shards"].as_array().unwrap();
+        assert_eq!(shards.len(), 2);
+        state
+            .redact_source(&r.admin_hash, &r.secret, "Owner redaction")
+            .unwrap();
+
+        let unknown = format!("src:v1:{}", "0".repeat(64));
+        let line = |source: &str| {
+            serde_json::to_string(&CnfRecord::Upsert {
+                key: "vault/entity/probe".into(),
+                kind: CuratedNodeKind::Entity,
+                title: "Probe".into(),
+                summary: "Probe summary".into(),
+                body: None,
+                attrs: Default::default(),
+                aliases: vec![],
+                evidence: vec![EvidenceSpan {
+                    src: source.into(),
+                    msg: 0,
+                    span: [0, 6],
+                    sha: sha256_span_digest("violet"),
+                    quote: Some("violet".into()),
+                }],
+                confidence: Some(0.9),
+                base_rev: 0,
+            })
+            .unwrap()
+        };
+        for shard in shards {
+            let submit = |source: &str| {
+                let reply = call(
+                    "curation_submit",
+                    json!({"run_id": plan["run_id"], "shard_id": shard["shard_id"],
+                           "records": [line(source)]}),
+                );
+                let mut content =
+                    reply.body.clone().unwrap()["result"]["structuredContent"].clone();
+                if let Some(content) = content.as_object_mut() {
+                    content.remove("_mp_boundary");
+                }
+                // The only permitted difference is the id the caller itself
+                // supplied, echoed back in the rejection detail.
+                (reply.status, content.to_string().replace(source, "<cited>"))
+            };
+            let forgotten = submit(&r.secret);
+            let never = submit(&unknown);
+            assert_eq!(forgotten, never);
+            assert!(!forgotten.1.contains("edact"));
+        }
+        assert!(state.staged_generation_reviews(10).unwrap().is_empty());
+        assert!(state
+            .client_curation_topics(&r.local_id)
+            .unwrap()
+            .is_empty());
     }
 
     /// MP-7MCP-02 review P2: whether an UNGRANTED source was redacted must not
@@ -309,9 +511,7 @@ mod mp9c_privacy {
         };
         let (secret, kept) = (hit("secret"), hit("kept"));
         // Granted to KEPT only; SECRET is ungranted.
-        let narrow = owner
-            .issue("Kept-only reader", &[ClientCapability::Read])
-            .unwrap();
+        let narrow = owner.issue_ephemeral_hosted_tunnel().unwrap();
         owner
             .grant_read_sources(&narrow.client.id, std::slice::from_ref(&kept.source_id))
             .unwrap();
@@ -319,6 +519,7 @@ mod mp9c_privacy {
         let fetch_secret = || {
             core.execute_client_batch(
                 &state,
+                mcp::Tier::Local,
                 narrow.credential(),
                 &ToolBatch {
                     calls: vec![ToolCall {
@@ -349,7 +550,7 @@ mod mp9c_privacy {
             }],
         };
         assert!(!matches!(
-            core.execute_client_batch(&state, narrow.credential(), &named),
+            core.execute_client_batch(&state, mcp::Tier::Local, narrow.credential(), &named),
             Err(IntegrationError::AccessDenied)
         ));
         // A redacted source can never be granted afterwards.
@@ -388,7 +589,7 @@ mod mp9c_privacy {
             }],
         };
         let response = core
-            .execute_client_batch(&state, &r.reader, &limited)
+            .execute_client_batch(&state, mcp::Tier::Local, &r.reader, &limited)
             .unwrap();
         let result = &response.results[0].result;
         let hits = result["hits"].as_array().unwrap();
@@ -472,7 +673,12 @@ mod mp9c_privacy {
         });
         let state = r.archive.open_state_store().unwrap();
         let later = core
-            .execute_client_batch(&state, &r.reader, &search("violet spacecraft"))
+            .execute_client_batch(
+                &state,
+                mcp::Tier::Local,
+                &r.reader,
+                &search("violet spacecraft"),
+            )
             .unwrap();
         assert_eq!(later.results[0].result["candidate_count"], 1);
         assert!(!serde_json::to_string(&later).unwrap().contains(&r.secret));
@@ -601,7 +807,12 @@ mod mp9c_privacy {
                     .read(&mind_place_archive::archive_id("chatgpt", KEPT_ID), None)
                     .is_ok());
                 let mcp_res = core
-                    .execute_client_batch(&state, &r.reader, &search("violet spacecraft"))
+                    .execute_client_batch(
+                        &state,
+                        mcp::Tier::Local,
+                        &r.reader,
+                        &search("violet spacecraft"),
+                    )
                     .unwrap();
                 assert_eq!(mcp_res.results[0].result["candidate_count"], 2);
             }
