@@ -3,7 +3,7 @@
 //! in the guard. Guards must only validate: never mutate StateStore or acquire
 //! writer transactions, because they also run inside an authority transaction.
 //! Virtual URIs never become source filesystem paths here.
-use crate::{safe_path, Result, StateError, StateStore, VirtualDocumentPath};
+use crate::{safe_path, DocumentReadScope, Result, StateError, StateStore, VirtualDocumentPath};
 use mind_place_security::{
     vault::{ContentKind, CryptoVault},
     vault_storage::ImmutableVaultStorage,
@@ -22,6 +22,9 @@ use zeroize::Zeroizing;
 
 pub const MAX_DOCUMENT_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 const BUFFER_BYTES: usize = 64 * 1024;
+/// Plaintext bytes held in memory before spilling to a temporary object file.
+/// Small sources whose object already exists never touch the filesystem.
+const SPOOL_BYTES: usize = 1024 * 1024;
 
 /// Opaque metadata observed on an authorized source handle. Equality is an
 /// admission optimization, not proof of byte equality or filesystem authority.
@@ -146,6 +149,14 @@ fn ensure_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// Advisory existence probe; never follows a reparse point as "present".
+fn object_present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
 /// Recheck under the same immediate SQLite transaction that registers evidence.
 /// Revocation cannot interleave with the authority commit.
 fn active_in_transaction(db: &Connection, root: &str) -> Result<()> {
@@ -241,16 +252,29 @@ impl DocumentObjectStore {
         }
     }
 
-    fn authorize(&self, uri: &str, guard: &mut impl FnMut() -> Result<()>) -> Result<String> {
+    fn authorize(
+        &self,
+        scope: Option<&DocumentReadScope>,
+        uri: &str,
+        guard: &mut impl FnMut() -> Result<()>,
+    ) -> Result<String> {
         guard()?;
-        let (_, path) = self
-            .state
-            .require_approved_document_uri(uri)
-            .map_err(|e| match e {
-                StateError::InvalidValue => StateError::DocumentDenied,
-                other => other,
-            })?;
+        let checked = match scope {
+            Some(scope) => scope.require_approved_document_uri(uri),
+            None => self.state.require_approved_document_uri(uri),
+        };
+        let (_, path) = checked.map_err(|e| match e {
+            StateError::InvalidValue => StateError::DocumentDenied,
+            other => other,
+        })?;
         Ok(path.root_id().to_owned())
+    }
+    /// Durable temporary copy of spooled plaintext, ready for no-clobber publish.
+    fn durable_temp(&self, spool: &[u8]) -> Result<tempfile::NamedTempFile> {
+        let mut temp = tempfile::NamedTempFile::new_in(&self.objects)?;
+        temp.write_all(spool)?;
+        temp.as_file().sync_all()?;
+        Ok(temp)
     }
     fn object_path(&self, hash: &str) -> Result<PathBuf> {
         valid_hash(hash)?;
@@ -330,19 +354,29 @@ impl DocumentObjectStore {
         &self,
         uri: &str,
         metadata: &DocumentMetadata,
+        reader: impl Read,
+        guard: impl FnMut() -> Result<()>,
+    ) -> Result<DocumentPreserveReceipt> {
+        self.preserve_in(None, uri, metadata, reader, guard)
+    }
+    /// `preserve` with grant checks on a caller-owned scoped authority reader.
+    pub(crate) fn preserve_in(
+        &self,
+        scope: Option<&DocumentReadScope>,
+        uri: &str,
+        metadata: &DocumentMetadata,
         mut reader: impl Read,
         mut guard: impl FnMut() -> Result<()>,
     ) -> Result<DocumentPreserveReceipt> {
-        let root = self.authorize(uri, &mut guard)?;
+        let root = self.authorize(scope, uri, &mut guard)?;
         let signature = metadata.encode(self.limit)?;
         if self.vault.is_none() {
             ensure_dir(&self.objects)?;
         }
-        let mut temp = if self.vault.is_none() {
-            Some(tempfile::NamedTempFile::new_in(&self.objects)?)
-        } else {
-            None
-        };
+        // Plaintext: spool up to SPOOL_BYTES in memory and spill larger sources
+        // to a temporary file in the object directory (bounded memory).
+        let mut temp: Option<tempfile::NamedTempFile> = None;
+        let mut spool = Zeroizing::new(Vec::new());
         let mut vault_plaintext = Zeroizing::new(Vec::new());
         let mut digest = Sha256::new();
         let mut length = 0u64;
@@ -361,24 +395,36 @@ impl DocumentObjectStore {
                 return Err(StateError::DocumentChanged);
             }
             digest.update(&buffer[..n]);
-            if let Some(temp) = temp.as_mut() {
-                temp.write_all(&buffer[..n])?;
-            } else {
+            if self.vault.is_some() {
                 vault_plaintext.extend_from_slice(&buffer[..n]);
+            } else if let Some(temp) = temp.as_mut() {
+                temp.write_all(&buffer[..n])?;
+            } else if spool.len() + n > SPOOL_BYTES {
+                let mut spilled = tempfile::NamedTempFile::new_in(&self.objects)?;
+                spilled.write_all(&spool)?;
+                spilled.write_all(&buffer[..n])?;
+                spool.clear();
+                temp = Some(spilled);
+            } else {
+                spool.extend_from_slice(&buffer[..n]);
             }
         }
         if length != metadata.byte_length {
             return Err(StateError::DocumentChanged);
         }
-        self.authorize(uri, &mut guard)?;
-        if let Some(temp) = temp.as_ref() {
-            temp.as_file().sync_all()?;
-        }
+        self.authorize(scope, uri, &mut guard)?;
         let hash = format!("{:x}", digest.finalize());
         let path = if self.vault.is_none() {
             let path = self.object_path(&hash)?;
             ensure_dir(path.parent().ok_or(StateError::UnsafePath)?)?;
             safe_path(&path)?;
+            // Advisory only: an existing object is still fully re-hashed under
+            // the authority transaction below. Absent object: durable temp now.
+            if temp.is_none() && !object_present(&path)? {
+                temp = Some(self.durable_temp(&spool)?);
+            } else if let Some(temp) = temp.as_ref() {
+                temp.as_file().sync_all()?;
+            }
             Some(path)
         } else {
             None
@@ -412,17 +458,29 @@ impl DocumentObjectStore {
             false
         } else {
             let path = path.as_ref().ok_or(StateError::UnsafePath)?;
-            let temp = temp.ok_or(StateError::ObjectCorrupt)?;
-            let reused = match temp.persist_noclobber(path) {
-                Ok(file) => {
-                    file.sync_all()?;
-                    false
-                }
-                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let temp = match temp {
+                Some(temp) => Some(temp),
+                // The object was present before the transaction but has since
+                // disappeared: publish it from the spooled bytes instead.
+                None if !object_present(path)? => Some(self.durable_temp(&spool)?),
+                None => None,
+            };
+            let reused = match temp {
+                None => {
                     self.verified_bytes(&hash, length, &mut || Ok(()))?;
                     true
                 }
-                Err(error) => return Err(error.error.into()),
+                Some(temp) => match temp.persist_noclobber(path) {
+                    Ok(file) => {
+                        file.sync_all()?;
+                        false
+                    }
+                    Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        self.verified_bytes(&hash, length, &mut || Ok(()))?;
+                        true
+                    }
+                    Err(error) => return Err(error.error.into()),
+                },
             };
             sync_dir(path.parent().ok_or(StateError::UnsafePath)?)?;
             reused
@@ -470,7 +528,7 @@ impl DocumentObjectStore {
         guard()?;
         active_in_transaction(&tx, &root)?;
         tx.commit()?;
-        self.authorize(uri, &mut guard)?;
+        self.authorize(scope, uri, &mut guard)?;
         Ok(DocumentPreserveReceipt {
             version: DocumentVersion {
                 id,
@@ -490,7 +548,7 @@ impl DocumentObjectStore {
         metadata: &DocumentMetadata,
         mut guard: impl FnMut() -> Result<()>,
     ) -> Result<Option<DocumentVersion>> {
-        self.authorize(uri, &mut guard)?;
+        self.authorize(None, uri, &mut guard)?;
         let signature = metadata.encode(self.limit)?;
         let db = self.state.connection()?;
         let saved = db
@@ -522,7 +580,7 @@ impl DocumentObjectStore {
             }
             None => None,
         };
-        self.authorize(uri, &mut guard)?;
+        self.authorize(None, uri, &mut guard)?;
         Ok(result)
     }
     /// Authoritative current head; immutable historical versions are not search-current.
@@ -532,7 +590,7 @@ impl DocumentObjectStore {
         uri: &str,
         mut guard: impl FnMut() -> Result<()>,
     ) -> Result<Option<DocumentVersion>> {
-        self.authorize(uri, &mut guard)?;
+        self.authorize(None, uri, &mut guard)?;
         let db = self.state.connection()?;
         let value = db
             .query_row(
@@ -547,7 +605,34 @@ impl DocumentObjectStore {
         if let Some(ref version) = value {
             validate_version(version)?;
         }
-        self.authorize(uri, &mut guard)?;
+        self.authorize(None, uri, &mut guard)?;
+        Ok(value)
+    }
+
+    /// `current_version` on a caller-owned scoped authority reader: the same
+    /// grant checks before and after, the head read on the reused connection.
+    pub fn current_version_in(
+        &self,
+        scope: &DocumentReadScope,
+        uri: &str,
+        mut guard: impl FnMut() -> Result<()>,
+    ) -> Result<Option<DocumentVersion>> {
+        self.authorize(Some(scope), uri, &mut guard)?;
+        let value = scope.read(|db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT v.id,v.uri,v.content_hash,o.byte_length
+             FROM document_heads h JOIN document_versions v ON v.id=h.version_id AND v.uri=h.uri
+             JOIN document_objects o ON o.content_hash=v.content_hash
+             WHERE h.uri=?1",
+                )?
+                .query_row([uri], read_row)
+                .optional()?)
+        })?;
+        if let Some(ref version) = value {
+            validate_version(version)?;
+        }
+        self.authorize(Some(scope), uri, &mut guard)?;
         Ok(value)
     }
 
@@ -559,7 +644,7 @@ impl DocumentObjectStore {
         limit: usize,
         mut guard: impl FnMut() -> Result<()>,
     ) -> Result<Vec<DocumentVersion>> {
-        self.authorize(uri, &mut guard)?;
+        self.authorize(None, uri, &mut guard)?;
         if limit == 0 || limit > 1000 {
             return Err(StateError::DocumentLimit);
         }
@@ -579,7 +664,7 @@ impl DocumentObjectStore {
             validate_version(&v)?;
             versions.push(v);
         }
-        self.authorize(uri, &mut guard)?;
+        self.authorize(None, uri, &mut guard)?;
         Ok(versions)
     }
     pub fn read_version(
@@ -588,7 +673,7 @@ impl DocumentObjectStore {
         id: &str,
         mut guard: impl FnMut() -> Result<()>,
     ) -> Result<Vec<u8>> {
-        self.authorize(uri, &mut guard)?;
+        self.authorize(None, uri, &mut guard)?;
         crate::valid_id(id)?;
         let db = self.state.connection()?;
         let version = db
@@ -603,7 +688,7 @@ impl DocumentObjectStore {
             .ok_or(StateError::InvalidValue)?;
         validate_version(&version)?;
         let bytes = self.verified_bytes(&version.content_hash, version.byte_length, &mut guard)?;
-        self.authorize(uri, &mut guard)?;
+        self.authorize(None, uri, &mut guard)?;
         Ok(bytes)
     }
 }

@@ -1,10 +1,10 @@
 //! MP-4A document roots are logical identities, never filesystem capabilities.
 //! Phase 4B must revalidate an authorized directory handle before any file open.
-use crate::{safe_path, Result, StateError, StateStore};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use crate::{cipher::CipherKey, safe_path, Result, StateError, StateStore};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs, io::Read, path::Path};
+use std::{cell::RefCell, fs, io::Read, marker::PhantomData, path::Path, sync::Arc};
 
 pub const VIRTUAL_ROOT_PREFIX: &str = "mpdoc://root/";
 const MAX_URI_BYTES: usize = 4096;
@@ -413,22 +413,7 @@ impl StateStore {
     }
 
     pub(crate) fn authorized_binding(&self, id: &str) -> Result<(u64, u64)> {
-        let db = self.connection()?;
-        let row: Option<(String, String)> = db
-            .query_row(
-                "SELECT a.volume_id,a.file_id FROM document_root_authorizations a
-             JOIN source_roots r ON r.id=a.root_id
-             WHERE a.root_id=?1 AND r.approval_state='approved'
-             AND NOT EXISTS(SELECT 1 FROM root_tombstones t WHERE t.root_id=a.root_id)",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (volume, file_id) = row.ok_or(StateError::InvalidValue)?;
-        Ok((
-            volume.parse().map_err(|_| StateError::Corrupt)?,
-            file_id.parse().map_err(|_| StateError::Corrupt)?,
-        ))
+        self.document_read_scope()?.authorized_binding(id)
     }
 
     /// Logical lookup only. Does not create filesystem access or return
@@ -437,19 +422,111 @@ impl StateStore {
         &self,
         uri: &str,
     ) -> Result<(DocumentRoot, VirtualDocumentPath)> {
-        let virtual_path = VirtualDocumentPath::parse(uri)?;
-        // One fresh statement reads all grant facts atomically. No cached grant,
-        // retained read transaction or permission boolean.
-        let db = self.read_connection()?;
-        let (root, digest, volume, file_id, tombstoned) = db
-            .query_row(
-                "SELECT r.id,r.canonical_path,r.approval_state,d.path_digest,a.volume_id,a.file_id,
+        self.document_read_scope()?
+            .require_approved_document_uri(uri)
+    }
+
+    /// Bounded capability read: ancestors are opened relative to verified
+    /// handles, never with native path string joins.
+    /// The second authority check discards bytes if revoked during I/O.
+    pub fn read_document_bytes(&self, uri: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.document_read_scope()?
+            .read_document_bytes(uri, max_bytes)
+    }
+
+    /// Opens one read-only authority connection for a single bounded
+    /// operation (one scan or one `refresh_root`). See `DocumentReadScope`.
+    pub fn document_read_scope(&self) -> Result<DocumentReadScope> {
+        Ok(DocumentReadScope {
+            db: RefCell::new(Some(self.read_connection()?)),
+            key: self.cipher_key.clone(),
+            _not_send: PhantomData,
+        })
+    }
+}
+
+/// Scoped, read-only authority reader (MP-10C performance).
+///
+/// It reuses ONE read-only SQLite connection for the grant checks of a single
+/// bounded operation instead of opening a connection per check. Invariants:
+/// - Autocommit only: every check is one fresh statement and never holds a
+///   read transaction, so a committed revocation (WAL) is visible to the very
+///   next check, exactly as with a fresh connection.
+/// - No cached grant or permission boolean: every check re-reads the rows.
+/// - The live unlock epoch is validated before every statement (encrypted
+///   state); the plaintext path relies on the caller guard as before.
+/// - Any error or denial drops the connection; the scope then fails closed.
+/// - `!Send`/`!Sync` and created per operation, never stored globally.
+pub struct DocumentReadScope {
+    db: RefCell<Option<Connection>>,
+    key: Option<Arc<CipherKey>>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl std::fmt::Debug for DocumentReadScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DocumentReadScope([redacted])")
+    }
+}
+
+impl DocumentReadScope {
+    fn with_db<T>(&self, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut slot = self.db.borrow_mut();
+        let result = match slot.as_ref() {
+            None => Err(StateError::DocumentDenied),
+            Some(_) if self.key.as_ref().is_some_and(|key| !key.validate_lease()) => {
+                Err(StateError::DocumentDenied)
+            }
+            Some(db) => query(db),
+        };
+        if result.is_err() {
+            *slot = None;
+        }
+        result
+    }
+
+    /// Read-only query for callers inside state-core that only SELECT.
+    pub(crate) fn read<T>(&self, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.with_db(query)
+    }
+
+    pub(crate) fn authorized_binding(&self, id: &str) -> Result<(u64, u64)> {
+        self.with_db(|db| {
+            let row: Option<(String, String)> = db
+                .prepare_cached(
+                    "SELECT a.volume_id,a.file_id FROM document_root_authorizations a
+             JOIN source_roots r ON r.id=a.root_id
+             WHERE a.root_id=?1 AND r.approval_state='approved'
+             AND NOT EXISTS(SELECT 1 FROM root_tombstones t WHERE t.root_id=a.root_id)",
+                )?
+                .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let (volume, file_id) = row.ok_or(StateError::InvalidValue)?;
+            Ok((
+                volume.parse().map_err(|_| StateError::Corrupt)?,
+                file_id.parse().map_err(|_| StateError::Corrupt)?,
+            ))
+        })
+    }
+
+    /// Same contract as `StateStore::require_approved_document_uri`.
+    pub fn require_approved_document_uri(
+        &self,
+        uri: &str,
+    ) -> Result<(DocumentRoot, VirtualDocumentPath)> {
+        self.with_db(|db| {
+            let virtual_path = VirtualDocumentPath::parse(uri)?;
+            // One fresh statement reads all grant facts atomically. No cached
+            // grant, retained read transaction or permission boolean.
+            let (root, digest, volume, file_id, tombstoned) = db
+                .prepare_cached(
+                    "SELECT r.id,r.canonical_path,r.approval_state,d.path_digest,a.volume_id,a.file_id,
                     EXISTS(SELECT 1 FROM root_tombstones t WHERE t.root_id=r.id)
              FROM document_root_registry d JOIN source_roots r ON r.id=d.root_id
              LEFT JOIN document_root_authorizations a ON a.root_id=r.id
              WHERE d.root_id=?1",
-                [&virtual_path.root_id],
-                |row| {
+                )?
+                .query_row([&virtual_path.root_id], |row| {
                     Ok((
                         row_root(row)?,
                         row.get::<_, String>(3)?,
@@ -457,24 +534,23 @@ impl StateStore {
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, bool>(6)?,
                     ))
-                },
-            )
-            .optional()?
-            .ok_or(StateError::InvalidValue)?;
-        validate_binding(&root, &digest)?;
-        if !root.is_approved() || tombstoned {
-            return Err(StateError::InvalidValue);
-        }
-        let volume = volume.ok_or(StateError::InvalidValue)?;
-        let file_id = file_id.ok_or(StateError::InvalidValue)?;
-        volume.parse::<u64>().map_err(|_| StateError::Corrupt)?;
-        file_id.parse::<u64>().map_err(|_| StateError::Corrupt)?;
-        Ok((root, virtual_path))
+                })
+                .optional()?
+                .ok_or(StateError::InvalidValue)?;
+            validate_binding(&root, &digest)?;
+            if !root.is_approved() || tombstoned {
+                return Err(StateError::InvalidValue);
+            }
+            let volume = volume.ok_or(StateError::InvalidValue)?;
+            let file_id = file_id.ok_or(StateError::InvalidValue)?;
+            volume.parse::<u64>().map_err(|_| StateError::Corrupt)?;
+            file_id.parse::<u64>().map_err(|_| StateError::Corrupt)?;
+            Ok((root, virtual_path))
+        })
     }
 
-    /// Bounded capability read: ancestors are opened relative to verified
-    /// handles, never with native path string joins.
-    /// The second authority check discards bytes if revoked during I/O.
+    /// Same contract as `StateStore::read_document_bytes`: both grant checks
+    /// run before and after the handle-relative read.
     pub fn read_document_bytes(&self, uri: &str, max_bytes: usize) -> Result<Vec<u8>> {
         if max_bytes == 0 || max_bytes > 32 * 1024 * 1024 {
             return Err(StateError::InvalidValue);

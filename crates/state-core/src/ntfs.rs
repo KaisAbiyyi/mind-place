@@ -228,6 +228,9 @@ mod platform {
         Ok(file)
     }
 
+    fn malformed_record() -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, "malformed directory record")
+    }
     /// NT handle-bound directory enumeration. No path-based read_dir, even
     /// temporarily: a junction swap could otherwise disclose outside names.
     pub(crate) fn directory_entries(
@@ -263,7 +266,7 @@ mod platform {
                     buf.as_mut_ptr().cast(),
                     buf.len() as u32,
                     1, // FileDirectoryInformation: 64-byte header + UTF-16 name
-                    1,
+                    0, // ReturnSingleEntry=FALSE: fill the bounded buffer per call
                     ptr::null_mut(),
                     restart,
                 )
@@ -279,39 +282,55 @@ mod platform {
                 ));
             }
             if status.information < 64 || status.information > buf.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "malformed directory record",
-                ));
+                return Err(malformed_record());
             }
-            let attribute = u32::from_le_bytes(buf[56..60].try_into().unwrap());
-            let size = u32::from_le_bytes(buf[60..64].try_into().unwrap()) as usize;
-            if size == 0 || size % 2 != 0 || 64 + size > status.information {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "malformed directory name",
-                ));
-            }
-            let name = String::from_utf16(
-                &buf[64..64 + size]
-                    .chunks_exact(2)
-                    .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 entry"))?;
-            if name == "." || name == ".." {
-                continue;
-            }
-            names.push(DirectoryEntry {
-                name,
-                is_directory: attribute & DIRECTORY != 0,
-                is_reparse: attribute & REPARSE != 0,
-            });
-            if names.len() > 10_000 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "too many directory entries",
-                ));
+            // Walk the NextEntryOffset chain inside the filled prefix only.
+            // Every record and name is bounds-checked; any inconsistency fails
+            // closed instead of guessing.
+            let filled = status.information;
+            let mut offset = 0usize;
+            loop {
+                let header_end = offset.checked_add(64).ok_or_else(malformed_record)?;
+                if header_end > filled {
+                    return Err(malformed_record());
+                }
+                let record = &buf[offset..filled];
+                let next = u32::from_le_bytes(record[0..4].try_into().unwrap()) as usize;
+                let attribute = u32::from_le_bytes(record[56..60].try_into().unwrap());
+                let size = u32::from_le_bytes(record[60..64].try_into().unwrap()) as usize;
+                if size == 0 || size % 2 != 0 || 64 + size > record.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed directory name",
+                    ));
+                }
+                if next != 0 && (next < 64 + size || next >= record.len()) {
+                    return Err(malformed_record());
+                }
+                let name = String::from_utf16(
+                    &record[64..64 + size]
+                        .chunks_exact(2)
+                        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-16 entry"))?;
+                if name != "." && name != ".." {
+                    names.push(DirectoryEntry {
+                        name,
+                        is_directory: attribute & DIRECTORY != 0,
+                        is_reparse: attribute & REPARSE != 0,
+                    });
+                    if names.len() > 10_000 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many directory entries",
+                        ));
+                    }
+                }
+                if next == 0 {
+                    break;
+                }
+                offset += next;
             }
         }
         names.sort_by(|a, b| a.name.cmp(&b.name));
