@@ -1707,6 +1707,66 @@ impl VaultCaptureStore {
         self.evidence_chats(|authority| authority.curated_node_evidence_conversations(node_key))
     }
 
+    /// MP-R1-WP05A Part B: catalogue metadata (title, provider, saved time) for
+    /// chats inside one staged draft package. Desktop owner review only, never
+    /// exposed over MCP. Redacted, superseded, foreign-namespace, and non-staged
+    /// entries are skipped like unknown ones. No message text or excerpts.
+    pub fn staged_package_chats(&self, generation_id: &str) -> Result<Vec<StagedPackageChat>> {
+        crate::vault_import::refuse_reentrant_call()?;
+        let _privacy = VaultWriterFence::privacy_reader(&self.root)
+            .map_err(|_| IndexError::InvalidEvidence)?;
+        let authority = self.open_state_store()?;
+        let wanted = authority.staged_package_conversations(generation_id)?;
+        let _writer =
+            VaultWriterFence::writer(&self.root).map_err(|_| IndexError::InvalidEvidence)?;
+        let db = self.connection()?;
+        let mut chats = Vec::with_capacity(wanted.len());
+        for entry in wanted {
+            if crate::namespace_for_provider(&entry.provider)
+                != Some(entry.source_namespace.as_str())
+            {
+                continue;
+            }
+            if self.capture_redacted(&authority, &entry.provider, &entry.conversation_id)? {
+                continue;
+            }
+            let id = archive_id(&entry.provider, &entry.conversation_id);
+            let row = db
+                .query_row(
+                    "SELECT c.provider,c.title,c.captured_at
+                     FROM vault_captures c
+                     JOIN vault_current_snapshots current
+                       ON current.archive_id=c.archive_id
+                      AND current.snapshot_id=c.snapshot_id
+                     WHERE c.archive_id=?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM import_superseded s WHERE s.archive_id=c.archive_id)",
+                    [&id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((provider, title, captured_at)) = row else {
+                continue;
+            };
+            chats.push(StagedPackageChat {
+                source_id: entry.source_id,
+                provider,
+                title,
+                captured_at,
+            });
+        }
+        self.gate
+            .validate_lease(self.lease)
+            .map_err(|_| IndexError::Revoked)?;
+        Ok(chats)
+    }
+
     fn evidence_chats(
         &self,
         resolve: impl FnOnce(
@@ -1785,6 +1845,18 @@ pub struct MemoryEvidenceChat {
     pub captured_at: String,
     pub message_count: usize,
     pub evidence_kind: String,
+}
+
+/// Catalogue metadata for one chat in a staged draft package (MP-R1-WP05A
+/// Part B). Desktop owner review only, never exposed over MCP. `source_id`
+/// joins the row to `StagedGenerationReview.package_members` in memory and is
+/// never shown in the UI.
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct StagedPackageChat {
+    pub source_id: String,
+    pub provider: String,
+    pub title: String,
+    pub captured_at: String,
 }
 
 #[cfg(test)]
@@ -2500,6 +2572,81 @@ mod privacy_capture_race_tests {
                 .unwrap()
                 .is_empty(),
             "a redacted chat answers like an unknown one"
+        );
+    }
+
+    #[test]
+    fn wp05a_staged_package_chats_resolves_titles_and_hides_redacted_or_closed() {
+        use mind_place_state::{
+            ClientCapability, CurationProfile, CurationWriteFence, StageTopicPackage,
+            TopicPackageTarget,
+        };
+        let (_home, _gate, _lease, _manifest, _recovery, archive, admin, source) = fixture();
+        archive
+            .save(synthetic_capture("Tax planning 2026"))
+            .unwrap();
+        let state = archive.open_state_store().unwrap();
+        let client_id = "client:v1:wp05a-pkg-titles";
+        let client_hash = format!("{:x}", Sha256::digest(b"wp05a-pkg-titles-key"));
+        state
+            .issue_client(
+                client_id,
+                "Claude Code",
+                &client_hash,
+                &[ClientCapability::Read],
+            )
+            .unwrap();
+        let revision = state
+            .authorize_client_curation(&client_hash, true)
+            .unwrap()
+            .unwrap()
+            .policy_revision;
+        let gen_id = "gen:v1:wp05a-pkg-titles";
+        state
+            .stage_topic_package(&StageTopicPackage {
+                fence: CurationWriteFence {
+                    client_id,
+                    policy_revision: revision,
+                    topic_id: "topic:v1:wp05a-tax",
+                    local_principal: true,
+                },
+                generation_id: gen_id,
+                run_id: "run:v1:wp05a-pkg-titles",
+                target: TopicPackageTarget::New {
+                    id: "topic:v1:wp05a-tax",
+                    slug: "tax-planning",
+                    name: "Tax planning",
+                    parent_topic_id: None,
+                    description: None,
+                },
+                source_ids: std::slice::from_ref(&source),
+                profile: CurationProfile::Brief,
+                model_id: "synthetic-model",
+                plan_json: "{}",
+            })
+            .unwrap();
+
+        let chats = archive.staged_package_chats(gen_id).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].source_id, source);
+        assert_eq!(chats[0].provider, "chatgpt");
+        assert_eq!(chats[0].title, "Tax planning 2026");
+        let json = serde_json::to_string(&chats).unwrap();
+        assert!(
+            !json.contains("synthetic privacy fence evidence"),
+            "no message text leaks into package chat metadata"
+        );
+        assert!(archive
+            .staged_package_chats("gen:v1:unknown")
+            .unwrap()
+            .is_empty());
+
+        state
+            .redact_source(&admin, &source, "Synthetic owner redaction")
+            .unwrap();
+        assert!(
+            archive.staged_package_chats(gen_id).unwrap().is_empty(),
+            "a redacted chat disappears from staged package title resolution"
         );
     }
 

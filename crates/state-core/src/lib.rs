@@ -52,11 +52,11 @@ pub use curated_graph::{
     ConstellationEdge, ConstellationGraph, ConstellationNode, ConstellationNodeDetail,
     ConstellationQuery, ConstellationTopic, NodeEvidenceSummary, NodeLink, NodeRelation,
     NodeRevisionSummary, ReviewChange, ReviewCounts, ReviewItem, ReviewReason,
-    StagedGenerationReview, StagedGenerationSummary, StagedPackageMember, CONSTELLATION_MAX_EDGES,
-    CONSTELLATION_MAX_FIND_CHARS, CONSTELLATION_MAX_KEY_BYTES, CONSTELLATION_MAX_NODES,
-    CONSTELLATION_MAX_TOPICS, NODE_MAX_QUOTES, NODE_MAX_QUOTE_CHARS, NODE_MAX_RELATIONS,
-    NODE_MAX_REVISIONS, REVIEW_LOW_CONFIDENCE, REVIEW_MAX_EXCEPTIONS, REVIEW_MAX_GENERATIONS,
-    REVIEW_SAMPLE_SIZE,
+    StagedGenerationReview, StagedGenerationSummary, StagedPackageConversation,
+    StagedPackageMember, CONSTELLATION_MAX_EDGES, CONSTELLATION_MAX_FIND_CHARS,
+    CONSTELLATION_MAX_KEY_BYTES, CONSTELLATION_MAX_NODES, CONSTELLATION_MAX_TOPICS,
+    NODE_MAX_QUOTES, NODE_MAX_QUOTE_CHARS, NODE_MAX_RELATIONS, NODE_MAX_REVISIONS,
+    REVIEW_LOW_CONFIDENCE, REVIEW_MAX_EXCEPTIONS, REVIEW_MAX_GENERATIONS, REVIEW_SAMPLE_SIZE,
 };
 pub use curation_coverage::{
     CuratedEdgeView, CuratedEdgesRequest, CuratedEdgesResponse, CuratedEvidenceExcerpt,

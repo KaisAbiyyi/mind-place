@@ -213,6 +213,17 @@ pub struct StagedPackageMember {
     pub removed: bool,
 }
 
+/// Conversation locator for one member of a staged draft package. Used only by
+/// desktop owner review to resolve human chat titles without exposing raw
+/// source identifiers in the UI or over MCP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedPackageConversation {
+    pub source_id: String,
+    pub provider: String,
+    pub source_namespace: String,
+    pub conversation_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct StagedGenerationSummary {
     pub generation_id: String,
@@ -779,6 +790,71 @@ impl StateStore {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             })
             .optional()?)
+    }
+
+    /// MP-R1-WP05A Part B: conversation locators for one staged draft package so
+    /// the desktop owner review screen can show human chat titles instead of raw
+    /// source IDs. Takes only a generation id (never arbitrary source ids):
+    /// unknown, malformed, non-staged, redacted and non-conversation entries
+    /// never resolve. Bounded by `MAX_PACKAGE_SOURCES`.
+    pub fn staged_package_conversations(
+        &self,
+        generation_id: &str,
+    ) -> Result<Vec<StagedPackageConversation>> {
+        if valid_id(generation_id).is_err() {
+            return Ok(Vec::new());
+        }
+        let is_staged = || -> Result<bool> {
+            let db = self.read_connection()?;
+            let status: Option<String> = db
+                .query_row(
+                    "SELECT status FROM curation_generations WHERE id = ?1",
+                    [generation_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(status.as_deref() == Some("staged"))
+        };
+        if !is_staged()? {
+            return Ok(Vec::new());
+        }
+        let refs: Vec<String> = {
+            let db = self.read_connection()?;
+            let mut stmt = db.prepare(
+                "SELECT member_id FROM topic_memberships
+                 WHERE staged_generation_id = ?1 AND member_kind = 'source'
+                 ORDER BY recorded_at_ms, id
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![generation_id, crate::MAX_PACKAGE_SOURCES as i64],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut out = Vec::with_capacity(refs.len());
+        for source_id in refs {
+            let record = match self.source(&source_id) {
+                Ok(Some(record)) => record,
+                Ok(None) | Err(StateError::InvalidValue) => continue,
+                Err(error) => return Err(error),
+            };
+            if record.source_kind != "conversation" || record.key_type != "external" {
+                continue;
+            }
+            out.push(StagedPackageConversation {
+                source_id: record.id,
+                provider: record.provider,
+                source_namespace: record.source_namespace,
+                conversation_id: record.source_key,
+            });
+        }
+        if !is_staged()? {
+            return Ok(Vec::new());
+        }
+        Ok(out)
     }
 
     /// Staged generations waiting for the owner, newest first.

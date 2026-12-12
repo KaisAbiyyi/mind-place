@@ -12,8 +12,15 @@ import {
   createUi2Tag,
   createUi2Toast,
 } from "../ui-kit/index.js";
-import { authorLabel, changeLabel, itemCount, kindLabel, reasonLabel, relLabel } from "./labels.js";
-import type { ReviewChange, ReviewItem, StagedReview, StagedSummary } from "./types.js";
+import { authorLabel, changeLabel, itemCount, kindLabel, providerLabel, reasonLabel, relLabel, summaryCount } from "./labels.js";
+import type {
+  ReviewChange,
+  ReviewItem,
+  StagedPackageChat,
+  StagedPackageMember,
+  StagedReview,
+  StagedSummary,
+} from "./types.js";
 
 export interface ReviewDeps {
   doc: Document;
@@ -30,6 +37,7 @@ export interface ReviewView {
 }
 
 const CHANGE_ORDER: readonly ReviewChange[] = ["new", "changed", "replaced", "removed", "linked", "unlinked"];
+const PACKAGE_CHAT_PAGE_SIZE = 25;
 
 function isReview(value: unknown): value is StagedReview {
   const candidate = value as Partial<StagedReview> | null | undefined;
@@ -44,10 +52,48 @@ function isReview(value: unknown): value is StagedReview {
   );
 }
 
+function asPackageMembers(data: StagedReview): StagedPackageMember[] {
+  if (!Array.isArray(data.package_members)) return [];
+  return data.package_members.filter(
+    (entry): entry is StagedPackageMember =>
+      !!entry && typeof entry.source_id === "string" && typeof entry.removed === "boolean",
+  );
+}
+
+function asPackageChats(value: unknown): Map<string, StagedPackageChat> {
+  const map = new Map<string, StagedPackageChat>();
+  if (!Array.isArray(value)) return map;
+  for (const entry of value) {
+    const candidate = entry as Partial<StagedPackageChat> | null | undefined;
+    if (
+      candidate &&
+      typeof candidate.source_id === "string" &&
+      typeof candidate.provider === "string" &&
+      typeof candidate.title === "string" &&
+      typeof candidate.captured_at === "string"
+    ) {
+      map.set(candidate.source_id, candidate as StagedPackageChat);
+    }
+  }
+  return map;
+}
+
+function isPackageReview(data: StagedReview, members: readonly StagedPackageMember[]): boolean {
+  return data.topic_is_new === true || members.length > 0;
+}
+
+function isSlugConflictError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error ?? "");
+  return /\bMP_TOPIC_SLUG_CONFLICT\b/.test(text);
+}
+
 /**
- * Review by exception. Only what needs a decision is listed in full; the rest
- * is a count and a small random sample. Accept applies the whole suggestion;
- * Discard is an inline two-step. Nothing is changed by opening this view.
+ * Review by exception and draft package review (MP-R1-WP07, MP-R1-WP05A Part B).
+ * For draft packages, shows which app staged it and when, whether the topic is
+ * new or existing, the chats proposed in the package (resolved to human titles
+ * via the owner-only command, never raw IDs) with inline two-step removal, and
+ * how many summaries are withheld. Publish applies the package; Discard is an
+ * inline two-step. Nothing is changed by opening this view.
  */
 export function createReviewView(deps: ReviewDeps, pending: readonly StagedSummary[]): ReviewView {
   const { doc, i18n, invoke } = deps;
@@ -56,10 +102,14 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
   let alive = true;
   let selected: string | null = pending.length === 1 ? (pending[0]?.generation_id ?? null) : null;
   let review: StagedReview | null = null;
+  let packageChats = new Map<string, StagedPackageChat>();
+  let visibleMembers = PACKAGE_CHAT_PAGE_SIZE;
   let busy = false;
   let failed = false;
-  let decisionFailed = false;
+  let decisionError: "slug_conflict" | "generic" | null = null;
+  let memberError = false;
   let loading = false;
+  let loadToken = 0;
   const toast = createUi2Toast(doc);
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -70,21 +120,70 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
   }
 
   async function load(generationId: string): Promise<void> {
+    const token = ++loadToken;
     loading = true;
     failed = false;
+    decisionError = null;
+    memberError = false;
     review = null;
+    packageChats = new Map();
+    visibleMembers = PACKAGE_CHAT_PAGE_SIZE;
     render();
     try {
       const value = await invoke<unknown>("review_staged_generation", { generationId });
-      if (!alive) return;
-      review = isReview(value) ? value : null;
-      failed = review === null;
+      if (!alive || token !== loadToken) return;
+      const parsed = isReview(value) ? value : null;
+      if (parsed === null) {
+        failed = true;
+      } else {
+        const members = asPackageMembers(parsed);
+        if (members.length > 0) {
+          try {
+            const resolved = await invoke<unknown>("resolve_staged_package_chats", { generationId });
+            if (!alive || token !== loadToken) return;
+            packageChats = asPackageChats(resolved);
+          } catch {
+            if (!alive || token !== loadToken) return;
+            packageChats = new Map();
+          }
+        }
+        review = parsed;
+      }
     } catch {
-      if (!alive) return;
+      if (!alive || token !== loadToken) return;
       failed = true;
     }
     loading = false;
     render();
+  }
+
+  async function removeMember(sourceId: string): Promise<void> {
+    if (!review || busy) return;
+    const generationId = review.generation_id;
+    busy = true;
+    memberError = false;
+    decisionError = null;
+    render();
+    try {
+      await invoke("remove_package_member", { generationId, sourceId });
+      if (!alive) return;
+      const refreshed = await invoke<unknown>("review_staged_generation", { generationId });
+      if (!alive) return;
+      if (isReview(refreshed)) {
+        review = refreshed;
+      } else {
+        memberError = true;
+      }
+      busy = false;
+      render();
+      root.querySelector<HTMLElement>('[data-ui2-control="review-chats-heading"]')?.focus();
+      if (!memberError) say(i18n.t("constellation.review.memberRemovedToast"));
+    } catch {
+      if (!alive) return;
+      busy = false;
+      memberError = true;
+      render();
+    }
   }
 
   function itemRow(item: ReviewItem): HTMLElement {
@@ -107,10 +206,47 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
     });
   }
 
+  function memberRow(member: StagedPackageMember): HTMLElement {
+    const chat = packageChats.get(member.source_id);
+    const title = chat?.title.trim() || i18n.t("constellation.review.untitledChat");
+    const meta = chat
+      ? i18n.t("constellation.review.chatMeta", {
+          app: providerLabel(i18n, chat.provider),
+          date: i18n.formatDate(chat.captured_at, "medium"),
+        })
+      : undefined;
+    if (member.removed) {
+      const row = createUi2ListRow(doc, {
+        title,
+        ...(meta ? { meta } : {}),
+        tag: { label: i18n.t("constellation.review.memberRemoved"), tone: "warn" as const },
+      });
+      row.classList.add("ui2-review-member");
+      return row;
+    }
+    const remove = createUi2InlineConfirm(doc, {
+      triggerLabel: i18n.t("constellation.review.memberRemove"),
+      question: i18n.t("constellation.review.memberRemoveQuestion"),
+      confirmLabel: i18n.t("constellation.review.memberRemove"),
+      cancelLabel: i18n.t("action.cancel"),
+      onConfirm: () => void removeMember(member.source_id),
+    });
+    remove.trigger.disabled = busy;
+    const row = createUi2ListRow(doc, {
+      title,
+      ...(meta ? { meta } : {}),
+      trailing: remove.element,
+    });
+    row.classList.add("ui2-review-member");
+    return row;
+  }
+
   async function decide(kind: "publish" | "reject"): Promise<void> {
     if (!review || busy) return;
+    const isPkg = isPackageReview(review, asPackageMembers(review));
     busy = true;
-    decisionFailed = false;
+    decisionError = null;
+    memberError = false;
     render();
     try {
       await invoke(kind === "publish" ? "publish_staged_generation" : "reject_staged_generation", {
@@ -118,12 +254,20 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
       });
       if (!alive) return;
       busy = false;
-      say(i18n.t(kind === "publish" ? "constellation.review.accepted" : "constellation.review.discarded"));
+      say(
+        i18n.t(
+          kind === "publish"
+            ? isPkg
+              ? "constellation.review.published"
+              : "constellation.review.accepted"
+            : "constellation.review.discarded",
+        ),
+      );
       deps.onDone(kind === "publish");
-    } catch {
+    } catch (error) {
       if (!alive) return;
       busy = false;
-      decisionFailed = true;
+      decisionError = kind === "publish" && isSlugConflictError(error) ? "slug_conflict" : "generic";
       render();
     }
   }
@@ -153,22 +297,35 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
     root.append(head, title, lead);
 
     if (selected === null) {
-      root.append(
-        createUi2Card(doc, { title: i18n.t("constellation.review.pick") }).element,
-      );
-      const rows = pending.map((entry) =>
-        createUi2ListRow(doc, {
+      root.append(createUi2Card(doc, { title: i18n.t("constellation.review.pick") }).element);
+      const rows = pending.map((entry) => {
+        const appName = entry.staged_by_display_name?.trim();
+        const meta = appName
+          ? i18n.t("constellation.review.suggestionMetaApp", {
+              app: appName,
+              count: itemCount(i18n, entry.item_count),
+              date: i18n.formatDate(entry.created_at_ms, "datetime"),
+            })
+          : i18n.t("constellation.review.suggestionMeta", {
+              count: itemCount(i18n, entry.item_count),
+              date: i18n.formatDate(entry.created_at_ms, "medium"),
+            });
+        const tag =
+          entry.topic_is_new === true
+            ? { label: i18n.t("constellation.review.topicNew"), tone: "ok" as const }
+            : entry.topic_is_new === false
+              ? { label: i18n.t("constellation.review.topicExisting") }
+              : undefined;
+        return createUi2ListRow(doc, {
           title: entry.topic_name,
-          meta: i18n.t("constellation.review.suggestionMeta", {
-            count: itemCount(i18n, entry.item_count),
-            date: i18n.formatDate(entry.created_at_ms, "medium"),
-          }),
+          meta,
+          ...(tag ? { tag } : {}),
           onClick: () => {
             selected = entry.generation_id;
             void load(entry.generation_id);
           },
-        }),
-      );
+        });
+      });
       root.append(createUi2ListCard(doc, rows));
       return;
     }
@@ -193,62 +350,177 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
     }
 
     const data = review;
-    const about = doc.createElement("p");
-    about.className = "ui2-field-hint";
-    about.textContent = `${i18n.t("constellation.review.about", {
-      topic: data.topic_name,
-      date: i18n.formatDate(data.created_at_ms, "medium"),
-    })}. ${authorLabel(i18n.t, data.asserted_by)}.`;
-    root.append(about);
+    const members = asPackageMembers(data);
+    const isPkg = isPackageReview(data, members);
+    const stagedBy = data.staged_by_display_name?.trim() || null;
 
-    const stats = doc.createElement("div");
-    stats.className = "ui2-stat-grid";
-    for (const change of CHANGE_ORDER) {
-      const count = data.counts[change] ?? 0;
-      if (count === 0) continue;
-      stats.append(
-        createUi2StatCard(doc, {
-          value: i18n.formatNumber(count),
-          label: i18n.t(`constellation.review.stat.${change}` as Ui2TranslationKey),
-        }),
-      );
-    }
-    root.append(stats);
-
-    const attention = createUi2Card(doc, { title: i18n.t("constellation.review.attention") });
-    if (data.exceptions.length === 0) {
-      const none = doc.createElement("p");
-      none.className = "ui2-field-hint";
-      none.textContent = i18n.t("constellation.review.attentionNone");
-      attention.body.append(none);
-    } else {
-      attention.body.append(createUi2ListCard(doc, data.exceptions.map(itemRow)));
-      if (data.exceptions_truncated) {
-        const more = doc.createElement("p");
-        more.className = "ui2-field-hint";
-        more.textContent = i18n.t("constellation.review.attentionMore", { count: i18n.formatNumber(data.exceptions.length) });
-        attention.body.append(more);
+    if (isPkg || stagedBy || typeof data.topic_is_new === "boolean") {
+      const metaHeader = doc.createElement("div");
+      metaHeader.className = "ui2-stack-sm";
+      const topicRow = doc.createElement("div");
+      topicRow.className = "ui2-row-flex";
+      const topicHeading = doc.createElement("h3");
+      topicHeading.className = "ui2-h3";
+      topicHeading.textContent = data.topic_name;
+      topicRow.append(topicHeading);
+      if (typeof data.topic_is_new === "boolean") {
+        topicRow.append(
+          createUi2Tag(doc, {
+            label: i18n.t(data.topic_is_new ? "constellation.review.topicNew" : "constellation.review.topicExisting"),
+            ...(data.topic_is_new ? { tone: "ok" as const } : {}),
+          }),
+        );
       }
+      const about = doc.createElement("p");
+      about.className = "ui2-field-hint";
+      about.textContent = stagedBy
+        ? i18n.t("constellation.review.stagedBy", {
+            app: stagedBy,
+            date: i18n.formatDate(data.created_at_ms, "datetime"),
+          })
+        : `${i18n.t("constellation.review.about", {
+            topic: data.topic_name,
+            date: i18n.formatDate(data.created_at_ms, "datetime"),
+          })}. ${authorLabel(i18n.t, data.asserted_by)}.`;
+      metaHeader.append(topicRow, about);
+      root.append(metaHeader);
+    } else {
+      const about = doc.createElement("p");
+      about.className = "ui2-field-hint";
+      about.textContent = `${i18n.t("constellation.review.about", {
+        topic: data.topic_name,
+        date: i18n.formatDate(data.created_at_ms, "medium"),
+      })}. ${authorLabel(i18n.t, data.asserted_by)}.`;
+      root.append(about);
     }
-    root.append(attention.element);
 
-    if (data.sample.length > 0) {
-      const sample = createUi2Card(doc, {
-        title: i18n.t("constellation.review.sample"),
-        subtitle: i18n.t("constellation.review.sampleHint"),
+    if (isPkg) {
+      const chatsCard = createUi2Card(doc, {
+        title: i18n.t(
+          data.topic_is_new
+            ? "constellation.review.packageChatsTitle"
+            : "constellation.review.packageChatsTitleExisting",
+        ),
+        subtitle: i18n.t(
+          data.topic_is_new
+            ? "constellation.review.packageChatsHintNew"
+            : "constellation.review.packageChatsHintExisting",
+        ),
       });
-      sample.body.append(createUi2ListCard(doc, data.sample.map(itemRow)));
-      root.append(sample.element);
+      const chatsHeading = chatsCard.element.querySelector<HTMLElement>("h3");
+      if (chatsHeading) {
+        chatsHeading.tabIndex = -1;
+        chatsHeading.dataset.ui2Control = "review-chats-heading";
+      }
+      if (memberError) {
+        chatsCard.body.append(
+          createUi2Banner(doc, {
+            tone: "danger",
+            title: i18n.t("state.error"),
+            message: i18n.t("constellation.review.memberRemoveError"),
+          }),
+        );
+      }
+      if (members.length === 0) {
+        const empty = doc.createElement("p");
+        empty.className = "ui2-field-hint";
+        empty.textContent = i18n.t("constellation.review.packageChatsEmpty");
+        chatsCard.body.append(empty);
+      } else {
+        chatsCard.body.append(createUi2ListCard(doc, members.slice(0, visibleMembers).map(memberRow)));
+        if (members.length > visibleMembers) {
+          chatsCard.body.append(
+            createUi2Button(doc, {
+              label: i18n.t("constellation.review.packageChatsMore"),
+              variant: "secondary",
+              size: "sm",
+              onClick: () => {
+                visibleMembers += PACKAGE_CHAT_PAGE_SIZE;
+                render();
+              },
+            }),
+          );
+        }
+      }
+      root.append(chatsCard.element);
+    }
+
+    if (isPkg && data.total === 0) {
+      const emptySummaries = createUi2Card(doc, {
+        title: i18n.t("constellation.review.packageNoSummariesTitle"),
+      });
+      const note = doc.createElement("p");
+      note.className = "ui2-field-hint";
+      note.textContent = i18n.t("constellation.review.packageNoSummariesBody");
+      emptySummaries.body.append(note);
+      root.append(emptySummaries.element);
+    } else {
+      const stats = doc.createElement("div");
+      stats.className = "ui2-stat-grid";
+      for (const change of CHANGE_ORDER) {
+        const count = data.counts[change] ?? 0;
+        if (count === 0) continue;
+        stats.append(
+          createUi2StatCard(doc, {
+            value: i18n.formatNumber(count),
+            label: i18n.t(`constellation.review.stat.${change}` as Ui2TranslationKey),
+          }),
+        );
+      }
+      if (stats.childElementCount > 0) root.append(stats);
+
+      const visibleSummaryCount = Math.max(0, data.total - (data.withheld ?? 0));
+      if (!isPkg || visibleSummaryCount > 0 || data.exceptions.length > 0) {
+        const attention = createUi2Card(doc, { title: i18n.t("constellation.review.attention") });
+        if (data.exceptions.length === 0) {
+          const none = doc.createElement("p");
+          none.className = "ui2-field-hint";
+          none.textContent = i18n.t("constellation.review.attentionNone");
+          attention.body.append(none);
+        } else {
+          attention.body.append(createUi2ListCard(doc, data.exceptions.map(itemRow)));
+          if (data.exceptions_truncated) {
+            const more = doc.createElement("p");
+            more.className = "ui2-field-hint";
+            more.textContent = i18n.t("constellation.review.attentionMore", {
+              count: i18n.formatNumber(data.exceptions.length),
+            });
+            attention.body.append(more);
+          }
+        }
+        root.append(attention.element);
+      }
+
+      if (data.sample.length > 0) {
+        const sample = createUi2Card(doc, {
+          title: i18n.t("constellation.review.sample"),
+          subtitle: i18n.t("constellation.review.sampleHint"),
+        });
+        sample.body.append(createUi2ListCard(doc, data.sample.map(itemRow)));
+        root.append(sample.element);
+      }
     }
 
     if ((data.withheld ?? 0) > 0) {
-      root.append(
-        createUi2Banner(doc, {
-          tone: "warn",
-          title: i18n.t("constellation.review.withheldTitle"),
-          message: i18n.t("constellation.review.withheld"),
-        }),
-      );
+      if (isPkg) {
+        root.append(
+          createUi2Banner(doc, {
+            tone: "warn",
+            title: i18n.t("constellation.review.packageWithheldTitle", {
+              count: summaryCount(i18n, data.withheld),
+            }),
+            message: i18n.t("constellation.review.packageWithheldBody"),
+          }),
+        );
+      } else {
+        root.append(
+          createUi2Banner(doc, {
+            tone: "warn",
+            title: i18n.t("constellation.review.withheldTitle"),
+            message: i18n.t("constellation.review.withheld"),
+          }),
+        );
+      }
     }
 
     if (!data.can_publish && data.conflict_count > 0) {
@@ -261,7 +533,15 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
       );
     }
 
-    if (decisionFailed) {
+    if (decisionError === "slug_conflict") {
+      root.append(
+        createUi2Banner(doc, {
+          tone: "danger",
+          title: i18n.t("constellation.review.slugConflictTitle"),
+          message: i18n.t("constellation.review.slugConflictBody"),
+        }),
+      );
+    } else if (decisionError === "generic") {
       root.append(
         createUi2Banner(doc, {
           tone: "danger",
@@ -275,7 +555,7 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
     actions.className = "ui2-row-flex";
     actions.append(
       createUi2Button(doc, {
-        label: i18n.t("constellation.review.accept"),
+        label: i18n.t(isPkg ? "constellation.review.publish" : "constellation.review.accept"),
         variant: "primary",
         disabled: busy || !data.can_publish,
         onClick: () => void decide("publish"),
@@ -283,7 +563,7 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
     );
     const discard = createUi2InlineConfirm(doc, {
       triggerLabel: i18n.t("constellation.review.discard"),
-      question: i18n.t("constellation.review.discardQuestion"),
+      question: i18n.t(isPkg ? "constellation.review.discardPackageQuestion" : "constellation.review.discardQuestion"),
       confirmLabel: i18n.t("constellation.review.discard"),
       cancelLabel: i18n.t("action.cancel"),
       onConfirm: () => void decide("reject"),
@@ -301,10 +581,10 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
     rebuild: render,
     destroy() {
       alive = false;
+      loadToken += 1;
       if (toastTimer) clearTimeout(toastTimer);
       root.replaceChildren();
       root.remove();
     },
   };
 }
-

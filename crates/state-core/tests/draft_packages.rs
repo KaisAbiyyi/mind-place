@@ -1142,3 +1142,121 @@ fn review_finding_1_no_op_and_duplicate_packages_refused_and_empty_client_draft_
         .unwrap();
     assert!(f.store.staged_generation_reviews(16).unwrap().is_empty());
 }
+
+#[test]
+fn wp05a_part_b_staged_package_conversations_resolves_visible_members_and_skips_redacted_or_closed()
+{
+    let f = Fixture::new();
+    let gen_id = "gen:v1:pkg-titles";
+    f.store
+        .stage_topic_package(&StageTopicPackage {
+            fence: f.fence("topic:v1:pkg-titles"),
+            generation_id: gen_id,
+            run_id: "run:v1:pkg-titles",
+            target: TopicPackageTarget::New {
+                id: "topic:v1:pkg-titles",
+                slug: "tax-2026",
+                name: "Tax 2026",
+                parent_topic_id: None,
+                description: None,
+            },
+            source_ids: &[f.s1.clone(), f.s2.clone()],
+            profile: CurationProfile::Brief,
+            model_id: "worker",
+            plan_json: "{}",
+        })
+        .unwrap();
+
+    // Active and removed package members both resolve while the generation is staged.
+    f.store.remove_package_member(gen_id, &f.s2).unwrap();
+    let chats = f.store.staged_package_conversations(gen_id).unwrap();
+    assert_eq!(chats.len(), 2);
+    let c1 = chats.iter().find(|c| c.source_id == f.s1).unwrap();
+    assert_eq!(c1.provider, "chatgpt");
+    assert_eq!(c1.conversation_id, "conv-1");
+    let c2 = chats.iter().find(|c| c.source_id == f.s2).unwrap();
+    assert_eq!(c2.provider, "chatgpt");
+    assert_eq!(c2.conversation_id, "conv-2");
+
+    // Unknown and malformed ids return empty without erroring.
+    assert!(f
+        .store
+        .staged_package_conversations("gen:v1:unknown")
+        .unwrap()
+        .is_empty());
+    assert!(f
+        .store
+        .staged_package_conversations(&"g".repeat(257))
+        .unwrap()
+        .is_empty());
+
+    // Once rejected (or published), the generation is no longer staged and resolves to empty.
+    f.store.reject_generation(gen_id).unwrap();
+    assert!(f
+        .store
+        .staged_package_conversations(gen_id)
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(feature = "sqlcipher-preview")]
+#[test]
+fn wp05a_part_b_staged_package_conversations_hides_redacted_source() {
+    use mind_place_security::SecurityGate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate = SecurityGate::open(dir.path().join("security.json")).unwrap();
+    gate.initialize(b"synthetic wp05a redact package secret")
+        .unwrap();
+    let lease = gate.require_unlocked().unwrap();
+    let store =
+        StateStore::open_encrypted(dir.path().join("state.sqlite3"), [0x66u8; 32], &gate, lease)
+            .unwrap();
+    let s1 = seed_source(&store, "conv-keep");
+    let s2 = seed_source(&store, "conv-forget");
+    let client_hash = hash_of("local-pkg-writer-2");
+    store
+        .issue_client(CLIENT, "Local Writer", &client_hash, &[Cap::Read])
+        .unwrap();
+    let admin_hash = hash_of("owner-admin-2");
+    store
+        .issue_client("client:v1:admin", "Admin", &admin_hash, &[Cap::Admin])
+        .unwrap();
+    let revision = store
+        .authorize_client_curation(&client_hash, true)
+        .unwrap()
+        .unwrap()
+        .policy_revision;
+    let gen_id = "gen:v1:pkg-titles-enc";
+    store
+        .stage_topic_package(&StageTopicPackage {
+            fence: CurationWriteFence {
+                client_id: CLIENT,
+                policy_revision: revision,
+                topic_id: "topic:v1:pkg-titles-enc",
+                local_principal: true,
+            },
+            generation_id: gen_id,
+            run_id: "run:v1:pkg-titles-enc",
+            target: TopicPackageTarget::New {
+                id: "topic:v1:pkg-titles-enc",
+                slug: "tax-enc",
+                name: "Tax Enc",
+                parent_topic_id: None,
+                description: None,
+            },
+            source_ids: &[s1.clone(), s2.clone()],
+            profile: CurationProfile::Brief,
+            model_id: "worker",
+            plan_json: "{}",
+        })
+        .unwrap();
+
+    assert_eq!(store.staged_package_conversations(gen_id).unwrap().len(), 2);
+    store
+        .redact_source(&admin_hash, &s2, "owner forgot chat")
+        .unwrap();
+    let after = store.staged_package_conversations(gen_id).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].source_id, s1);
+}
