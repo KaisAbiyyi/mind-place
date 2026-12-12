@@ -422,6 +422,9 @@ impl StateStore {
         &self,
         uri: &str,
     ) -> Result<(DocumentRoot, VirtualDocumentPath)> {
+        // Same order as before the scope existed: a malformed URI is rejected
+        // before any authority connection is opened.
+        VirtualDocumentPath::parse(uri)?;
         self.document_read_scope()?
             .require_approved_document_uri(uri)
     }
@@ -430,6 +433,10 @@ impl StateStore {
     /// handles, never with native path string joins.
     /// The second authority check discards bytes if revoked during I/O.
     pub fn read_document_bytes(&self, uri: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        if max_bytes == 0 || max_bytes > 32 * 1024 * 1024 {
+            return Err(StateError::InvalidValue);
+        }
+        VirtualDocumentPath::parse(uri)?;
         self.document_read_scope()?
             .read_document_bytes(uri, max_bytes)
     }

@@ -149,10 +149,12 @@ fn ensure_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-/// Advisory existence probe; never follows a reparse point as "present".
+/// Advisory probe: only a regular file (not followed through a reparse point,
+/// per `symlink_metadata`) counts as a present object. Anything else takes the
+/// publish path, where `persist_noclobber` and `check_file` fail closed.
 fn object_present(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
+        Ok(meta) => Ok(meta.is_file()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -482,7 +484,9 @@ impl DocumentObjectStore {
                     Err(error) => return Err(error.error.into()),
                 },
             };
-            sync_dir(path.parent().ok_or(StateError::UnsafePath)?)?;
+            if !reused {
+                sync_dir(path.parent().ok_or(StateError::UnsafePath)?)?;
+            }
             reused
         };
         tx.execute(
