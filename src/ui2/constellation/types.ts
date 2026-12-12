@@ -120,6 +120,18 @@ export interface ReviewItem {
   reasons: ReviewReason[];
 }
 
+export interface StagedPackageMember {
+  source_id: string;
+  removed: boolean;
+}
+
+export interface StagedPackageChat {
+  source_id: string;
+  provider: string;
+  title: string;
+  captured_at: string;
+}
+
 export interface StagedSummary {
   generation_id: string;
   topic_slug: string;
@@ -127,6 +139,8 @@ export interface StagedSummary {
   asserted_by: Assertion;
   created_at_ms: number;
   item_count: number;
+  staged_by_display_name?: string | null;
+  topic_is_new?: boolean;
 }
 
 export interface StagedReview {
@@ -144,6 +158,9 @@ export interface StagedReview {
   exceptions_truncated: boolean;
   sample: ReviewItem[];
   can_publish: boolean;
+  staged_by_display_name?: string | null;
+  topic_is_new?: boolean;
+  package_members?: StagedPackageMember[];
 }
 
 const KINDS: readonly string[] = ["topic", "entity", "concept", "decision", "fact", "question", "task", "event", "artifact"];

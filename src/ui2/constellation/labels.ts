@@ -44,3 +44,18 @@ export function itemCount(i18n: Ui2I18nController, count: number): string {
   const form = new Intl.PluralRules(tag).select(count) === "one" ? "one" : "other";
   return i18n.t(`constellation.review.items.${form}` as Ui2TranslationKey, { count: i18n.formatNumber(count) });
 }
+
+/** Plural for withheld summary counts in draft package review. */
+export function summaryCount(i18n: Ui2I18nController, count: number): string {
+  const tag = i18n.getLocale() === "id" ? "id-ID" : "en-US";
+  const form = new Intl.PluralRules(tag).select(count) === "one" ? "one" : "other";
+  return i18n.t(`constellation.review.summaries.${form}` as Ui2TranslationKey, { count: i18n.formatNumber(count) });
+}
+
+/** Plain provider display name for package chat rows. */
+export function providerLabel(i18n: Ui2I18nController, provider: string): string {
+  if (provider === "chatgpt") return i18n.t("prov.chatgpt");
+  if (provider === "claude") return i18n.t("prov.claude");
+  if (provider === "gemini") return i18n.t("prov.gemini");
+  return i18n.t("prov.other");
+}

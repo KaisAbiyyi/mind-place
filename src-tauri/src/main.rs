@@ -1872,6 +1872,7 @@ fn main() {
             constellation_commands::read_constellation_node,
             constellation_commands::list_staged_generations,
             constellation_commands::review_staged_generation,
+            constellation_commands::resolve_staged_package_chats,
             constellation_commands::publish_staged_generation,
             constellation_commands::reject_staged_generation,
             constellation_commands::remove_package_member,

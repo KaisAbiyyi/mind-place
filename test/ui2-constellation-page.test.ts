@@ -83,10 +83,12 @@ function reviewFixture(overrides: Partial<StagedReview> = {}): StagedReview {
 interface RigOptions {
   graph?: unknown | ((args: Record<string, unknown>) => unknown | Promise<unknown>);
   staged?: StagedSummary[] | "fail";
-  review?: StagedReview;
+  review?: StagedReview | ((args: Record<string, unknown>) => StagedReview | Promise<StagedReview>);
+  packageChats?: unknown;
+  removeMember?: (args: Record<string, unknown>) => unknown | Promise<unknown>;
   failNode?: boolean;
   goneNode?: boolean;
-  decision?: "ok" | "fail";
+  decision?: "ok" | "fail" | "slug_conflict";
   locale?: "en" | "id";
   /** MP-UI2-05: answer for resolve_curated_node_chats (an Error is thrown). */
   nodeChats?: unknown;
@@ -114,11 +116,20 @@ function rig(options: RigOptions = {}) {
         if (options.staged === "fail") throw new Error("MP_X");
         return (options.staged ?? []) as T;
       case "review_staged_generation":
-        return (options.review ?? reviewFixture()) as T;
+        return (typeof options.review === "function" ? await options.review(args) : (options.review ?? reviewFixture())) as T;
+      case "resolve_staged_package_chats":
+        if (options.packageChats instanceof Error) throw options.packageChats;
+        return (options.packageChats ?? []) as T;
+      case "remove_package_member":
+        if (options.removeMember) return (await options.removeMember(args)) as T;
+        return { withheld_ops: 0 } as T;
       case "publish_staged_generation":
+        if (options.decision === "slug_conflict") throw new Error("MP_TOPIC_SLUG_CONFLICT:a topic with this name already exists");
+        if (options.decision === "fail") throw new Error("MP_X");
+        return { items_applied: 6 } as T;
       case "reject_staged_generation":
         if (options.decision === "fail") throw new Error("MP_X");
-        return (command === "publish_staged_generation" ? { items_applied: 6 } : undefined) as T;
+        return undefined as T;
       case "resolve_curated_node_chats":
         if (options.nodeChats === undefined || options.nodeChats instanceof Error) throw options.nodeChats ?? new Error("MP_PRIVACY_REQUIRES_VAULT");
         return options.nodeChats as T;
@@ -560,4 +571,244 @@ test("MP-UI2-05: the aside lists the chats behind an item, without any identifie
     assert.doesNotMatch(emptyAside.textContent ?? "", /Chats behind this/);
     empty.page.destroy();
   }
+});
+
+test("MP-R1-WP05A Part B: new-topic draft package shows app, time, topic badge, chat titles, inline remove, withheld count and keeps Publish enabled", async () => {
+  const SRC_A = `src:v1:${"1".repeat(64)}`;
+  const SRC_B = `src:v1:${"2".repeat(64)}`;
+  let removedB = false;
+  const staged: StagedSummary[] = [
+    {
+      generation_id: "gen:pkg-tax",
+      topic_slug: "tax-2026",
+      topic_name: "Tax 2026",
+      asserted_by: "model",
+      created_at_ms: 1_796_200_000_000,
+      item_count: 4,
+      staged_by_display_name: "Claude Code",
+      topic_is_new: true,
+    },
+  ];
+  const r = rig({
+    staged,
+    review: () =>
+      reviewFixture({
+        generation_id: "gen:pkg-tax",
+        topic_slug: "tax-2026",
+        topic_name: "Tax 2026",
+        created_at_ms: 1_796_200_000_000,
+        total: 4,
+        counts: { new: removedB ? 2 : 4, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+        withheld: removedB ? 2 : 0,
+        exceptions: [],
+        sample: [],
+        can_publish: true,
+        staged_by_display_name: "Claude Code",
+        topic_is_new: true,
+        package_members: [
+          { source_id: SRC_A, removed: false },
+          { source_id: SRC_B, removed: removedB },
+        ],
+      }),
+    packageChats: [
+      { source_id: SRC_A, provider: "chatgpt", title: "Annual tax deductions checklist", captured_at: "2026-12-01T10:00:00Z" },
+      { source_id: SRC_B, provider: "claude", title: "Personal grocery receipts", captured_at: "2026-12-02T11:30:00Z" },
+    ],
+    removeMember: (args) => {
+      if (args.sourceId === SRC_B) removedB = true;
+      return { withheld_ops: 2 };
+    },
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /Tax 2026/);
+  assert.match(text, /New topic/);
+  assert.match(text, /Staged by Claude Code/);
+  assert.match(text, /Chats in this package/);
+  assert.match(text, /Annual tax deductions checklist/);
+  assert.match(text, /Personal grocery receipts/);
+  assert.ok(r.button("Publish package"));
+  assert.equal(r.button("Publish package")!.disabled, false);
+  assert.doesNotMatch(r.doc.body.innerHTML, /src:v1:|gen:pkg-tax|tax-2026/, "no raw identifiers in the DOM");
+  assert.ok(r.calls.some((c) => c.command === "resolve_staged_package_chats" && c.args.generationId === "gen:pkg-tax"));
+
+  // Inline two-step removal of the second chat.
+  const memberRows = [...r.page.element.querySelectorAll<HTMLElement>(".ui2-review-member")];
+  assert.equal(memberRows.length, 2);
+  const removeTrigger = memberRows[1]!.querySelector<HTMLButtonElement>(".ui2-inline-confirm > button")!;
+  removeTrigger.click();
+  assert.equal(r.calls.some((c) => c.command === "remove_package_member"), false, "first click asks for confirmation");
+  assert.match(memberRows[1]!.textContent ?? "", /Your saved chat is not deleted, and summaries citing it will be withheld\./);
+  const confirmBtn = [...memberRows[1]!.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].at(-1)!;
+  confirmBtn.click();
+  await r.settle();
+
+  assert.ok(r.calls.some((c) => c.command === "remove_package_member" && c.args.generationId === "gen:pkg-tax" && c.args.sourceId === SRC_B));
+  const afterText = r.page.element.textContent ?? "";
+  assert.match(afterText, /2 summaries will be withheld/);
+  assert.match(afterText, /chats removed from this package or forgotten in Mind Place/);
+  assert.match(afterText, /Removed/);
+  assert.equal(r.button("Publish package")!.disabled, false, "Publish stays enabled for packages with withheld summaries");
+  assert.notEqual(r.doc.activeElement, r.doc.body, "focus does not drop to body after removing a chat");
+
+  // Switch to Indonesian and verify all B2 labels.
+  r.i18n.setLocale("id");
+  const idText = r.page.element.textContent ?? "";
+  assert.match(idText, /Topik baru/);
+  assert.match(idText, /Disiapkan oleh Claude Code/);
+  assert.match(idText, /Obrolan dalam paket ini/);
+  assert.match(idText, /2 ringkasan tidak akan diterbitkan/);
+  assert.match(idText, /Dikeluarkan/);
+  assert.match(idText, /Terbitkan paket/);
+  assert.doesNotMatch(r.doc.body.innerHTML, /src:v1:|gen:pkg-tax|tax-2026/);
+});
+
+test("MP-R1-WP05A Part B: missing chat titles fall back to Untitled chat and never expose source_id", async () => {
+  const SRC_A = `src:v1:${"3".repeat(64)}`;
+  const r = rig({
+    staged: [
+      { generation_id: "gen:pkg-fallback", topic_slug: "notes", topic_name: "Notes", asserted_by: "model", created_at_ms: 1_796_200_000_000, item_count: 1, staged_by_display_name: "Antigravity", topic_is_new: true },
+    ],
+    review: reviewFixture({
+      generation_id: "gen:pkg-fallback",
+      topic_slug: "notes",
+      topic_name: "Notes",
+      total: 1,
+      counts: { new: 1, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+      exceptions: [],
+      sample: [],
+      can_publish: true,
+      staged_by_display_name: "Antigravity",
+      topic_is_new: true,
+      package_members: [{ source_id: SRC_A, removed: false }],
+    }),
+    packageChats: new Error("MP_PRIVACY_REQUIRES_VAULT"),
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  assert.match(r.page.element.textContent ?? "", /Untitled chat/);
+  assert.doesNotMatch(r.doc.body.innerHTML, /src:v1:/, "never leaks source_id when title lookup fails");
+});
+
+test("MP-R1-WP05A Part B: zero-summary package is readable, omits empty stat grid, and can be discarded", async () => {
+  const SRC_A = `src:v1:${"4".repeat(64)}`;
+  const r = rig({
+    staged: [
+      { generation_id: "gen:pkg-zero", topic_slug: "garden-plan", topic_name: "Garden plan", asserted_by: "model", created_at_ms: 1_796_200_000_000, item_count: 0, staged_by_display_name: "Claude Code", topic_is_new: true },
+    ],
+    review: reviewFixture({
+      generation_id: "gen:pkg-zero",
+      topic_slug: "garden-plan",
+      topic_name: "Garden plan",
+      total: 0,
+      counts: { new: 0, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+      exception_total: 0,
+      withheld: 0,
+      exceptions: [],
+      sample: [],
+      can_publish: true,
+      staged_by_display_name: "Claude Code",
+      topic_is_new: true,
+      package_members: [{ source_id: SRC_A, removed: false }],
+    }),
+    packageChats: [
+      { source_id: SRC_A, provider: "gemini", title: "Raised bed soil mix", captured_at: "2026-12-05T08:00:00Z" },
+    ],
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /No summaries yet/);
+  assert.match(text, /Raised bed soil mix/);
+  assert.equal(r.page.element.querySelector(".ui2-stat-grid"), null, "no empty stat grid for zero-summary packages");
+  assert.equal(r.button("Publish package")!.disabled, false);
+
+  r.button("Discard")!.click();
+  assert.match(r.page.element.textContent ?? "", /Discard this draft package\? Your saved chats are not affected\./);
+  const confirm = [...r.page.element.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent === "Discard").at(-1)!;
+  confirm.click();
+  await r.settle();
+  assert.ok(r.calls.some((c) => c.command === "reject_staged_generation" && c.args.generationId === "gen:pkg-zero"));
+});
+
+test("MP-R1-WP05A Part B: existing-topic package clarifies list is only chats added by this package", async () => {
+  const SRC_A = `src:v1:${"5".repeat(64)}`;
+  const r = rig({
+    staged: [
+      { generation_id: "gen:pkg-existing", topic_slug: "sibambo", topic_name: "Sibambo", asserted_by: "model", created_at_ms: 1_796_200_000_000, item_count: 2, staged_by_display_name: "Claude Code", topic_is_new: false },
+    ],
+    review: reviewFixture({
+      generation_id: "gen:pkg-existing",
+      topic_slug: "sibambo",
+      topic_name: "Sibambo",
+      total: 2,
+      counts: { new: 2, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+      exceptions: [],
+      sample: [],
+      can_publish: true,
+      staged_by_display_name: "Claude Code",
+      topic_is_new: false,
+      package_members: [{ source_id: SRC_A, removed: false }],
+    }),
+    packageChats: [
+      { source_id: SRC_A, provider: "chatgpt", title: "New roof beam options", captured_at: "2026-12-06T08:00:00Z" },
+    ],
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /Existing topic/);
+  assert.match(text, /Chats added by this package/);
+  assert.match(text, /chats already in this topic are not shown and stay unchanged/);
+  assert.match(text, /New roof beam options/);
+
+  r.i18n.setLocale("id");
+  const idText = r.page.element.textContent ?? "";
+  assert.match(idText, /Topik yang sudah ada/);
+  assert.match(idText, /Obrolan yang ditambahkan paket ini/);
+  assert.match(idText, /obrolan yang sudah ada di topik ini tidak ditampilkan/);
+});
+
+test("MP-R1-WP05A Part B: topic name clash (MP_TOPIC_SLUG_CONFLICT) shows plain EN/ID message without error codes", async () => {
+  const SRC_A = `src:v1:${"6".repeat(64)}`;
+  const r = rig({
+    staged: [
+      { generation_id: "gen:pkg-clash", topic_slug: "sibambo", topic_name: "Sibambo", asserted_by: "model", created_at_ms: 1_796_200_000_000, item_count: 1, staged_by_display_name: "Claude Code", topic_is_new: true },
+    ],
+    review: reviewFixture({
+      generation_id: "gen:pkg-clash",
+      topic_slug: "sibambo",
+      topic_name: "Sibambo",
+      total: 1,
+      counts: { new: 1, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+      exceptions: [],
+      sample: [],
+      can_publish: true,
+      staged_by_display_name: "Claude Code",
+      topic_is_new: true,
+      package_members: [{ source_id: SRC_A, removed: false }],
+    }),
+    packageChats: [
+      { source_id: SRC_A, provider: "chatgpt", title: "Duplicate topic chat", captured_at: "2026-12-07T08:00:00Z" },
+    ],
+    decision: "slug_conflict",
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  r.button("Publish package")!.click();
+  await r.settle();
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /A topic with this name already exists/);
+  assert.match(text, /Another topic already uses this name, so nothing was changed\./);
+  assert.doesNotMatch(r.doc.body.innerHTML, /MP_TOPIC_SLUG_CONFLICT/, "no raw error code shown to user");
+
+  r.i18n.setLocale("id");
+  assert.match(r.page.element.textContent ?? "", /Topik dengan nama ini sudah ada/);
 });
