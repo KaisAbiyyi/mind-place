@@ -837,3 +837,210 @@ fn p8_vault_redacted_source_is_opaque_at_propose_and_withheld_at_publish() {
         .unwrap()
         .is_none());
 }
+
+/// Review finding 1 (MCP layer):
+/// `topic_propose` on an existing topic where every source is already active returns
+/// 400 pointing to `curation_plan`, leaves zero invisible drafts in `staged_generation_reviews`,
+/// and never fills the cap; duplicate open `topic_propose` on the same run returns 409
+/// without overwriting the first draft.
+#[test]
+fn review_finding_1_noop_and_duplicate_topic_propose_never_hide_cap_slots() {
+    let h = Harness::new();
+    let local = h.local("Local Agent");
+    let cred = local.credential();
+
+    // h.s1 is already an active member of EXISTING_TOPIC. Repeating 9 times must always refuse
+    // without touching state or consuming cap slots.
+    for _ in 0..=MAX_OPEN_DRAFTS_PER_CLIENT {
+        let noop = h.call(
+            mcp::Tier::Local,
+            cred,
+            "topic_propose",
+            json!({"topic_id": EXISTING_TOPIC, "source_ids": [h.s1]}),
+        );
+        assert_eq!(noop.status, 400, "{:?}", noop.body);
+        let msg = noop.body.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(msg.contains("curation_plan"), "unexpected error: {msg}");
+    }
+    assert!(h.state.staged_generation_reviews(16).unwrap().is_empty());
+
+    // A brand-new topic proposal still succeeds because the cap is untouched (0/8).
+    let fresh = h.call(
+        mcp::Tier::Local,
+        cred,
+        "topic_propose",
+        json!({"slug": "fresh-after-noop", "name": "Fresh After Noop", "source_ids": [h.s1]}),
+    );
+    assert_eq!(fresh.status, 200, "{:?}", fresh.body);
+
+    // Proposing a new chat (h.s2) for EXISTING_TOPIC succeeds once, and repeating while open
+    // returns 409 without overwriting the first staged run.
+    let first = structured(&h.call(
+        mcp::Tier::Local,
+        cred,
+        "topic_propose",
+        json!({
+            "topic_id": EXISTING_TOPIC,
+            "source_ids": [h.s2],
+            "max_msgs_per_shard": 1
+        }),
+    ));
+    let first_run = first["run_id"].as_str().unwrap().to_owned();
+    let duplicate = h.call(
+        mcp::Tier::Local,
+        cred,
+        "topic_propose",
+        json!({
+            "topic_id": EXISTING_TOPIC,
+            "source_ids": [h.s2],
+            "max_msgs_per_shard": 1
+        }),
+    );
+    assert_eq!(duplicate.status, 409, "{:?}", duplicate.body);
+
+    // Original open run remains intact, submittable, and visible to the owner.
+    let sub = structured(&h.call(
+        mcp::Tier::Local,
+        cred,
+        "curation_submit",
+        json!({
+            "run_id": first_run,
+            "shard_id": shard_for_source(&first, &h.s2),
+            "records": [h.upsert_line("existing/entity/s2", "S2 Entity", &h.s2)]
+        }),
+    ));
+    assert_eq!(sub["accepted_ops"], 1);
+    assert_eq!(h.state.staged_generation_reviews(16).unwrap().len(), 2);
+}
+
+/// Review finding 2 (MCP layer):
+/// `curation_submit` and `node_patch` against a published or rejected draft-package run
+/// must return 409 "Run closed" (matching ordinary runs), not 400 "Invalid params".
+#[test]
+fn review_finding_2_closed_package_runs_return_409_run_closed() {
+    let h = Harness::new();
+    let local = h.local("Local Agent");
+    let cred = local.credential();
+
+    let text = h.text_for(&h.s1);
+    let needle = &text[..12];
+    let patch_ev = json!([{
+        "src": h.s1,
+        "msg": 0,
+        "span": [0, needle.chars().count()],
+        "sha": sha256_span_digest(needle),
+        "quote": needle
+    }]);
+
+    // Case A: published new-topic package run -> 409 Run closed.
+    let pkg_pub = structured(&h.call(
+        mcp::Tier::Local,
+        cred,
+        "topic_propose",
+        json!({
+            "slug": "closed-pub",
+            "name": "Closed Published",
+            "source_ids": [h.s1],
+            "max_msgs_per_shard": 1
+        }),
+    ));
+    let pub_run = pkg_pub["run_id"].as_str().unwrap().to_owned();
+    let pub_shard = shard_for_source(&pkg_pub, &h.s1);
+    let pub_sub = structured(&h.call(
+        mcp::Tier::Local,
+        cred,
+        "curation_submit",
+        json!({
+            "run_id": pub_run,
+            "shard_id": pub_shard,
+            "records": [h.upsert_line("closed-pub/entity/one", "One", &h.s1)]
+        }),
+    ));
+    let pub_gen = pub_sub["generation_id"].as_str().unwrap().to_owned();
+    h.state.publish_generation(&pub_gen).unwrap();
+
+    for (tool, args) in [
+        (
+            "curation_submit",
+            json!({
+                "run_id": pub_run,
+                "shard_id": pub_shard,
+                "records": [h.upsert_line("closed-pub/entity/two", "Two", &h.s1)]
+            }),
+        ),
+        (
+            "node_patch",
+            json!({
+                "run_id": pub_run,
+                "shard_id": pub_shard,
+                "key": "closed-pub/entity/one",
+                "base_rev": 1,
+                "summary": "Late edit",
+                "evidence": patch_ev
+            }),
+        ),
+    ] {
+        let closed = h.call(mcp::Tier::Local, cred, tool, args);
+        assert_eq!(closed.status, 409, "{tool} published: {:?}", closed.body);
+        assert_eq!(closed.body.as_ref().unwrap()["error"]["code"], -32011);
+        assert_eq!(
+            closed.body.as_ref().unwrap()["error"]["message"],
+            "Run closed"
+        );
+    }
+
+    // Case B: rejected new-topic package run -> 409 Run closed.
+    let pkg_rej = structured(&h.call(
+        mcp::Tier::Local,
+        cred,
+        "topic_propose",
+        json!({
+            "slug": "closed-rej",
+            "name": "Closed Rejected",
+            "source_ids": [h.s2],
+            "max_msgs_per_shard": 1
+        }),
+    ));
+    let rej_run = pkg_rej["run_id"].as_str().unwrap().to_owned();
+    let rej_shard = shard_for_source(&pkg_rej, &h.s2);
+    let rej_gen = h
+        .state
+        .load_curation_run(&local.client.id, &rej_run)
+        .unwrap()
+        .unwrap()
+        .generation_id;
+    h.state.reject_generation(&rej_gen).unwrap();
+
+    for (tool, args) in [
+        (
+            "curation_submit",
+            json!({
+                "run_id": rej_run,
+                "shard_id": rej_shard,
+                "records": [h.upsert_line("closed-rej/entity/one", "One", &h.s2)]
+            }),
+        ),
+        (
+            "node_patch",
+            json!({
+                "run_id": rej_run,
+                "shard_id": rej_shard,
+                "key": "closed-rej/entity/one",
+                "base_rev": 1,
+                "summary": "Late edit",
+                "evidence": patch_ev
+            }),
+        ),
+    ] {
+        let closed = h.call(mcp::Tier::Local, cred, tool, args);
+        assert_eq!(closed.status, 409, "{tool} rejected: {:?}", closed.body);
+        assert_eq!(closed.body.as_ref().unwrap()["error"]["code"], -32011);
+        assert_eq!(
+            closed.body.as_ref().unwrap()["error"]["message"],
+            "Run closed"
+        );
+    }
+}

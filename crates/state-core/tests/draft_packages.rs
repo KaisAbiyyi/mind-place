@@ -1024,3 +1024,121 @@ fn p9_plaintext_v9_and_v10_upgrade_to_v11_with_backup_and_refuse_v12() {
         Err(StateError::FutureSchema(12))
     ));
 }
+
+/// Review finding 1 (state layer):
+/// - `stage_topic_package` on an existing topic where every source is already active
+///   must fail without consuming a draft slot or creating an empty generation.
+/// - Re-staging an already-open `(client_id, run_id)` returns `RevisionConflict` without
+///   stranding or overwriting the open draft.
+/// - Even if a client-staged generation ever exists with 0 members and 0 ops, it is listed
+///   in `staged_generation_reviews` and rejectable by the owner.
+#[test]
+fn review_finding_1_no_op_and_duplicate_packages_refused_and_empty_client_draft_stays_rejectable() {
+    let f = Fixture::new();
+
+    // All proposed sources are already active on EXISTING_TOPIC -> refused cleanly.
+    let noop = f.store.stage_topic_package(&StageTopicPackage {
+        fence: f.fence(EXISTING_TOPIC),
+        generation_id: "gen:v1:noop-existing",
+        run_id: "run:v1:noop-existing",
+        target: TopicPackageTarget::Existing {
+            topic_id: EXISTING_TOPIC,
+        },
+        source_ids: std::slice::from_ref(&f.s1),
+        profile: CurationProfile::Brief,
+        model_id: "worker",
+        plan_json: "{}",
+    });
+    assert!(matches!(noop, Err(StateError::InvalidValue)));
+    assert!(f
+        .store
+        .get_generation("gen:v1:noop-existing")
+        .unwrap()
+        .is_none());
+    assert!(f.store.staged_generation_reviews(16).unwrap().is_empty());
+
+    // Staging with a new chat succeeds, and a duplicate call on the same open run_id conflicts.
+    f.store
+        .stage_topic_package(&StageTopicPackage {
+            fence: f.fence(EXISTING_TOPIC),
+            generation_id: "gen:v1:open-pkg-1",
+            run_id: "run:v1:shared-existing",
+            target: TopicPackageTarget::Existing {
+                topic_id: EXISTING_TOPIC,
+            },
+            source_ids: std::slice::from_ref(&f.s2),
+            profile: CurationProfile::Brief,
+            model_id: "worker",
+            plan_json: "{}",
+        })
+        .unwrap();
+    let dup = f.store.stage_topic_package(&StageTopicPackage {
+        fence: f.fence(EXISTING_TOPIC),
+        generation_id: "gen:v1:open-pkg-2",
+        run_id: "run:v1:shared-existing",
+        target: TopicPackageTarget::Existing {
+            topic_id: EXISTING_TOPIC,
+        },
+        source_ids: std::slice::from_ref(&f.s3),
+        profile: CurationProfile::Brief,
+        model_id: "worker",
+        plan_json: "{}",
+    });
+    assert!(matches!(dup, Err(StateError::RevisionConflict)));
+    assert!(f
+        .store
+        .get_generation("gen:v1:open-pkg-2")
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        f.store
+            .load_curation_run(CLIENT, "run:v1:shared-existing")
+            .unwrap()
+            .unwrap()
+            .generation_id,
+        "gen:v1:open-pkg-1"
+    );
+
+    // After owner rejects, the same run_id may be staged again cleanly.
+    f.store.reject_generation("gen:v1:open-pkg-1").unwrap();
+    f.store
+        .stage_topic_package(&StageTopicPackage {
+            fence: f.fence(EXISTING_TOPIC),
+            generation_id: "gen:v1:open-pkg-2",
+            run_id: "run:v1:shared-existing",
+            target: TopicPackageTarget::Existing {
+                topic_id: EXISTING_TOPIC,
+            },
+            source_ids: std::slice::from_ref(&f.s3),
+            profile: CurationProfile::Brief,
+            model_id: "worker",
+            plan_json: "{}",
+        })
+        .unwrap();
+    f.store.reject_generation("gen:v1:open-pkg-2").unwrap();
+
+    // Legacy/anomalous client-staged generation with 0 memberships and 0 ops stays visible & rejectable.
+    {
+        let raw = Connection::open(f.store.path()).unwrap();
+        raw.execute(
+            "INSERT INTO curation_generations (
+               id,topic_id,run_id,profile,asserted_by,model_id,status,created_at_ms,staged_by_client_id
+             ) VALUES ('gen:v1:empty-client-draft',?1,'run:v1:empty','brief','model','worker','staged',999999999,?2)",
+            params![EXISTING_TOPIC, CLIENT],
+        )
+        .unwrap();
+    }
+    let listed = f.store.staged_generation_reviews(16).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].generation_id, "gen:v1:empty-client-draft");
+    assert_eq!(listed[0].staged_by_display_name.as_deref(), Some("Writer"));
+    let detail = f
+        .store
+        .review_staged_generation("gen:v1:empty-client-draft")
+        .unwrap();
+    assert!(!detail.can_publish);
+    f.store
+        .reject_generation("gen:v1:empty-client-draft")
+        .unwrap();
+    assert!(f.store.staged_generation_reviews(16).unwrap().is_empty());
+}

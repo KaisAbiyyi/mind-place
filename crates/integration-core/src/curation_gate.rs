@@ -2305,12 +2305,6 @@ pub fn stage_curation_run_submission(
     let caller_allow: Option<BTreeSet<&str>> =
         granted.map(|items| items.iter().map(String::as_str).collect());
 
-    let snapshot = state
-        .curation_snapshot_for_run(input.client_id, &plan.run_id)
-        .map_err(map_coverage_error)?;
-    if snapshot.topic.id != plan.topic_id || snapshot.topic.slug != plan.topic_slug {
-        return Err(IntegrationError::InvalidArguments);
-    }
     let staged = state.staged_run_snapshot(input.client_id, &plan.run_id)?;
     if staged
         .generation
@@ -2318,6 +2312,12 @@ pub fn stage_curation_run_submission(
         .is_some_and(|g| g.status != GenerationStatus::Staged)
     {
         return Err(IntegrationError::CurationRunClosed);
+    }
+    let snapshot = state
+        .curation_snapshot_for_run(input.client_id, &plan.run_id)
+        .map_err(map_coverage_error)?;
+    if snapshot.topic.id != plan.topic_id || snapshot.topic.slug != plan.topic_slug {
+        return Err(IntegrationError::InvalidArguments);
     }
     let effective = overlay_staged_ops(&snapshot, &staged.records)?;
 

@@ -308,6 +308,12 @@ fn write_error(id: Value, error: crate::IntegrationError) -> McpReply {
     match error {
         E::AccessDenied | E::Locked => McpReply::error(403, id, -32001, "Write not permitted"),
         E::InvalidArguments => McpReply::error(400, id, -32602, "Invalid params"),
+        E::TopicProposalNoChanges => McpReply::error(
+            400,
+            id,
+            -32602,
+            "Proposed chats are already in this topic; use curation_plan instead",
+        ),
         E::CurationRunClosed => McpReply::error(409, id, -32011, "Run closed"),
         E::CurationBusy => McpReply::error(409, id, -32012, "Run busy, resubmit"),
         E::ResourceLimit => McpReply::error(413, id, -32013, "Limit exceeded"),

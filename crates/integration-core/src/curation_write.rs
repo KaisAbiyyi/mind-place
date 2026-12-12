@@ -558,6 +558,7 @@ impl IntegrationCore<'_> {
                         .map_err(curation_gate::map_coverage_error)?;
                     let existing: HashSet<String> =
                         cov.members.iter().map(|m| m.source_id.clone()).collect();
+                    let mut added = 0usize;
                     for src in &unique_sources {
                         if !existing.contains(src) {
                             cov.members.push(TopicSourceMember {
@@ -568,7 +569,11 @@ impl IntegrationCore<'_> {
                             });
                             cov.total_sources += 1;
                             cov.uncovered_sources += 1;
+                            added += 1;
                         }
+                    }
+                    if added == 0 {
+                        return Err(IntegrationError::TopicProposalNoChanges);
                     }
                     cov.members.sort_by(|a, b| a.source_id.cmp(&b.source_id));
                     (cov, None, None, None, None, None)

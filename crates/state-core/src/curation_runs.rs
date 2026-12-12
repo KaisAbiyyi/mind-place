@@ -888,6 +888,13 @@ impl StateStore {
         if open_draft_count(&tx, input.fence.client_id)? >= MAX_OPEN_DRAFTS_PER_CLIENT {
             return Err(StateError::CuratedLimit);
         }
+        if let Some(existing_run) = load_run(&tx, input.fence.client_id, input.run_id)? {
+            if fetch_generation(&tx, &existing_run.generation_id)?
+                .is_some_and(|g| g.status == GenerationStatus::Staged)
+            {
+                return Err(StateError::RevisionConflict);
+            }
+        }
 
         // Verify every proposed source exists and is NOT redacted; unknown and
         // redacted sources return the identical `InvalidValue` error.
@@ -993,6 +1000,24 @@ impl StateStore {
             }
         };
 
+        let mut new_sources = Vec::with_capacity(unique_sources.len());
+        for src in &unique_sources {
+            let already_active: bool = tx.query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM topic_memberships
+                   WHERE topic_id=?1 AND member_kind='source' AND member_id=?2 AND status='active'
+                 )",
+                params![topic.id, src],
+                |r| r.get(0),
+            )?;
+            if !already_active {
+                new_sources.push(*src);
+            }
+        }
+        if matches!(input.target, TopicPackageTarget::Existing { .. }) && new_sources.is_empty() {
+            return Err(StateError::InvalidValue);
+        }
+
         let new_gen = NewCurationGeneration {
             id: input.generation_id,
             topic_id: &topic.id,
@@ -1006,19 +1031,8 @@ impl StateStore {
         let generation =
             create_staged_generation_in_tx(&tx, &new_gen, Some(input.fence.client_id))?;
 
-        let mut staged_memberships = Vec::with_capacity(unique_sources.len());
-        for src in unique_sources {
-            let already_active: bool = tx.query_row(
-                "SELECT EXISTS(
-                   SELECT 1 FROM topic_memberships
-                   WHERE topic_id=?1 AND member_kind='source' AND member_id=?2 AND status='active'
-                 )",
-                params![topic.id, src],
-                |r| r.get(0),
-            )?;
-            if already_active {
-                continue;
-            }
+        let mut staged_memberships = Vec::with_capacity(new_sources.len());
+        for src in new_sources {
             let mem_id = staged_package_membership_id(&generation.id, src);
             let clock = next_curated_clock(&tx, generation.created_at_ms)?;
             tx.execute(

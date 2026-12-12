@@ -120,6 +120,8 @@ pub enum IntegrationError {
     CurationRunClosed,
     #[error("curation run changed concurrently; resubmit")]
     CurationBusy,
+    #[error("proposed chats are already in this topic; use curation_plan instead")]
+    TopicProposalNoChanges,
 }
 
 impl IntegrationError {
@@ -137,6 +139,7 @@ impl IntegrationError {
             Self::CredentialGeneration => "MP_INTEGRATION_CREDENTIAL_GENERATION",
             Self::CurationRunClosed => "MP_INTEGRATION_RUN_CLOSED",
             Self::CurationBusy => "MP_INTEGRATION_RUN_BUSY",
+            Self::TopicProposalNoChanges => "MP_INTEGRATION_PROPOSAL_NO_CHANGES",
         }
     }
 }

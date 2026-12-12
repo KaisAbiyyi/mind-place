@@ -791,12 +791,17 @@ impl StateStore {
             "SELECT g.id, t.slug, t.name, g.asserted_by, g.created_at_ms,
                     (SELECT COUNT(*) FROM curated_op_log o WHERE o.generation_id = g.id),
                     CASE WHEN g.asserted_by = 'model' THEN c.display_name ELSE NULL END,
-                    (t.lifecycle = 'staged'),
-                    EXISTS(SELECT 1 FROM topic_memberships tm WHERE tm.staged_generation_id = g.id)
+                    (t.lifecycle = 'staged')
              FROM curation_generations g
              JOIN topics t ON t.id = g.topic_id
              LEFT JOIN clients c ON c.id = g.staged_by_client_id
              WHERE g.status = 'staged'
+               AND (
+                 g.staged_by_client_id IS NOT NULL
+                 OR t.lifecycle = 'staged'
+                 OR EXISTS(SELECT 1 FROM topic_memberships tm WHERE tm.staged_generation_id = g.id)
+                 OR EXISTS(SELECT 1 FROM curated_op_log o WHERE o.generation_id = g.id)
+               )
              ORDER BY g.created_at_ms DESC, g.id
              LIMIT ?1",
         )?;
@@ -811,16 +816,12 @@ impl StateStore {
                     r.get::<_, i64>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, i64>(7)? != 0,
-                    r.get::<_, i64>(8)? != 0,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows.into_iter()
-            .filter(|(.., count, _, topic_is_new, has_pkg_members)| {
-                *count > 0 || *topic_is_new || *has_pkg_members
-            })
             .map(
-                |(id, slug, name, by, created, count, display_name, topic_is_new, _)| {
+                |(id, slug, name, by, created, count, display_name, topic_is_new)| {
                     Ok(StagedGenerationSummary {
                         generation_id: id,
                         topic_slug: slug,
