@@ -446,3 +446,46 @@ fn windows_relative_handles_reject_escape_reparse_hardlinks_and_root_replacement
         .read_document_bytes(&uri(&["allowed.txt".into()]), 128)
         .is_err());
 }
+
+/// MP-10C: a reused scoped reader must see a revocation committed by another
+/// connection on its very next check (autocommit, no retained snapshot), and
+/// must stay closed after any denial instead of reopening.
+#[test]
+fn scoped_reader_sees_committed_revocation_and_fails_closed_after_denial() {
+    let (home, state) = store();
+    let folder = home.path().join("approved");
+    fs::create_dir(&folder).unwrap();
+    let id = state.register_document_root(&folder).unwrap().id;
+    state.approve_document_root(&id).unwrap();
+    let uri = VirtualDocumentPath::from_segments(&id, &["note.md".into()])
+        .unwrap()
+        .to_uri();
+    let scope = state.document_read_scope().unwrap();
+    for _ in 0..3 {
+        assert!(scope.require_approved_document_uri(&uri).is_ok());
+    }
+    // Revoke through a different StateStore handle and connection.
+    StateStore::open(state.path())
+        .unwrap()
+        .revoke_document_root(&id)
+        .unwrap();
+    assert!(scope.require_approved_document_uri(&uri).is_err());
+    // Poisoned: a later valid-looking request is refused without reopening.
+    let other = home.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let other_id = state.register_document_root(&other).unwrap().id;
+    state.approve_document_root(&other_id).unwrap();
+    let other_uri = VirtualDocumentPath::from_segments(&other_id, &["n.md".into()])
+        .unwrap()
+        .to_uri();
+    assert!(matches!(
+        scope.require_approved_document_uri(&other_uri),
+        Err(StateError::DocumentDenied)
+    ));
+    // A fresh scope (next operation) sees the live grant again.
+    assert!(state
+        .document_read_scope()
+        .unwrap()
+        .require_approved_document_uri(&other_uri)
+        .is_ok());
+}
