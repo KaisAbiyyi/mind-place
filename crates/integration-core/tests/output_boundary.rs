@@ -363,7 +363,7 @@ fn archived_instructions_cannot_cause_writes_grants_or_promotions() {
         .unwrap()
         .unwrap();
     // The read catalog is closed and strictly read-only. An eligible local key
-    // also sees the two staging tools (Amendment A); neither can publish,
+    // also sees the three staging tools (Amendment A); none can publish,
     // grant or promote.
     let catalog = mcp::catalog();
     assert_eq!(catalog.len(), 8);
@@ -375,7 +375,7 @@ fn archived_instructions_cannot_cause_writes_grants_or_promotions() {
         .into_iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(staging, ["curation_submit", "node_patch"]);
+    assert_eq!(staging, ["topic_propose", "curation_submit", "node_patch"]);
     // Retrieve everything that carries instructions, then obey none of it.
     let search = result(&f.tool(
         MODERN,

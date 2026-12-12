@@ -1,5 +1,5 @@
-//! MP-R1-WP05: local-tier curated write tools (`curation_submit`,
-//! `node_patch`).
+//! MP-R1-WP05 / WP05A: local-tier curated write tools (`topic_propose`,
+//! `curation_submit`, `node_patch`).
 //!
 //! These are the only MCP tools that change state, and what they change is
 //! narrow: they stage `asserted_by=model` records into the one staged
@@ -25,14 +25,20 @@
 //! helper dials the same loopback endpoint as local apps and so arrives on the
 //! local tier; it is excluded by its reserved client name. The remote gateway
 //! (MP-R1-WP08) is the cloud tier and is refused before any authority lookup.
-use crate::curation_gate::{self, CurationPlan, RunSubmission};
+use crate::curation_gate::{
+    self, CurationPlan, RunSubmission, DEFAULT_MAX_CHARS_PER_SHARD, DEFAULT_MAX_MSGS_PER_SHARD,
+    DEFAULT_PLAN_MAX_SHARDS, MAX_ALLOWED_CHARS_PER_SHARD, MAX_ALLOWED_MSGS_PER_SHARD,
+};
 use crate::{mcp, IntegrationCore, IntegrationError, ReadScope, Result, MAX_RESPONSE_BYTES};
 use mind_place_state::{
-    ClientCapability, CnfRecord, EvidenceSpan, GenerationStatus, StateStore, MAX_CNF_RECORD_BYTES,
-    MAX_RECORDS_PER_APPEND,
+    valid_cnf_slug, ClientCapability, CnfRecord, CurationProfile, EvidenceSpan, GenerationStatus,
+    StageTopicPackage, StateStore, TopicCoverageSummary, TopicMemberRole, TopicPackageTarget,
+    TopicSourceMember, MAX_CNF_RECORD_BYTES, MAX_PACKAGE_SOURCES, MAX_RECORDS_PER_APPEND,
+    MAX_SHARDS_PER_GENERATION,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashSet};
 
 pub const MAX_SUBMIT_RECORDS: usize = MAX_RECORDS_PER_APPEND;
 pub const MAX_MODEL_CHARS: usize = 128;
@@ -40,6 +46,7 @@ const DEFAULT_MODEL: &str = "unspecified";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteToolName {
+    TopicPropose,
     CurationSubmit,
     NodePatch,
 }
@@ -47,6 +54,7 @@ pub enum WriteToolName {
 impl WriteToolName {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::TopicPropose => "topic_propose",
             Self::CurationSubmit => "curation_submit",
             Self::NodePatch => "node_patch",
         }
@@ -54,6 +62,7 @@ impl WriteToolName {
 
     pub fn parse(name: &str) -> Option<Self> {
         match name {
+            "topic_propose" => Some(Self::TopicPropose),
             "curation_submit" => Some(Self::CurationSubmit),
             "node_patch" => Some(Self::NodePatch),
             _ => None,
@@ -74,6 +83,34 @@ pub struct WriteToolDefinition {
 /// local principals; serde/backend validation is authoritative.
 pub fn write_tool_catalog() -> Vec<WriteToolDefinition> {
     vec![
+        WriteToolDefinition {
+            name: WriteToolName::TopicPropose,
+            description: "Propose a new topic (name and slug) or attach chosen chats (source_ids) to an existing topic as one staged draft package for owner review, returning a sharded curation_plan. Nothing becomes active or published until the owner publishes.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["source_ids"],
+                "additionalProperties": false,
+                "properties": {
+                    "topic_id": {"type": "string"},
+                    "name": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "slug": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "description": {"type": "string", "maxLength": 4096},
+                    "parent_topic_id": {"type": "string"},
+                    "source_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": MAX_PACKAGE_SOURCES
+                    },
+                    "include_covered": {"type": "boolean"},
+                    "profile": {"enum": ["exact", "detailed", "brief"]},
+                    "max_msgs_per_shard": {"type": "integer", "minimum": 1, "maximum": MAX_ALLOWED_MSGS_PER_SHARD},
+                    "max_chars_per_shard": {"type": "integer", "minimum": 1, "maximum": MAX_ALLOWED_CHARS_PER_SHARD},
+                    "max_shards": {"type": "integer", "minimum": 1, "maximum": MAX_SHARDS_PER_GENERATION},
+                    "model": {"type": "string", "maxLength": MAX_MODEL_CHARS}
+                }
+            }),
+        },
         WriteToolDefinition {
             name: WriteToolName::CurationSubmit,
             description: "Stage curated-node records (CNF v1, one JSON object per entry) for ONE shard of a run returned by curation_plan. Records are evidence-checked against the archive and staged for owner review; nothing is published. Use shard_id \"reconcile\" for cross-shard merges and links. Returns accepted counts, rejected records with reasons, and base_rev conflicts.",
@@ -175,11 +212,46 @@ struct PatchArgs {
     model: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopicProposeArgs {
+    #[serde(default)]
+    topic_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    parent_topic_id: Option<String>,
+    source_ids: Vec<String>,
+    #[serde(default)]
+    include_covered: bool,
+    #[serde(default)]
+    profile: Option<CurationProfile>,
+    #[serde(default)]
+    max_msgs_per_shard: Option<usize>,
+    #[serde(default)]
+    max_chars_per_shard: Option<usize>,
+    #[serde(default)]
+    max_shards: Option<usize>,
+    #[serde(default)]
+    model: Option<String>,
+}
+
 struct Normalized {
     run_id: String,
     shard_id: String,
     lines: Vec<String>,
     model: String,
+}
+
+fn random_prefixed_id(prefix: &str) -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| IntegrationError::CredentialGeneration)?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{prefix}{hex}"))
 }
 
 fn normalize_model(model: Option<String>) -> Result<String> {
@@ -199,6 +271,7 @@ fn normalize(tool: WriteToolName, arguments: &Value) -> Result<Normalized> {
         return Err(IntegrationError::InvalidArguments);
     }
     match tool {
+        WriteToolName::TopicPropose => unreachable!("topic_propose has its own request parser"),
         WriteToolName::CurationSubmit => {
             let args: SubmitArgs = serde_json::from_value(arguments.clone())
                 .map_err(|_| IntegrationError::InvalidArguments)?;
@@ -279,6 +352,32 @@ pub fn register_issued_plan(
         .unwrap_or(false)
 }
 
+/// Re-binds a `curation_plan(proposal: ...)` re-plan to the original package's
+/// staged generation without allocating a new draft slot.
+pub fn register_issued_package_replan(
+    state: &StateStore,
+    tier: mcp::Tier<'_>,
+    client_id: &str,
+    proposal_run_id: &str,
+    plan: &Value,
+) -> bool {
+    let Ok(plan) = serde_json::from_value::<CurationPlan>(plan.clone()) else {
+        return false;
+    };
+    let Ok(json) = serde_json::to_string(&plan) else {
+        return false;
+    };
+    let eligible = crate::clients::is_eligible_local_principal(
+        state,
+        matches!(tier, mcp::Tier::Local),
+        client_id,
+    )
+    .unwrap_or(false);
+    state
+        .register_curation_package_replan(client_id, eligible, proposal_run_id, &plan.run_id, &json)
+        .unwrap_or(false)
+}
+
 impl IntegrationCore<'_> {
     /// Executes one credentialed curated-write call. Returns the receipt
     /// object (the caller wraps it in the untrusted-data envelope).
@@ -293,7 +392,9 @@ impl IntegrationCore<'_> {
         let _privacy = self.disclosure_fence()?;
         let lease = self.security.require_unlocked()?;
         let hash = crate::clients::credential_hash(credential)?;
-        let call = normalize(tool, arguments)?;
+        if !arguments.is_object() {
+            return Err(IntegrationError::InvalidArguments);
+        }
 
         // The credential and its policy revision in one consistent snapshot.
         // Anything unknown, ineligible or issued to a different client is the
@@ -310,6 +411,12 @@ impl IntegrationCore<'_> {
         if auth.client_id != scope.client_id || auth.policy_revision != scope.policy_revision {
             return Err(IntegrationError::AccessDenied);
         }
+
+        if tool == WriteToolName::TopicPropose {
+            return self.execute_topic_propose(state, lease, &hash, &auth, arguments);
+        }
+
+        let call = normalize(tool, arguments)?;
         // A caller at the open-draft cap is told so (413) when this call could
         // only have started another draft. Unknown and foreign run ids get the
         // same answer, so it says nothing about whose run an id is.
@@ -372,6 +479,247 @@ impl IntegrationCore<'_> {
         // Never disclose a receipt for a request that lost its authority.
         live()?;
         let value = serde_json::to_value(&receipt).map_err(|_| IntegrationError::Serialization)?;
+        if serde_json::to_vec(&value)
+            .map_err(|_| IntegrationError::Serialization)?
+            .len()
+            > MAX_RESPONSE_BYTES
+        {
+            return Err(IntegrationError::ResourceLimit);
+        }
+        Ok(value)
+    }
+
+    fn execute_topic_propose(
+        &self,
+        state: &StateStore,
+        lease: mind_place_security::UnlockLease,
+        hash: &str,
+        auth: &mind_place_state::CurationWriteAuth,
+        arguments: &Value,
+    ) -> Result<Value> {
+        if state.curation_draft_cap_reached(&auth.client_id)? {
+            return Err(IntegrationError::ResourceLimit);
+        }
+        let args: TopicProposeArgs = serde_json::from_value(arguments.clone())
+            .map_err(|_| IntegrationError::InvalidArguments)?;
+        let model = normalize_model(args.model)?;
+        let max_msgs = args
+            .max_msgs_per_shard
+            .unwrap_or(DEFAULT_MAX_MSGS_PER_SHARD);
+        let max_chars = args
+            .max_chars_per_shard
+            .unwrap_or(DEFAULT_MAX_CHARS_PER_SHARD);
+        let max_shards = args.max_shards.unwrap_or(DEFAULT_PLAN_MAX_SHARDS);
+        if max_msgs == 0
+            || max_msgs > MAX_ALLOWED_MSGS_PER_SHARD
+            || max_chars == 0
+            || max_chars > MAX_ALLOWED_CHARS_PER_SHARD
+            || max_shards == 0
+            || max_shards > MAX_SHARDS_PER_GENERATION
+        {
+            return Err(IntegrationError::InvalidArguments);
+        }
+        if args.source_ids.is_empty() || args.source_ids.len() > MAX_PACKAGE_SOURCES {
+            return Err(IntegrationError::InvalidArguments);
+        }
+        let mut unique_set = BTreeSet::new();
+        for src in &args.source_ids {
+            if src.trim().is_empty() {
+                return Err(IntegrationError::InvalidArguments);
+            }
+            unique_set.insert(src.clone());
+        }
+        let unique_sources: Vec<String> = unique_set.into_iter().collect();
+        for src in &unique_sources {
+            // `StateStore::source` returns Ok(None) for both unknown and
+            // redacted sources, so existence is never disclosed.
+            match state.source(src) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(mind_place_state::StateError::InvalidValue) => {
+                    return Err(IntegrationError::InvalidArguments);
+                }
+                Err(err) => return Err(IntegrationError::Authority(err)),
+            }
+        }
+
+        let profile = args.profile.unwrap_or(CurationProfile::Brief);
+        let (coverage, owned_new_id, new_slug, new_name, new_parent, new_desc) =
+            match (args.topic_id, args.name, args.slug) {
+                (Some(topic_id), None, None) => {
+                    if args.description.is_some() || args.parent_topic_id.is_some() {
+                        return Err(IntegrationError::InvalidArguments);
+                    }
+                    let topic = state
+                        .get_topic(&topic_id)
+                        .map_err(curation_gate::map_coverage_error)?
+                        .ok_or(IntegrationError::InvalidArguments)?;
+                    let mut cov = state
+                        .topic_coverage_scoped(&topic.id, None)
+                        .map_err(curation_gate::map_coverage_error)?;
+                    let existing: HashSet<String> =
+                        cov.members.iter().map(|m| m.source_id.clone()).collect();
+                    let mut added = 0usize;
+                    for src in &unique_sources {
+                        if !existing.contains(src) {
+                            cov.members.push(TopicSourceMember {
+                                source_id: src.clone(),
+                                role: TopicMemberRole::Member,
+                                covered: false,
+                                valid_from_ms: 0,
+                            });
+                            cov.total_sources += 1;
+                            cov.uncovered_sources += 1;
+                            added += 1;
+                        }
+                    }
+                    if added == 0 {
+                        return Err(IntegrationError::TopicProposalNoChanges);
+                    }
+                    cov.members.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+                    (cov, None, None, None, None, None)
+                }
+                (None, Some(name), Some(slug)) => {
+                    valid_cnf_slug(&slug).map_err(curation_gate::map_coverage_error)?;
+                    let trimmed_name = name.trim().to_owned();
+                    if trimmed_name.is_empty()
+                        || trimmed_name.chars().count() > 160
+                        || trimmed_name.contains('\0')
+                    {
+                        return Err(IntegrationError::InvalidArguments);
+                    }
+                    let trimmed_desc = match args.description {
+                        Some(d) => {
+                            let td = d.trim().to_owned();
+                            if td.is_empty() || td.len() > 4096 || td.contains('\0') {
+                                return Err(IntegrationError::InvalidArguments);
+                            }
+                            Some(td)
+                        }
+                        None => None,
+                    };
+                    if let Some(parent_id) = args.parent_topic_id.as_deref() {
+                        if state
+                            .get_topic(parent_id)
+                            .map_err(curation_gate::map_coverage_error)?
+                            .is_none()
+                        {
+                            return Err(IntegrationError::InvalidArguments);
+                        }
+                    }
+                    if state
+                        .get_topic_by_slug(&slug)
+                        .map_err(curation_gate::map_coverage_error)?
+                        .is_some()
+                    {
+                        return Err(IntegrationError::InvalidArguments);
+                    }
+                    let topic_id = random_prefixed_id("topic:v1:")?;
+                    let members = unique_sources
+                        .iter()
+                        .map(|src| TopicSourceMember {
+                            source_id: src.clone(),
+                            role: TopicMemberRole::Member,
+                            covered: false,
+                            valid_from_ms: 0,
+                        })
+                        .collect::<Vec<_>>();
+                    let cov = TopicCoverageSummary {
+                        topic_id: topic_id.clone(),
+                        topic_slug: slug.clone(),
+                        topic_title: trimmed_name.clone(),
+                        total_sources: members.len(),
+                        covered_sources: 0,
+                        uncovered_sources: members.len(),
+                        published_nodes: 0,
+                        active_edges: 0,
+                        members,
+                    };
+                    (
+                        cov,
+                        Some(topic_id),
+                        Some(slug),
+                        Some(trimmed_name),
+                        args.parent_topic_id,
+                        trimmed_desc,
+                    )
+                }
+                _ => return Err(IntegrationError::InvalidArguments),
+            };
+
+        let read = ReadScope::AllVisible {
+            client_id: auth.client_id.clone(),
+        };
+        let topic_id = coverage.topic_id.clone();
+        let fence = mind_place_state::CurationWriteFence {
+            client_id: &auth.client_id,
+            policy_revision: auth.policy_revision,
+            topic_id: &topic_id,
+            local_principal: true,
+        };
+        let live = || -> Result<()> {
+            self.security.validate_lease(lease)?;
+            if state
+                .authorize_client_hash(hash, ClientCapability::Read)?
+                .as_deref()
+                == Some(auth.client_id.as_str())
+                && state.curation_write_fence_holds(&fence)?
+            {
+                Ok(())
+            } else {
+                Err(IntegrationError::AccessDenied)
+            }
+        };
+        live()?;
+        let mut visible = mind_place_index::AuthorityVisibility(state);
+        let plan = curation_gate::plan_from_coverage(
+            self,
+            state,
+            coverage,
+            None,
+            args.include_covered,
+            profile,
+            max_msgs,
+            max_chars,
+            max_shards,
+            &mut || live(),
+            &mut visible,
+            crate::BatchScope::Client(&read),
+        )?;
+        let generation_id = random_prefixed_id("gen:v1:")?;
+        let plan_json =
+            serde_json::to_string(&plan).map_err(|_| IntegrationError::Serialization)?;
+        let target = match (&owned_new_id, &new_slug, &new_name) {
+            (Some(id), Some(slug), Some(name)) => TopicPackageTarget::New {
+                id,
+                slug,
+                name,
+                parent_topic_id: new_parent.as_deref(),
+                description: new_desc.as_deref(),
+            },
+            _ => TopicPackageTarget::Existing {
+                topic_id: &plan.topic_id,
+            },
+        };
+        live()?;
+        state
+            .stage_topic_package(&StageTopicPackage {
+                fence: mind_place_state::CurationWriteFence {
+                    client_id: &auth.client_id,
+                    policy_revision: auth.policy_revision,
+                    topic_id: &topic_id,
+                    local_principal: true,
+                },
+                generation_id: &generation_id,
+                run_id: &plan.run_id,
+                target,
+                source_ids: &unique_sources,
+                profile,
+                model_id: &model,
+                plan_json: &plan_json,
+            })
+            .map_err(curation_gate::map_stage_error)?;
+        live()?;
+        let value = serde_json::to_value(&plan).map_err(|_| IntegrationError::Serialization)?;
         if serde_json::to_vec(&value)
             .map_err(|_| IntegrationError::Serialization)?
             .len()

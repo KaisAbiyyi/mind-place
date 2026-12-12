@@ -817,7 +817,7 @@ fn v9_forward_migration_creates_backup_unifies_projects_and_rolls_back_on_error(
 
     build_v9(&path);
     let upgraded = StateStore::open(&path).unwrap();
-    assert_eq!(SCHEMA_VERSION, 10);
+    assert_eq!(SCHEMA_VERSION, 11);
     assert_eq!(
         upgraded.get_project("proj:sibambo").unwrap().unwrap().name,
         "Sibambo Studio"

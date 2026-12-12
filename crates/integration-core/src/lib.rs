@@ -33,8 +33,8 @@ pub use curation_gate::{
 };
 
 pub use curation_write::{
-    register_issued_plan, write_tool_catalog, WriteToolDefinition, WriteToolName,
-    MAX_SUBMIT_RECORDS,
+    register_issued_package_replan, register_issued_plan, write_tool_catalog, WriteToolDefinition,
+    WriteToolName, MAX_SUBMIT_RECORDS,
 };
 
 /// Shown in place of a cloud search snippet when the message cannot be read
@@ -120,6 +120,8 @@ pub enum IntegrationError {
     CurationRunClosed,
     #[error("curation run changed concurrently; resubmit")]
     CurationBusy,
+    #[error("proposed chats are already in this topic; use curation_plan instead")]
+    TopicProposalNoChanges,
 }
 
 impl IntegrationError {
@@ -137,6 +139,7 @@ impl IntegrationError {
             Self::CredentialGeneration => "MP_INTEGRATION_CREDENTIAL_GENERATION",
             Self::CurationRunClosed => "MP_INTEGRATION_RUN_CLOSED",
             Self::CurationBusy => "MP_INTEGRATION_RUN_BUSY",
+            Self::TopicProposalNoChanges => "MP_INTEGRATION_PROPOSAL_NO_CHANGES",
         }
     }
 }
@@ -342,7 +345,8 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
                     "profile": {"enum": ["exact", "detailed", "brief"]},
                     "max_msgs_per_shard": {"type": "integer", "minimum": 1, "maximum": 2000},
                     "max_chars_per_shard": {"type": "integer", "minimum": 1, "maximum": 400000},
-                    "max_shards": {"type": "integer", "minimum": 1, "maximum": 64}
+                    "max_shards": {"type": "integer", "minimum": 1, "maximum": 64},
+                    "proposal": {"type": "string"}
                 }
             }),
         },

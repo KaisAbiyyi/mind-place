@@ -22,14 +22,20 @@ They stage `asserted_by=model` ops into one **staged** generation. They can neve
 ## 2. Authority model
 
 > **Superseded in part by [Amendment A](../security/mp-7mcp-01-amendment-local-curation-without-grant.md)
-> (accepted 2026-12-10); [MP-R1-WP05A](2026-12-09-mp-r1-wp05a-local-curation-without-grant-brief.md) Part A is
-> implemented.** The per-topic `curate_topic:<topic_id>` grant below no longer decides anything. Write authority is an
-> **eligible local principal**: a request on the local listener, an enabled `mpc_v1_` client with live `read`, not a
-> cloud registration and not the hosted-tunnel client. Such a client reads every non-redacted chat and its plan is bound
-> to that scope. Old `curate_topic` rows are inert (listable and revocable; new ones are not created). A client may have
-> at most 8 staged drafts waiting; a draft's owner is derived from its run and generation id, with no schema change.
-> Everything else in this section stays. Agent-proposed topics (decision T, schema v11) and the review UI are **not**
-> implemented.
+> (accepted 2026-12-10); [MP-R1-WP05A](2026-12-09-mp-r1-wp05a-local-curation-without-grant-brief.md) Parts A and D are
+> implemented (Part B review UI remains pending).** The per-topic `curate_topic:<topic_id>` grant below no longer
+> decides anything. Write authority is an **eligible local principal**: a request on the local listener, an enabled
+> `mpc_v1_` client with live `read`, not a cloud registration and not the hosted-tunnel client. Such a client reads
+> every non-redacted chat, stages generations for existing topics (`curation_submit`, `node_patch`), and can propose a
+> topic and its chats as one staged draft package (`topic_propose` + optional `curation_plan(proposal)`). Schema v11
+> adds `curation_generations.staged_by_client_id`, `topics.lifecycle` (`staged` / `active` / `discarded`),
+> `topic_memberships.status` (`staged` / `discarded`) + `staged_generation_id`, and `curated_published_withheld_ops`.
+> A client may have at most 8 staged drafts waiting (covering both single-topic runs and draft packages, counted via
+> `staged_by_client_id`); drafts created before schema v11 carry `staged_by_client_id = NULL`, are not counted toward
+> the cap, report no client attribution (`None`), and remain owner-reviewable. Staged topics and memberships are
+> invisible to all ordinary SQL readers (`lifecycle = 'active'`). Only the owner can remove a member chat from a
+> package (`remove_package_member`), publish (`publish_generation`), or reject (`reject_generation`). Old
+> `curate_topic` rows are inert (listable and revocable; new ones are not created). Everything else in this section stays.
 
 - **Per-topic grant** `curate_topic:<topic_id>`, stored as a namespaced `client_capabilities` row. The legacy `read`/`write`/`admin` bits confer **zero** MCP write authority (tested). A grant for one topic is not a grant for another.
 - **Write never confers read.** A write call must also pass the client's `read` capability and its read grants (`authorize_client_read_scope`); the real grants are passed to the WP04 gate as `caller_scope`. Withdrawing `read` withdraws write.
@@ -74,5 +80,5 @@ Error mapping (`mcp.rs`): `AccessDenied`/`Locked` 403 "Write not permitted"; bad
 3. **No hourly rate limit.** Per-run caps and the request envelope bound a single run; a time-based limit needs a policy decision.
 4. **Shard-limit edge.** A generation holds at most 64 shards (`MAX_SHARDS_PER_GENERATION`). A maximum-size plan (64 shards) that also uses the `reconcile` shard would need a 65th, and the append is refused with a limit error (`413`) instead of being truncated. Untested at that size.
 5. **`model_id` is per generation** (the first submit's `model`); later calls with a different `model` are accepted but do not rewrite it.
-6. **Owner grant surface.** Closed by Amendment A (decision Y): there is no per-topic grant and no toggle. `grant_curation_topic` returns `InvalidValue`; revoke and list remain for rows left by earlier builds.
+6. **Owner grant surface.** Closed by Amendment A (decision Y): `curate_topic` grants are retired (`grant_curation_topic` returns `InvalidValue`; revoke and list remain for inert legacy rows). Eligible local `read` clients authorize directly for `curation_submit`, `node_patch`, and `topic_propose`. Owner review uses `publish_generation`, `reject_generation`, and `remove_package_member` (Part B UI for review and Connections copy is tracked separately).
 7. **Real-client `L` gate: `NOT_RUN`.** No real Claude Code / second client was run. Only synthetic fixtures exercised `mcp::dispatch`.

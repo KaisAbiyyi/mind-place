@@ -78,7 +78,7 @@ fn encrypted_schema_status_reports_position_without_migrating() {
     let status = StateStore::encrypted_schema_status(&db_path, key, &gate, lease)
         .unwrap()
         .unwrap();
-    assert_eq!((status.current_version, status.target_version), (9, 10));
+    assert_eq!((status.current_version, status.target_version), (9, 11));
     assert!(status.migration_required());
     // Idempotent and non-mutating: still v9, ordinary open still refuses.
     assert_eq!(
@@ -124,7 +124,7 @@ fn encrypted_fixture_vault_migrates_v9_to_v10_with_encrypted_backup_only() {
         err,
         StateError::MigrationRequired {
             current: 9,
-            target: 10
+            target: 11
         }
     ));
     assert_eq!(err.code(), "MP_STATE_MIGRATION_REQUIRED");
@@ -146,7 +146,7 @@ fn encrypted_fixture_vault_migrates_v9_to_v10_with_encrypted_backup_only() {
     let upgraded =
         StateStore::migrate_encrypted_with_backup(&db_path, key, &gate, lease, &backup_path)
             .unwrap();
-    assert_eq!(SCHEMA_VERSION, 10);
+    assert_eq!(SCHEMA_VERSION, 11);
     assert!(!vault_root.join("state-backups").exists());
 
     let backup_bytes = fs::read(&backup_path).unwrap();
@@ -367,4 +367,217 @@ fn encrypted_fixture_vault_migrates_v9_to_v10_with_encrypted_backup_only() {
     let exported = reopened.export_topic_markdown("vault-notes").unwrap();
     assert_eq!(exported.accepted_node_count, 0);
     assert!(!exported.markdown.contains("Encrypted OK"));
+}
+
+fn seed_encrypted_v10_rich(db_path: &std::path::Path, key: &[u8; 32]) {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .unwrap();
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    conn.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+        .unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+    for (version, sql) in [
+        (1, include_str!("../src/schema_v1.sql")),
+        (2, include_str!("../src/schema_v2.sql")),
+        (3, include_str!("../src/schema_v3.sql")),
+        (4, include_str!("../src/schema_v4.sql")),
+        (5, include_str!("../src/schema_v5.sql")),
+        (6, include_str!("../src/schema_v6.sql")),
+        (7, include_str!("../src/schema_v7.sql")),
+        (8, include_str!("../src/schema_v8.sql")),
+        (9, include_str!("../src/schema_v9.sql")),
+        (10, include_str!("../src/schema_v10.sql")),
+    ] {
+        conn.execute_batch(sql).unwrap();
+        let checksum = format!("{:x}", Sha256::digest(sql.as_bytes()));
+        conn.execute(
+            "INSERT INTO schema_migrations(version,checksum) VALUES(?1,?2)",
+            rusqlite::params![version, checksum],
+        )
+        .unwrap();
+    }
+    let src_1 = mind_place_state::canonical_source_id(&SourceDescriptor {
+        provider: "chatgpt",
+        source_namespace: "ns",
+        source_kind: "conversation",
+        key: SourceKey::External("c1"),
+    })
+    .unwrap();
+    let src_2 = mind_place_state::canonical_source_id(&SourceDescriptor {
+        provider: "chatgpt",
+        source_namespace: "ns",
+        source_kind: "conversation",
+        key: SourceKey::External("c2"),
+    })
+    .unwrap();
+    let src_3 = mind_place_state::canonical_source_id(&SourceDescriptor {
+        provider: "chatgpt",
+        source_namespace: "ns",
+        source_kind: "conversation",
+        key: SourceKey::External("c3"),
+    })
+    .unwrap();
+    conn.execute(
+        "INSERT INTO source_identities(id,provider,source_namespace,source_kind,key_type,source_key)
+         VALUES(?1,'chatgpt','ns','conversation','external','c1'),
+               (?2,'chatgpt','ns','conversation','external','c2'),
+               (?3,'chatgpt','ns','conversation','external','c3')",
+        rusqlite::params![src_1, src_2, src_3],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO topics(id,slug,name,is_project,created_at,updated_at)
+         VALUES('topic:v1:existing','existing','Existing Topic',0,1,1)",
+        [],
+    )
+    .unwrap();
+    // Active, superseded (self-FK), and retracted memberships across topic_memberships rebuild.
+    conn.execute(
+        "INSERT INTO topic_memberships(id,topic_id,member_kind,member_id,source_ref,role,asserted_by,epistemic_origin,evidence_source_ref,status,superseded_by,valid_from_ms,valid_until_ms,recorded_at_ms)
+         VALUES('tm:active-1','topic:v1:existing','source',?1,?1,'primary','user','explicit',?1,'active',NULL,3,NULL,3)",
+        rusqlite::params![src_1],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO topic_memberships(id,topic_id,member_kind,member_id,source_ref,role,asserted_by,epistemic_origin,evidence_source_ref,status,superseded_by,valid_from_ms,valid_until_ms,recorded_at_ms)
+         VALUES('tm:old-sup','topic:v1:existing','source',?1,?1,'member','user','explicit',?1,'superseded','tm:active-1',1,2,1)",
+        rusqlite::params![src_1],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO topic_memberships(id,topic_id,member_kind,member_id,source_ref,role,asserted_by,epistemic_origin,evidence_source_ref,status,superseded_by,valid_from_ms,valid_until_ms,recorded_at_ms)
+         VALUES('tm:retracted-1','topic:v1:existing','source',?1,?1,'member','user','explicit',?1,'retracted',NULL,1,4,1)",
+        rusqlite::params![src_2],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO curation_generations(id,topic_id,run_id,profile,asserted_by,model_id,status,created_at_ms)
+         VALUES('gen:v1:v10-staged','topic:v1:existing','run:v1:v10-staged','brief','model','worker','staged',10)",
+        [],
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", 10).unwrap();
+}
+
+#[test]
+fn p9_encrypted_v10_to_v11_upgrade_with_backup_preserves_memberships_and_refuses_v12() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_root = dir.path().join("vault");
+    fs::create_dir_all(&vault_root).unwrap();
+    let db_path = vault_root.join("state.sqlite3");
+    let key = [0x61u8; 32];
+    let gate = SecurityGate::open(dir.path().join("security.json")).unwrap();
+    gate.initialize(b"synthetic p9 v10 encrypted secret")
+        .unwrap();
+    let lease = gate.require_unlocked().unwrap();
+
+    seed_encrypted_v10_rich(&db_path, &key);
+
+    let status = StateStore::encrypted_schema_status(&db_path, key, &gate, lease)
+        .unwrap()
+        .unwrap();
+    assert_eq!((status.current_version, status.target_version), (10, 11));
+    assert!(status.migration_required());
+    assert!(matches!(
+        StateStore::open_encrypted(&db_path, key, &gate, lease),
+        Err(StateError::MigrationRequired {
+            current: 10,
+            target: 11
+        })
+    ));
+
+    let backup = dir.path().join("v10-backup.sqlite3");
+    StateStore::migrate_encrypted_with_backup(&db_path, key, &gate, lease, &backup).unwrap();
+
+    // Backup holds the intact encrypted v10 schema.
+    let backup_status = StateStore::encrypted_schema_status(&backup, key, &gate, lease)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (backup_status.current_version, backup_status.target_version),
+        (10, 11)
+    );
+
+    // Reopen upgraded v11 vault and verify all rows survived the topic_memberships rebuild.
+    let store = StateStore::open_encrypted(&db_path, key, &gate, lease).unwrap();
+    assert_eq!(
+        store.get_topic("topic:v1:existing").unwrap().unwrap().slug,
+        "existing"
+    );
+    let active_only = store
+        .list_topic_memberships("topic:v1:existing", false, 50)
+        .unwrap();
+    assert_eq!(active_only.len(), 1);
+    assert_eq!(active_only[0].id, "tm:active-1");
+    let all_mems = store
+        .list_topic_memberships("topic:v1:existing", true, 50)
+        .unwrap();
+    assert_eq!(all_mems.len(), 3);
+
+    let extra_src = store
+        .register_source(&SourceDescriptor {
+            provider: "chatgpt",
+            source_namespace: "ns",
+            source_kind: "conversation",
+            key: SourceKey::External("c-extra"),
+        })
+        .unwrap();
+    store
+        .append_staged_ops(
+            "gen:v1:v10-staged",
+            "shard:1",
+            &[CnfRecord::Upsert {
+                key: "existing/entity/v10-item".into(),
+                kind: CuratedNodeKind::Entity,
+                title: "V10 Item".into(),
+                summary: "V10 item summary".into(),
+                body: None,
+                attrs: BTreeMap::new(),
+                aliases: vec![],
+                evidence: vec![EvidenceSpan {
+                    src: extra_src,
+                    msg: 0,
+                    span: [0, 5],
+                    sha: format!("b3:{}", "a".repeat(64)),
+                    quote: None,
+                }],
+                confidence: Some(0.9),
+                base_rev: 0,
+            }],
+        )
+        .unwrap();
+
+    // Pre-v11 staged draft has NULL owner and stays reviewable/publishable.
+    assert!(store
+        .curation_generation_staged_by("gen:v1:v10-staged")
+        .unwrap()
+        .is_none());
+    let detail = store.review_staged_generation("gen:v1:v10-staged").unwrap();
+    assert_eq!(detail.staged_by_display_name, None);
+    store.publish_generation("gen:v1:v10-staged").unwrap();
+
+    // Close and reopen again to verify durability, plus rebuild_curated_store.
+    drop(store);
+    let reopened = StateStore::open_encrypted(&db_path, key, &gate, lease).unwrap();
+    reopened.rebuild_curated_store().unwrap();
+    drop(reopened);
+
+    // A future schema v12 database must fail closed.
+    let raw = Connection::open(&db_path).unwrap();
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    raw.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+        .unwrap();
+    raw.pragma_update(None, "user_version", 12).unwrap();
+    drop(raw);
+    assert!(matches!(
+        StateStore::open_encrypted(&db_path, key, &gate, lease),
+        Err(StateError::FutureSchema(12))
+    ));
 }

@@ -254,12 +254,17 @@ fn bind_curated_impact(
     let memberships = ids_for(
         db,
         &format!(
-            "SELECT id FROM topic_memberships
-             WHERE (member_kind='source' AND member_id=?1)
-                OR evidence_source_ref=?1
-                OR (member_kind='curated_node' AND member_id IN ({NODES_CITING_SOURCE}))
-                OR (member_kind='memory_claim' AND member_id IN ({CLAIMS_CITING_SOURCE}))
-             ORDER BY id"
+            "SELECT tm.id FROM topic_memberships tm
+             JOIN topics t ON t.id = tm.topic_id
+             WHERE t.lifecycle='active'
+               AND tm.status IN ('active','superseded','retracted')
+               AND (
+                    (tm.member_kind='source' AND tm.member_id=?1)
+                 OR tm.evidence_source_ref=?1
+                 OR (tm.member_kind='curated_node' AND tm.member_id IN ({NODES_CITING_SOURCE}))
+                 OR (tm.member_kind='memory_claim' AND tm.member_id IN ({CLAIMS_CITING_SOURCE}))
+               )
+             ORDER BY tm.id"
         ),
         id,
     )?;

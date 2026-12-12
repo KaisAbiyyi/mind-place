@@ -411,6 +411,7 @@ impl Harness {
                 max_msgs_per_shard: 1,
                 max_chars_per_shard: 32_000,
                 max_shards: 64,
+                proposal: None,
             },
             &mut || Ok(()),
             &mut |_: &str| Ok(true),

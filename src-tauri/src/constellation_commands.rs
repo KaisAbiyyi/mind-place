@@ -14,8 +14,9 @@ use crate::{
     security_error, AppState,
 };
 use mind_place_state::{
-    ConstellationGraph, ConstellationNodeDetail, ConstellationQuery, StagedGenerationReview,
-    StagedGenerationSummary, StateStore, CONSTELLATION_MAX_KEY_BYTES, REVIEW_MAX_GENERATIONS,
+    ConstellationGraph, ConstellationNodeDetail, ConstellationQuery, PackageMemberRemovalReceipt,
+    StagedGenerationReview, StagedGenerationSummary, StateStore, CONSTELLATION_MAX_KEY_BYTES,
+    REVIEW_MAX_GENERATIONS,
 };
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -114,6 +115,22 @@ async fn owner_review_write<T: Send + 'static>(
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Owner decision: remove one staged chat from a draft package before
+/// publishing. Any staged records citing that chat will be withheld.
+#[tauri::command]
+pub(super) async fn remove_package_member(
+    state: State<'_, AppState>,
+    generation_id: String,
+    source_id: String,
+) -> Result<PackageMemberRemovalReceipt, String> {
+    capped(&generation_id, MAX_ID_BYTES)?;
+    capped(&source_id, MAX_ID_BYTES)?;
+    owner_review_write(&state, move |authority| {
+        authority.remove_package_member(&generation_id, &source_id)
+    })
+    .await
 }
 
 /// Owner decision: accept a reviewed staged generation into the accepted store.

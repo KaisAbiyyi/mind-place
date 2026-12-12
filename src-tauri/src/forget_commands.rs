@@ -96,6 +96,7 @@ fn sanitized_state_detail(error: &StateError) -> &'static str {
         StateError::VaultRequired => "source redaction requires the encrypted vault",
         StateError::RevisionConflict => "curated revision conflict",
         StateError::CuratedLimit => "curated record limit exceeded",
+        StateError::TopicSlugConflict => "a topic with this name already exists",
         StateError::MigrationRequired { .. } => {
             "encrypted authoritative state schema requires explicit migration"
         }

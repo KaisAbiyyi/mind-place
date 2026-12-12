@@ -52,7 +52,7 @@ pub use curated_graph::{
     ConstellationEdge, ConstellationGraph, ConstellationNode, ConstellationNodeDetail,
     ConstellationQuery, ConstellationTopic, NodeEvidenceSummary, NodeLink, NodeRelation,
     NodeRevisionSummary, ReviewChange, ReviewCounts, ReviewItem, ReviewReason,
-    StagedGenerationReview, StagedGenerationSummary, CONSTELLATION_MAX_EDGES,
+    StagedGenerationReview, StagedGenerationSummary, StagedPackageMember, CONSTELLATION_MAX_EDGES,
     CONSTELLATION_MAX_FIND_CHARS, CONSTELLATION_MAX_KEY_BYTES, CONSTELLATION_MAX_NODES,
     CONSTELLATION_MAX_TOPICS, NODE_MAX_QUOTES, NODE_MAX_QUOTE_CHARS, NODE_MAX_RELATIONS,
     NODE_MAX_REVISIONS, REVIEW_LOW_CONFIDENCE, REVIEW_MAX_EXCEPTIONS, REVIEW_MAX_GENERATIONS,
@@ -68,9 +68,10 @@ pub use curation_coverage::{
 };
 pub use curation_runs::{
     curation_run_generation_id, CurationRunRecord, CurationRunStage, CurationRunStageReceipt,
-    CurationWriteAuth, CurationWriteFence, StagedRunRecord, StagedRunSnapshot,
-    MAX_CURATION_GRANTS_PER_CLIENT, MAX_OPEN_DRAFTS_PER_CLIENT, MAX_RUNS_PER_CLIENT,
-    MAX_RUN_PLAN_BYTES, MAX_RUN_STAGED_OPS,
+    CurationWriteAuth, CurationWriteFence, PackageMemberRemovalReceipt, StageTopicPackage,
+    StagedRunRecord, StagedRunSnapshot, StagedTopicPackage, TopicPackageTarget,
+    MAX_CURATION_GRANTS_PER_CLIENT, MAX_OPEN_DRAFTS_PER_CLIENT, MAX_PACKAGE_SOURCES,
+    MAX_RUNS_PER_CLIENT, MAX_RUN_PLAN_BYTES, MAX_RUN_STAGED_OPS,
 };
 pub use document_objects::{
     DocumentMetadata, DocumentObjectStore, DocumentPreserveReceipt, DocumentVersion,
@@ -100,11 +101,11 @@ pub use source_forget::{
 pub use source_redaction::SourceRedactionReceipt;
 pub use topics::{
     valid_cnf_slug, AssertionSource, MembershipStatus, NewTopic, NewTopicMembership, Topic,
-    TopicMemberKind, TopicMemberRole, TopicMembership, TopicWorkStatus,
+    TopicLifecycle, TopicMemberKind, TopicMemberRole, TopicMembership, TopicWorkStatus,
 };
 
 pub const APPLICATION_ID: i64 = 0x4D504C43;
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 const MIN_SQLITE_NUMBER: i32 = 3_053_002;
 const MIGRATION_V1: &str = include_str!("schema_v1.sql");
 const MIGRATION_V2: &str = include_str!("schema_v2.sql");
@@ -116,6 +117,7 @@ const MIGRATION_V7: &str = include_str!("schema_v7.sql");
 const MIGRATION_V8: &str = include_str!("schema_v8.sql");
 const MIGRATION_V9: &str = include_str!("schema_v9.sql");
 const MIGRATION_V10: &str = include_str!("schema_v10.sql");
+const MIGRATION_V11: &str = include_str!("schema_v11.sql");
 pub use cipher::CipherKey;
 pub type Result<T> = std::result::Result<T, StateError>;
 
@@ -155,6 +157,8 @@ pub enum StateError {
     RevisionConflict,
     #[error("curated record limit exceeded")]
     CuratedLimit,
+    #[error("a topic with this name already exists")]
+    TopicSlugConflict,
     #[error("encrypted authoritative state schema v{current} requires explicit backed-up migration to v{target}")]
     MigrationRequired { current: i64, target: i64 },
 }
@@ -178,6 +182,7 @@ impl StateError {
             Self::VaultRequired => "MP_PRIVACY_REQUIRES_VAULT",
             Self::RevisionConflict => "MP_CURATED_REVISION_CONFLICT",
             Self::CuratedLimit => "MP_CURATED_LIMIT",
+            Self::TopicSlugConflict => "MP_TOPIC_SLUG_CONFLICT",
             Self::MigrationRequired { .. } => "MP_STATE_MIGRATION_REQUIRED",
         }
     }
@@ -384,11 +389,23 @@ impl StateStore {
                 backup(&db, parent, previous_version)?;
             }
             // Every pending schema step commits as one transaction. A failed
-            // rebuild leaves the entire original state intact.
+            // rebuild leaves the entire original state intact. Disable FK checks
+            // outside the transaction during table rebuilds (SQLite 12-step
+            // ALTER TABLE) and verify `pragma_foreign_key_check` before commit.
+            db.pragma_update(None, "foreign_keys", "OFF")?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             apply_pending_migrations_tx(&tx, previous_version)?;
+            let fk_bad: Option<i64> = tx
+                .query_row("SELECT 1 FROM pragma_foreign_key_check LIMIT 1", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if fk_bad.is_some() {
+                return Err(StateError::Corrupt);
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
+            db.pragma_update(None, "foreign_keys", "ON")?;
             validate(&db)?;
         } else if !existed {
             validate(&db)?;
@@ -554,10 +571,20 @@ impl StateStore {
                 .open(backup_destination)?
                 .sync_all()?;
 
+            db.pragma_update(None, "foreign_keys", "OFF")?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             apply_pending_migrations_tx(&tx, previous_version)?;
+            let fk_bad: Option<i64> = tx
+                .query_row("SELECT 1 FROM pragma_foreign_key_check LIMIT 1", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if fk_bad.is_some() {
+                return Err(StateError::Corrupt);
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
+            db.pragma_update(None, "foreign_keys", "ON")?;
         }
         validate(&db)?;
         drop(db);
@@ -798,7 +825,7 @@ impl StateStore {
         }
         Ok(db
             .query_row(
-                "SELECT id,name FROM topics WHERE id=?1 AND is_project=1",
+                "SELECT id,name FROM topics WHERE id=?1 AND is_project=1 AND lifecycle='active'",
                 [id],
                 |r| {
                     Ok(Project {
@@ -912,6 +939,57 @@ fn health(db: &Connection) -> Result<()> {
 fn checksum(sql: &str) -> String {
     format!("{:x}", Sha256::digest(sql.as_bytes()))
 }
+fn topic_memberships_content_digest(tx: &rusqlite::Transaction<'_>) -> Result<(usize, [u8; 32])> {
+    let mut stmt = tx.prepare(
+        "SELECT id, topic_id, member_kind, member_id,
+                source_ref, document_uri, curated_node_id, memory_claim_id,
+                role, asserted_by, epistemic_origin,
+                evidence_source_ref, evidence_locator, confidence,
+                status, superseded_by, valid_from_ms, valid_until_ms, recorded_at_ms
+         FROM topic_memberships
+         ORDER BY id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut hash = Sha256::new();
+    let mut count = 0usize;
+    let push_opt_str = |h: &mut Sha256, v: Option<String>| match v {
+        Some(s) => {
+            h.update([1u8]);
+            h.update((s.len() as u64).to_be_bytes());
+            h.update(s.as_bytes());
+        }
+        None => h.update([0u8]),
+    };
+    let push_opt_i64 = |h: &mut Sha256, v: Option<i64>| match v {
+        Some(n) => {
+            h.update([1u8]);
+            h.update(n.to_be_bytes());
+        }
+        None => h.update([0u8]),
+    };
+    while let Some(row) = rows.next()? {
+        count += 1;
+        for idx in 0..=12usize {
+            push_opt_str(&mut hash, row.get::<_, Option<String>>(idx)?);
+        }
+        match row.get::<_, Option<f64>>(13)? {
+            Some(f) => {
+                hash.update([1u8]);
+                hash.update(f.to_bits().to_be_bytes());
+            }
+            None => hash.update([0u8]),
+        }
+        push_opt_str(&mut hash, row.get::<_, Option<String>>(14)?);
+        push_opt_str(&mut hash, row.get::<_, Option<String>>(15)?);
+        push_opt_i64(&mut hash, row.get::<_, Option<i64>>(16)?);
+        push_opt_i64(&mut hash, row.get::<_, Option<i64>>(17)?);
+        push_opt_i64(&mut hash, row.get::<_, Option<i64>>(18)?);
+    }
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&hash.finalize());
+    Ok((count, digest))
+}
+
 fn apply_pending_migrations_tx(
     tx: &rusqlite::Transaction<'_>,
     previous_version: i64,
@@ -927,8 +1005,14 @@ fn apply_pending_migrations_tx(
         (8, MIGRATION_V8),
         (9, MIGRATION_V9),
         (10, MIGRATION_V10),
+        (11, MIGRATION_V11),
     ] {
         if previous_version < step {
+            let pre_v11_memberships = if step == 11 {
+                Some(topic_memberships_content_digest(tx)?)
+            } else {
+                None
+            };
             tx.execute_batch(sql)?;
             tx.execute(
                 "INSERT INTO schema_migrations(version,checksum) VALUES(?1,?2)",
@@ -936,6 +1020,12 @@ fn apply_pending_migrations_tx(
             )?;
             if step == 10 {
                 topics::backfill_v10_topics_and_projects(tx)?;
+            }
+            if let Some((pre_count, pre_digest)) = pre_v11_memberships {
+                let (post_count, post_digest) = topic_memberships_content_digest(tx)?;
+                if pre_count != post_count || pre_digest != post_digest {
+                    return Err(StateError::Corrupt);
+                }
             }
         }
     }
@@ -962,6 +1052,7 @@ fn validate_version(db: &Connection, version: i64) -> Result<()> {
         (8, MIGRATION_V8),
         (9, MIGRATION_V9),
         (10, MIGRATION_V10),
+        (11, MIGRATION_V11),
     ] {
         if step > version {
             break;

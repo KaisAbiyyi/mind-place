@@ -121,8 +121,8 @@ fn modern_wire_has_discovery_tools_and_verified_evidence() {
             .as_array()
             .unwrap()
             .len(),
-        // Amendment A: a local app key also sees the two staging tools.
-        10
+        // Amendment A: a local app key also sees the three staging tools.
+        11
     );
     let hit = f.call(
         "tools/call",
@@ -221,8 +221,8 @@ fn claude_handshake_versions_keep_authenticated_read_and_cursor_contract() {
             .as_array()
             .unwrap()
             .clone();
-        // Eight reads plus the two staging tools a local app key sees.
-        assert_eq!(tools.len(), 10);
+        // Eight reads plus the three staging tools a local app key sees.
+        assert_eq!(tools.len(), 11);
         assert_eq!(
             tools
                 .iter()

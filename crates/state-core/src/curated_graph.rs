@@ -24,9 +24,10 @@
 //! carry `asserted_by` and generation provenance and never alter raw evidence.
 use crate::{
     curated::{
-        AttrValue, CuratedEdgeRel, CuratedNodeKind, CuratedNodeStatus, CurationProfile,
-        GenerationStatus,
+        fetch_generation, package_withheld_op_keys, AttrValue, CuratedEdgeRel, CuratedNodeKind,
+        CuratedNodeStatus, CurationProfile, GenerationStatus,
     },
+    source_redaction::source_is_redacted,
     topics::AssertionSource,
     valid_id, Result, StateError, StateStore,
 };
@@ -206,6 +207,12 @@ pub struct ReviewCounts {
     pub unlinked: usize,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct StagedPackageMember {
+    pub source_id: String,
+    pub removed: bool,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct StagedGenerationSummary {
     pub generation_id: String,
@@ -214,6 +221,8 @@ pub struct StagedGenerationSummary {
     pub asserted_by: AssertionSource,
     pub created_at_ms: i64,
     pub item_count: usize,
+    pub staged_by_display_name: Option<String>,
+    pub topic_is_new: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -229,13 +238,17 @@ pub struct StagedGenerationReview {
     pub counts: ReviewCounts,
     pub conflict_count: usize,
     pub exception_total: usize,
-    /// Items hidden because they cite a source the owner asked Mind Place to forget.
+    /// Items hidden because they cite a removed package member or a source the
+    /// owner asked Mind Place to forget.
     pub withheld: usize,
     pub exceptions: Vec<ReviewItem>,
     pub exceptions_truncated: bool,
     pub sample: Vec<ReviewItem>,
     /// Publishing is refused while any item conflicts with the accepted store.
     pub can_publish: bool,
+    pub staged_by_display_name: Option<String>,
+    pub topic_is_new: bool,
+    pub package_members: Vec<StagedPackageMember>,
 }
 
 fn redaction_json(store: &StateStore) -> Result<String> {
@@ -285,7 +298,7 @@ impl StateStore {
         let topic_sql = format!(
             "SELECT t.slug, t.name, t.is_project, COUNT(*) AS c
              FROM curated_nodes n JOIN topics t ON t.id = n.topic_id
-             WHERE n.status = 'active' AND {}
+             WHERE t.lifecycle = 'active' AND n.status = 'active' AND {}
              GROUP BY t.id
              ORDER BY c DESC, t.name, t.slug
              LIMIT ?2",
@@ -313,7 +326,8 @@ impl StateStore {
                     (SELECT COUNT(*) FROM curated_edges e
                       WHERE e.status = 'active' AND (e.from_node_id = n.id OR e.to_node_id = n.id)) AS degree
              FROM curated_nodes n JOIN topics t ON t.id = n.topic_id
-             WHERE n.status IN ('active','superseded')
+             WHERE t.lifecycle = 'active'
+               AND n.status IN ('active','superseded')
                AND (?1 IS NULL OR t.slug = ?1)
                AND (?2 IS NULL OR instr(lower(t.name), ?2) > 0 OR instr(t.slug, ?2) > 0)
                AND {}
@@ -470,7 +484,7 @@ impl StateStore {
                     n.status, n.confidence, n.asserted_by, n.model_id, n.current_rev,
                     n.supersedes_node_id, n.superseded_by_node_id, n.updated_at_ms
              FROM curated_nodes n JOIN topics t ON t.id = n.topic_id
-             WHERE n.canonical_key = ?1 AND {}",
+             WHERE t.lifecycle = 'active' AND n.canonical_key = ?1 AND {}",
             node_visible_clause(2)
         );
         let row = db
@@ -755,8 +769,9 @@ impl StateStore {
         let redacted = redaction_json(self)?;
         let db = self.read_connection()?;
         let sql = format!(
-            "SELECT n.id, n.current_rev FROM curated_nodes n
-             WHERE n.canonical_key = ?1 AND {}",
+            "SELECT n.id, n.current_rev
+             FROM curated_nodes n JOIN topics t ON t.id = n.topic_id
+             WHERE t.lifecycle = 'active' AND n.canonical_key = ?1 AND {}",
             node_visible_clause(2)
         );
         Ok(db
@@ -774,9 +789,19 @@ impl StateStore {
         let db = self.read_connection()?;
         let mut stmt = db.prepare(
             "SELECT g.id, t.slug, t.name, g.asserted_by, g.created_at_ms,
-                    (SELECT COUNT(*) FROM curated_op_log o WHERE o.generation_id = g.id)
-             FROM curation_generations g JOIN topics t ON t.id = g.topic_id
+                    (SELECT COUNT(*) FROM curated_op_log o WHERE o.generation_id = g.id),
+                    CASE WHEN g.asserted_by = 'model' THEN c.display_name ELSE NULL END,
+                    (t.lifecycle = 'staged')
+             FROM curation_generations g
+             JOIN topics t ON t.id = g.topic_id
+             LEFT JOIN clients c ON c.id = g.staged_by_client_id
              WHERE g.status = 'staged'
+               AND (
+                 g.staged_by_client_id IS NOT NULL
+                 OR t.lifecycle = 'staged'
+                 OR EXISTS(SELECT 1 FROM topic_memberships tm WHERE tm.staged_generation_id = g.id)
+                 OR EXISTS(SELECT 1 FROM curated_op_log o WHERE o.generation_id = g.id)
+               )
              ORDER BY g.created_at_ms DESC, g.id
              LIMIT ?1",
         )?;
@@ -789,21 +814,26 @@ impl StateStore {
                     r.get::<_, String>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)? != 0,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         rows.into_iter()
-            .filter(|(.., count)| *count > 0)
-            .map(|(id, slug, name, by, created, count)| {
-                Ok(StagedGenerationSummary {
-                    generation_id: id,
-                    topic_slug: slug,
-                    topic_name: name,
-                    asserted_by: AssertionSource::parse(&by)?,
-                    created_at_ms: created,
-                    item_count: count as usize,
-                })
-            })
+            .map(
+                |(id, slug, name, by, created, count, display_name, topic_is_new)| {
+                    Ok(StagedGenerationSummary {
+                        generation_id: id,
+                        topic_slug: slug,
+                        topic_name: name,
+                        asserted_by: AssertionSource::parse(&by)?,
+                        created_at_ms: created,
+                        item_count: count as usize,
+                        staged_by_display_name: display_name,
+                        topic_is_new,
+                    })
+                },
+            )
             .collect()
     }
 
@@ -817,8 +847,13 @@ impl StateStore {
         let db = self.read_connection()?;
         let header = db
             .query_row(
-                "SELECT t.slug, t.name, g.profile, g.asserted_by, g.model_id, g.created_at_ms, g.status
-                 FROM curation_generations g JOIN topics t ON t.id = g.topic_id
+                "SELECT t.slug, t.name, g.profile, g.asserted_by, g.model_id, g.created_at_ms,
+                        g.status,
+                        CASE WHEN g.asserted_by = 'model' THEN c.display_name ELSE NULL END,
+                        (t.lifecycle = 'staged')
+                 FROM curation_generations g
+                 JOIN topics t ON t.id = g.topic_id
+                 LEFT JOIN clients c ON c.id = g.staged_by_client_id
                  WHERE g.id = ?1",
                 [generation_id],
                 |r| {
@@ -830,16 +865,56 @@ impl StateStore {
                         r.get::<_, Option<String>>(4)?,
                         r.get::<_, i64>(5)?,
                         r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, i64>(8)? != 0,
                     ))
                 },
             )
             .optional()?
             .ok_or(StateError::InvalidValue)?;
-        let (topic_slug, topic_name, profile, asserted_by, model_id, created_at_ms, status) =
-            header;
+        let (
+            topic_slug,
+            topic_name,
+            profile,
+            asserted_by,
+            model_id,
+            created_at_ms,
+            status,
+            staged_by_display_name,
+            topic_is_new,
+        ) = header;
         if GenerationStatus::parse(&status)? != GenerationStatus::Staged {
             return Err(StateError::InvalidValue);
         }
+
+        let mut pkg_stmt = db.prepare(
+            "SELECT member_id, status FROM topic_memberships
+             WHERE staged_generation_id = ?1 AND member_kind = 'source'
+             ORDER BY recorded_at_ms, id",
+        )?;
+        let raw_pkg_members = pkg_stmt
+            .query_map([generation_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(pkg_stmt);
+        let is_package = topic_is_new || !raw_pkg_members.is_empty();
+        let mut package_members = Vec::with_capacity(raw_pkg_members.len());
+        for (source_id, mem_status) in raw_pkg_members {
+            if source_is_redacted(&db, &source_id)? {
+                continue;
+            }
+            package_members.push(StagedPackageMember {
+                source_id,
+                removed: mem_status == "discarded",
+            });
+        }
+        let pkg_withheld_keys = if is_package {
+            let gen_row = fetch_generation(&db, generation_id)?.ok_or(StateError::Corrupt)?;
+            package_withheld_op_keys(&db, &gen_row)?
+        } else {
+            HashSet::new()
+        };
 
         // Keys touched more than once, or created inside this generation, cannot
         // be judged against the accepted store alone (a later op builds on an
@@ -902,9 +977,11 @@ impl StateStore {
             let base_rev: i64 = row.get(5)?;
             let payload: String = row.get(6)?;
             let cites_redacted: bool = row.get::<_, i64>(7)? != 0;
+            let is_withheld = cites_redacted || pkg_withheld_keys.contains(&(shard.clone(), seq));
             total += 1;
-            if cites_redacted {
-                // Never describe, count or sample what leans on a forgotten source.
+            if is_withheld {
+                // Never describe, count or sample what leans on a forgotten
+                // or removed package source.
                 withheld += 1;
                 continue;
             }
@@ -1060,14 +1137,24 @@ impl StateStore {
             exceptions_truncated: exception_total > exceptions.len(),
             exceptions,
             sample,
-            can_publish: total > 0 && conflict_count == 0 && withheld == 0,
+            can_publish: if is_package {
+                conflict_count == 0
+            } else {
+                total > 0 && conflict_count == 0 && withheld == 0
+            },
+            staged_by_display_name,
+            topic_is_new,
+            package_members,
         })
     }
 }
 
 fn any_visible_node(db: &Connection, redacted: &str) -> Result<bool> {
     let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM curated_nodes n WHERE n.status IN ('active','superseded') AND {})",
+        "SELECT EXISTS(
+           SELECT 1 FROM curated_nodes n JOIN topics t ON t.id = n.topic_id
+           WHERE t.lifecycle = 'active' AND n.status IN ('active','superseded') AND {}
+         )",
         node_visible_clause(1)
     );
     Ok(db.query_row(&sql, [redacted], |r| r.get::<_, i64>(0))? != 0)

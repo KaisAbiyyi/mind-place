@@ -53,6 +53,8 @@ pub struct CurationPlanRequest {
     pub max_chars_per_shard: usize,
     #[serde(default = "default_max_shards")]
     pub max_shards: usize,
+    #[serde(default)]
+    pub proposal: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -426,17 +428,84 @@ pub(crate) fn build_curation_plan_for(
         }
     }
 
-    let coverage: TopicCoverageSummary = state
-        .topic_coverage_scoped(&request.topic, scope)
-        .map_err(map_coverage_error)?;
-    let filter_set = request
-        .source_ids
-        .as_ref()
-        .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<_>>());
+    let (coverage, profile) = if let Some(proposal_run_id) = request.proposal.as_deref() {
+        if proposal_run_id.trim().is_empty() {
+            return Err(IntegrationError::InvalidArguments);
+        }
+        let client_id = match batch_scope {
+            BatchScope::Client(ReadScope::AllVisible { client_id }) => client_id.as_str(),
+            _ => return Err(IntegrationError::InvalidArguments),
+        };
+        let run = state
+            .load_curation_run(client_id, proposal_run_id)?
+            .ok_or(IntegrationError::InvalidArguments)?;
+        let pkg_gen_id = run
+            .package_generation_id
+            .as_deref()
+            .ok_or(IntegrationError::InvalidArguments)?;
+        let generation = state
+            .get_generation(pkg_gen_id)?
+            .ok_or(IntegrationError::InvalidArguments)?;
+        if generation.status != GenerationStatus::Staged {
+            return Err(IntegrationError::InvalidArguments);
+        }
+        if let Some(req_profile) = request.profile {
+            if req_profile != generation.profile {
+                return Err(IntegrationError::InvalidArguments);
+            }
+        }
+        let cov = state
+            .topic_coverage_for_package(client_id, pkg_gen_id, scope)
+            .map_err(map_coverage_error)?;
+        let requested = request.topic.trim();
+        if requested != cov.topic_id && requested != cov.topic_slug {
+            return Err(IntegrationError::InvalidArguments);
+        }
+        (cov, generation.profile)
+    } else {
+        let cov = state
+            .topic_coverage_scoped(&request.topic, scope)
+            .map_err(map_coverage_error)?;
+        (cov, request.profile.unwrap_or(CurationProfile::Brief))
+    };
+
+    plan_from_coverage(
+        core,
+        state,
+        coverage,
+        request.source_ids.as_deref(),
+        request.include_covered,
+        profile,
+        request.max_msgs_per_shard,
+        request.max_chars_per_shard,
+        request.max_shards,
+        authorize_read,
+        visible,
+        batch_scope,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_from_coverage(
+    core: &IntegrationCore<'_>,
+    state: &StateStore,
+    coverage: TopicCoverageSummary,
+    source_ids: Option<&[String]>,
+    include_covered: bool,
+    profile: CurationProfile,
+    max_msgs_per_shard: usize,
+    max_chars_per_shard: usize,
+    max_shards: usize,
+    authorize_read: &mut impl FnMut() -> Result<()>,
+    visible: &mut (impl SourceVisibility + ?Sized),
+    batch_scope: BatchScope<'_>,
+) -> Result<CurationPlan> {
+    let filter_set =
+        source_ids.map(|items| items.iter().map(String::as_str).collect::<BTreeSet<_>>());
     let candidate_ids: Vec<String> = coverage
         .members
         .iter()
-        .filter(|member| request.include_covered || !member.covered)
+        .filter(|member| include_covered || !member.covered)
         .filter(|member| {
             filter_set
                 .as_ref()
@@ -458,19 +527,14 @@ pub(crate) fn build_curation_plan_for(
         partition_message_slices(
             rev,
             msgs.iter().map(|m| m.text.chars().count()),
-            request.max_msgs_per_shard,
-            request.max_chars_per_shard,
+            max_msgs_per_shard,
+            max_chars_per_shard,
             &mut slices,
         );
     }
 
-    let (shards, truncated) = pack_slices_into_shards(
-        slices,
-        request.max_msgs_per_shard,
-        request.max_chars_per_shard,
-        request.max_shards,
-    );
-    let profile = request.profile.unwrap_or(CurationProfile::Brief);
+    let (shards, truncated) =
+        pack_slices_into_shards(slices, max_msgs_per_shard, max_chars_per_shard, max_shards);
     let plan_sha256 =
         compute_plan_sha256(&coverage.topic_id, &coverage.topic_slug, profile, &shards);
     let run_id = format!("run:v1:{}", &plan_sha256[..24]);
@@ -2080,12 +2144,14 @@ pub struct RunSubmissionReceipt {
     pub staged_ops_total: usize,
 }
 
-fn map_stage_error(err: StateError) -> IntegrationError {
+pub(crate) fn map_stage_error(err: StateError) -> IntegrationError {
     match err {
         StateError::MemoryDenied => IntegrationError::AccessDenied,
         StateError::RevisionConflict => IntegrationError::CurationBusy,
         StateError::CuratedLimit => IntegrationError::ResourceLimit,
-        StateError::InvalidValue => IntegrationError::InvalidArguments,
+        StateError::InvalidValue | StateError::TopicSlugConflict => {
+            IntegrationError::InvalidArguments
+        }
         other => IntegrationError::Authority(other),
     }
 }
@@ -2239,12 +2305,6 @@ pub fn stage_curation_run_submission(
     let caller_allow: Option<BTreeSet<&str>> =
         granted.map(|items| items.iter().map(String::as_str).collect());
 
-    let snapshot = state
-        .published_topic_curation_snapshot(&plan.topic_id)
-        .map_err(map_coverage_error)?;
-    if snapshot.topic.id != plan.topic_id || snapshot.topic.slug != plan.topic_slug {
-        return Err(IntegrationError::InvalidArguments);
-    }
     let staged = state.staged_run_snapshot(input.client_id, &plan.run_id)?;
     if staged
         .generation
@@ -2252,6 +2312,12 @@ pub fn stage_curation_run_submission(
         .is_some_and(|g| g.status != GenerationStatus::Staged)
     {
         return Err(IntegrationError::CurationRunClosed);
+    }
+    let snapshot = state
+        .curation_snapshot_for_run(input.client_id, &plan.run_id)
+        .map_err(map_coverage_error)?;
+    if snapshot.topic.id != plan.topic_id || snapshot.topic.slug != plan.topic_slug {
+        return Err(IntegrationError::InvalidArguments);
     }
     let effective = overlay_staged_ops(&snapshot, &staged.records)?;
 
@@ -2316,7 +2382,13 @@ pub fn stage_curation_run_submission(
         status = Some(GenerationStatus::Staged);
     }
 
-    let final_cov = state.topic_coverage_scoped(&snapshot.topic.id, granted)?;
+    let run = state.load_curation_run(input.client_id, &plan.run_id)?;
+    let final_cov = match run.and_then(|r| r.package_generation_id) {
+        Some(pkg_gen_id) => {
+            state.topic_coverage_for_package(input.client_id, &pkg_gen_id, granted)?
+        }
+        None => state.topic_coverage_scoped(&snapshot.topic.id, granted)?,
+    };
     Ok(RunSubmissionReceipt {
         receipt: CurationIngestReceipt {
             run_id: plan.run_id.clone(),
