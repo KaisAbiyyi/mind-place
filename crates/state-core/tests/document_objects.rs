@@ -485,3 +485,75 @@ fn guard_failure_after_object_publication_rolls_back_authority_and_retry_recover
     assert!(retry.new_version);
     assert!(retry.reused_object);
 }
+
+fn leftover_temp_files(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir.join("document-objects/v1/sha256"))
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_file())
+        .count()
+}
+
+/// MP-10C: reusing an existing object writes no temporary file, still fully
+/// re-verifies the stored bytes, and republishes an object that disappeared.
+#[test]
+fn reuse_writes_no_temp_file_verifies_bytes_and_republishes_missing_object() {
+    let (dir, state, uri) = fixture();
+    let store = DocumentObjectStore::open(state).unwrap();
+    let first = store
+        .preserve(&uri, &metadata(3, 1), Cursor::new(b"one"), || Ok(()))
+        .unwrap();
+    let again = store
+        .preserve(&uri, &metadata(3, 2), Cursor::new(b"one"), || Ok(()))
+        .unwrap();
+    assert!(again.reused_object);
+    assert_eq!(leftover_temp_files(dir.path()), 0);
+    let file = object_path(dir.path(), &first.version.content_hash);
+    fs::remove_file(&file).unwrap();
+    let restored = store
+        .preserve(&uri, &metadata(3, 3), Cursor::new(b"one"), || Ok(()))
+        .unwrap();
+    assert!(!restored.reused_object);
+    assert_eq!(fs::read(&file).unwrap(), b"one");
+    assert_eq!(
+        store
+            .read_version(&uri, &first.version.id, || Ok(()))
+            .unwrap(),
+        b"one"
+    );
+}
+
+/// MP-10C: sources above the in-memory spool bound spill to a temporary file
+/// and publish byte-identical evidence.
+#[test]
+fn large_sources_spill_to_disk_and_round_trip() {
+    let (dir, state, uri) = fixture();
+    let store = DocumentObjectStore::open(state).unwrap();
+    let bytes: Vec<u8> = (0..(3 * 1024 * 1024 + 17))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let receipt = store
+        .preserve(
+            &uri,
+            &metadata(bytes.len() as u64, 1),
+            Cursor::new(bytes.clone()),
+            || Ok(()),
+        )
+        .unwrap();
+    assert!(!receipt.reused_object);
+    assert_eq!(
+        store
+            .read_version(&uri, &receipt.version.id, || Ok(()))
+            .unwrap(),
+        bytes
+    );
+    let reused = store
+        .preserve(
+            &uri,
+            &metadata(bytes.len() as u64, 2),
+            Cursor::new(bytes.clone()),
+            || Ok(()),
+        )
+        .unwrap();
+    assert!(reused.reused_object);
+    assert_eq!(leftover_temp_files(dir.path()), 0);
+}

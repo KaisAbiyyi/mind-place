@@ -253,6 +253,9 @@ impl DocumentScanner {
         };
         let mut next = BTreeSet::new();
         let mut total_bytes = 0u64;
+        // One read-only authority connection for this rescan only. Each check
+        // is still a fresh autocommit statement; see `DocumentReadScope`.
+        let scope = self.state.document_read_scope()?;
         for segments in discovered {
             unlock_guard()?;
             let path = VirtualDocumentPath::from_segments(root_id, &segments)?;
@@ -287,7 +290,7 @@ impl DocumentScanner {
                     .unwrap_or(0),
                 changed_ns: 0, // NTFS change-time requires separate native qualification.
             };
-            let source = self.state.clone();
+            let scope = &scope;
             let root_id = root_id.to_owned();
             let probe = file.try_clone()?;
             let original_modified = attributes.modified().ok();
@@ -295,7 +298,7 @@ impl DocumentScanner {
             let original_size = metadata.byte_length;
             let mut check = || {
                 unlock_guard()?;
-                source
+                scope
                     .authorized_binding(&root_id)
                     .map_err(|_| StateError::DocumentDenied)?;
                 if crate::ntfs::root_identity(root_path)? != expected {
@@ -310,9 +313,9 @@ impl DocumentScanner {
                 }
                 Ok(())
             };
-            let receipt = self
-                .objects
-                .preserve(&uri, &metadata, &mut file, &mut check)?;
+            let receipt =
+                self.objects
+                    .preserve_in(Some(scope), &uri, &metadata, &mut file, &mut check)?;
             if receipt.new_version {
                 report.new_versions += 1;
             } else {
@@ -322,7 +325,7 @@ impl DocumentScanner {
         }
         unlock_guard()?;
         if crate::ntfs::root_identity(root_path)? != expected
-            || self.state.authorized_binding(root_id).ok() != Some(expected)
+            || scope.authorized_binding(root_id).ok() != Some(expected)
         {
             self.known.remove(root_id);
             return Err(StateError::DocumentDenied);

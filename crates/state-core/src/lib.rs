@@ -77,7 +77,9 @@ pub use document_objects::{
     DocumentMetadata, DocumentObjectStore, DocumentPreserveReceipt, DocumentVersion,
     MAX_DOCUMENT_OBJECT_BYTES,
 };
-pub use document_roots::{DocumentRoot, VirtualDocumentPath, VIRTUAL_ROOT_PREFIX};
+pub use document_roots::{
+    DocumentReadScope, DocumentRoot, VirtualDocumentPath, VIRTUAL_ROOT_PREFIX,
+};
 pub use document_scanner::{DocumentScanner, ScanPolicy, ScanReport, WatchEvent};
 pub use identity::{canonical_source_id, SourceDescriptor, SourceKey};
 pub use memory::{ClaimEvidence, ClaimRevision, ClaimState, ClaimTransition};

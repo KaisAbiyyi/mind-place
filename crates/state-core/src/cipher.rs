@@ -14,6 +14,11 @@ impl CipherKey {
     pub(crate) fn lease_epoch(&self) -> u64 {
         self.lease.epoch()
     }
+    /// Same live unlock-epoch check `unlock` performs on every fresh open.
+    /// A reused connection must call this before each statement.
+    pub(crate) fn validate_lease(&self) -> bool {
+        self.gate.validate_lease(self.lease).is_ok()
+    }
     pub fn new(raw: [u8; 32], gate: &SecurityGate, lease: UnlockLease) -> Arc<Self> {
         Arc::new(Self {
             material: Zeroizing::new(raw),

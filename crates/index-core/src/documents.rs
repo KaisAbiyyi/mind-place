@@ -407,6 +407,9 @@ impl DocumentIndex {
             .current_uris(root_id, || lease(check))?
             .ok_or(IndexError::InvalidEvidence)?;
         let objects = self.objects(state)?;
+        // Read-only authority checks of this refresh reuse one connection that
+        // lives only until this function returns (dropped on any error).
+        let scope = state.document_read_scope()?;
         let mut db = self.connection()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM document_fts WHERE root_id=?1", [root_id])?;
@@ -437,7 +440,7 @@ impl DocumentIndex {
                 report.skip_breakdown.unsupported_extension += 1;
                 continue;
             };
-            let Some(head) = objects.current_version(&uri, || lease(check))? else {
+            let Some(head) = objects.current_version_in(&scope, &uri, || lease(check))? else {
                 return Err(IndexError::InvalidEvidence);
             };
             if head.byte_length > limits.max_input_bytes as u64 {
@@ -445,11 +448,16 @@ impl DocumentIndex {
                 report.skip_breakdown.oversized_input += 1;
                 continue;
             }
-            let bytes = objects.read_version(&uri, &head.id, || lease(check))?;
             // A source can mutate after the scan; a version alone never proves
-            // the indexed bytes are still the live approved file.
-            let live = state.read_document_bytes(&uri, limits.max_input_bytes)?;
-            if Sha256::digest(&live).as_slice() != Sha256::digest(&bytes).as_slice() {
+            // the indexed bytes are still the live approved file. The live
+            // bytes must hash to the head's content hash, which the rescan above
+            // published only after verifying (or re-verifying) the immutable
+            // object. Equal SHA-256 means the extracted bytes are the evidence
+            // bytes, so the object is not read a second time here.
+            let bytes = scope.read_document_bytes(&uri, limits.max_input_bytes)?;
+            if bytes.len() as u64 != head.byte_length
+                || format!("{:x}", Sha256::digest(&bytes)) != head.content_hash
+            {
                 return Err(IndexError::InvalidEvidence);
             }
             let extracted = extract_with_check(format, &bytes, limits, || {
@@ -457,7 +465,7 @@ impl DocumentIndex {
                 let hook_allowed = test_hooks::on_extract_auth_poll(&uri);
                 #[cfg(not(test))]
                 let hook_allowed = true;
-                hook_allowed && check().is_ok() && state.require_approved_document_uri(&uri).is_ok()
+                hook_allowed && check().is_ok() && scope.require_approved_document_uri(&uri).is_ok()
             });
             let extracted = match extracted {
                 Ok(value) => value,
@@ -473,7 +481,7 @@ impl DocumentIndex {
                 }
             };
             if objects
-                .current_version(&uri, || lease(check))?
+                .current_version_in(&scope, &uri, || lease(check))?
                 .map(|v| v.id)
                 != Some(head.id.clone())
             {
@@ -1416,5 +1424,54 @@ mod tests {
                 .unwrap()
                 .is_empty());
         }
+    }
+
+    /// MP-10C: dropping the second object read in `refresh_root` must not hide
+    /// a corrupted immutable object: the rescan re-verifies an existing object
+    /// before it can be reused, so the refresh fails and the blob is untouched.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refresh_root_rejects_corrupted_existing_object() {
+        let (dir, state, index, root_id) = approved_fixture();
+        index.refresh_root(&state, &root_id, || Ok(())).unwrap();
+        let hash = format!("{:x}", Sha256::digest(b"safefixture uniquephrase text"));
+        let object = dir
+            .path()
+            .join("authority/document-objects/v1/sha256")
+            .join(&hash[..2])
+            .join(&hash);
+        std::fs::write(&object, b"tampered evidence bytes!!!!!!").unwrap();
+        assert!(index.refresh_root(&state, &root_id, || Ok(())).is_err());
+        assert_eq!(
+            std::fs::read(&object).unwrap(),
+            b"tampered evidence bytes!!!!!!"
+        );
+    }
+
+    /// MP-10C: multi-entry directory enumeration must return every entry when
+    /// one directory needs several bounded 64 KiB buffer fills.
+    #[cfg(windows)]
+    #[test]
+    fn windows_refresh_root_enumerates_directories_larger_than_one_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateStore::open(dir.path().join("authority/state.sqlite3")).unwrap();
+        let folder = dir.path().join("approved");
+        std::fs::create_dir_all(&folder).unwrap();
+        let long = "n".repeat(200);
+        // ~3 x (64 + 2 x 210) bytes per record: needs several buffer fills.
+        for i in 0..400 {
+            std::fs::write(
+                folder.join(format!("{long}-{i:04}.md")),
+                format!("entry {i}"),
+            )
+            .unwrap();
+            std::fs::write(folder.join(format!("{long}-{i:04}.bin")), b"x").unwrap();
+        }
+        let root = state.register_document_root(&folder).unwrap();
+        state.approve_document_root(&root.id).unwrap();
+        let index = DocumentIndex::open(dir.path().join("document-index.sqlite3")).unwrap();
+        let report = index.refresh_root(&state, &root.id, || Ok(())).unwrap();
+        assert_eq!(report.scanned_files, 400);
+        assert_eq!(report.indexed_files, 400);
     }
 }
