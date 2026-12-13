@@ -529,6 +529,7 @@ fn p5_removing_a_package_member_discards_it_and_withholds_affected_ops_across_pu
 
     // Owner review sees removed flag + withheld count yet still allows publish for a package.
     let review = f.store.review_staged_generation(gen_id).unwrap();
+    assert!(review.is_package);
     assert!(review.topic_is_new);
     assert!(!review.package_members.is_empty());
     assert!(review.can_publish);
@@ -1136,6 +1137,7 @@ fn review_finding_1_no_op_and_duplicate_packages_refused_and_empty_client_draft_
         .store
         .review_staged_generation("gen:v1:empty-client-draft")
         .unwrap();
+    assert!(!detail.is_package);
     assert!(!detail.can_publish);
     f.store
         .reject_generation("gen:v1:empty-client-draft")
@@ -1259,4 +1261,96 @@ fn wp05a_part_b_staged_package_conversations_hides_redacted_source() {
     let after = store.staged_package_conversations(gen_id).unwrap();
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].source_id, s1);
+}
+
+#[cfg(feature = "sqlcipher-preview")]
+#[test]
+fn wp05a_part_b_existing_topic_package_keeps_is_package_true_when_all_chats_forgotten() {
+    use mind_place_security::SecurityGate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate = SecurityGate::open(dir.path().join("security.json")).unwrap();
+    gate.initialize(b"synthetic wp05a existing topic forget all")
+        .unwrap();
+    let lease = gate.require_unlocked().unwrap();
+    let store =
+        StateStore::open_encrypted(dir.path().join("state.sqlite3"), [0x77u8; 32], &gate, lease)
+            .unwrap();
+    store
+        .create_topic(&NewTopic {
+            id: EXISTING_TOPIC,
+            slug: "existing",
+            name: "Existing",
+            parent_topic_id: None,
+            is_project: false,
+            work_status: None,
+            description: None,
+        })
+        .unwrap();
+    let s1 = seed_source(&store, "conv-only-proposed");
+    let client_hash = hash_of("local-pkg-writer-existing");
+    store
+        .issue_client(CLIENT, "Local Writer", &client_hash, &[Cap::Read])
+        .unwrap();
+    let admin_hash = hash_of("owner-admin-existing");
+    store
+        .issue_client("client:v1:admin", "Admin", &admin_hash, &[Cap::Admin])
+        .unwrap();
+    let revision = store
+        .authorize_client_curation(&client_hash, true)
+        .unwrap()
+        .unwrap()
+        .policy_revision;
+    let gen_id = "gen:v1:pkg-existing-forgotten";
+    let run_id = "run:v1:pkg-existing-forgotten";
+    store
+        .stage_topic_package(&StageTopicPackage {
+            fence: CurationWriteFence {
+                client_id: CLIENT,
+                policy_revision: revision,
+                topic_id: EXISTING_TOPIC,
+                local_principal: true,
+            },
+            generation_id: gen_id,
+            run_id,
+            target: TopicPackageTarget::Existing {
+                topic_id: EXISTING_TOPIC,
+            },
+            source_ids: std::slice::from_ref(&s1),
+            profile: CurationProfile::Brief,
+            model_id: "worker",
+            plan_json: "{}",
+        })
+        .unwrap();
+    let digest = store.staged_run_snapshot(CLIENT, run_id).unwrap().digest;
+    store
+        .stage_curation_run_ops(&CurationRunStage {
+            fence: CurationWriteFence {
+                client_id: CLIENT,
+                policy_revision: revision,
+                topic_id: EXISTING_TOPIC,
+                local_principal: true,
+            },
+            run_id,
+            profile: CurationProfile::Brief,
+            model_id: "worker",
+            expected_prior_digest: &digest,
+            ops_by_shard: &[(
+                "shard:1".to_owned(),
+                vec![upsert("existing/entity/gone", "Gone", &s1)],
+            )],
+        })
+        .unwrap();
+
+    store
+        .redact_source(&admin_hash, &s1, "owner forgot sole proposed chat")
+        .unwrap();
+
+    let review = store.review_staged_generation(gen_id).unwrap();
+    assert!(review.is_package);
+    assert!(!review.topic_is_new);
+    assert!(review.package_members.is_empty());
+    assert_eq!(review.total, 1);
+    assert_eq!(review.withheld, 1);
+    assert!(review.can_publish);
 }

@@ -78,8 +78,8 @@ function asPackageChats(value: unknown): Map<string, StagedPackageChat> {
   return map;
 }
 
-function isPackageReview(data: StagedReview, members: readonly StagedPackageMember[]): boolean {
-  return data.topic_is_new === true || members.length > 0;
+function isPackageReview(data: StagedReview): boolean {
+  return data.is_package === true;
 }
 
 function isSlugConflictError(error: unknown): boolean {
@@ -106,8 +106,11 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
   let visibleMembers = PACKAGE_CHAT_PAGE_SIZE;
   let busy = false;
   let failed = false;
+  let chatsLoading = false;
+  let chatsFailed = false;
+  let refreshStale = false;
   let decisionError: "slug_conflict" | "generic" | null = null;
-  let memberError = false;
+  let memberError: "remove" | null = null;
   let loading = false;
   let loadToken = 0;
   const toast = createUi2Toast(doc);
@@ -119,12 +122,33 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
     toastTimer = setTimeout(() => toast.hide(), 2400);
   }
 
+  async function fetchPackageChats(generationId: string, token: number): Promise<void> {
+    try {
+      const resolved = await invoke<unknown>("resolve_staged_package_chats", { generationId });
+      if (!alive || token !== loadToken) return;
+      if (!Array.isArray(resolved)) {
+        packageChats = new Map();
+        chatsFailed = true;
+      } else {
+        packageChats = asPackageChats(resolved);
+        chatsFailed = false;
+      }
+    } catch {
+      if (!alive || token !== loadToken) return;
+      packageChats = new Map();
+      chatsFailed = true;
+    }
+  }
+
   async function load(generationId: string): Promise<void> {
     const token = ++loadToken;
     loading = true;
     failed = false;
+    chatsLoading = false;
+    chatsFailed = false;
+    refreshStale = false;
     decisionError = null;
-    memberError = false;
+    memberError = null;
     review = null;
     packageChats = new Map();
     visibleMembers = PACKAGE_CHAT_PAGE_SIZE;
@@ -136,18 +160,12 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
       if (parsed === null) {
         failed = true;
       } else {
-        const members = asPackageMembers(parsed);
-        if (members.length > 0) {
-          try {
-            const resolved = await invoke<unknown>("resolve_staged_package_chats", { generationId });
-            if (!alive || token !== loadToken) return;
-            packageChats = asPackageChats(resolved);
-          } catch {
-            if (!alive || token !== loadToken) return;
-            packageChats = new Map();
-          }
-        }
         review = parsed;
+        const members = asPackageMembers(parsed);
+        if (isPackageReview(parsed) && members.length > 0) {
+          await fetchPackageChats(generationId, token);
+          if (!alive || token !== loadToken) return;
+        }
       }
     } catch {
       if (!alive || token !== loadToken) return;
@@ -157,33 +175,94 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
     render();
   }
 
-  async function removeMember(sourceId: string): Promise<void> {
-    if (!review || busy) return;
+  async function retryPackageChats(): Promise<void> {
+    if (!review || busy || chatsLoading) return;
     const generationId = review.generation_id;
+    const token = loadToken;
+    chatsLoading = true;
+    chatsFailed = false;
+    render();
+    await fetchPackageChats(generationId, token);
+    if (!alive || token !== loadToken) return;
+    chatsLoading = false;
+    render();
+    root.querySelector<HTMLElement>('[data-ui2-control="review-chats-heading"]')?.focus();
+  }
+
+  function markMemberRemovedLocally(sourceId: string): void {
+    if (!review || !Array.isArray(review.package_members)) return;
+    review = {
+      ...review,
+      package_members: review.package_members.map((member) =>
+        member.source_id === sourceId ? { ...member, removed: true } : member,
+      ),
+    };
+  }
+
+  async function refreshReview(generationId: string, token: number): Promise<boolean> {
+    try {
+      const refreshed = await invoke<unknown>("review_staged_generation", { generationId });
+      if (!alive || token !== loadToken) return false;
+      if (!isReview(refreshed)) return false;
+      review = refreshed;
+      if (asPackageMembers(refreshed).length === 0) {
+        chatsFailed = false;
+        packageChats = new Map();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function removeMember(sourceId: string): Promise<void> {
+    if (!review || busy || refreshStale) return;
+    const generationId = review.generation_id;
+    const token = loadToken;
     busy = true;
-    memberError = false;
+    memberError = null;
     decisionError = null;
     render();
     try {
       await invoke("remove_package_member", { generationId, sourceId });
-      if (!alive) return;
-      const refreshed = await invoke<unknown>("review_staged_generation", { generationId });
-      if (!alive) return;
-      if (isReview(refreshed)) {
-        review = refreshed;
-      } else {
-        memberError = true;
-      }
+    } catch {
+      if (!alive || token !== loadToken) return;
       busy = false;
+      memberError = "remove";
       render();
       root.querySelector<HTMLElement>('[data-ui2-control="review-chats-heading"]')?.focus();
-      if (!memberError) say(i18n.t("constellation.review.memberRemovedToast"));
-    } catch {
-      if (!alive) return;
-      busy = false;
-      memberError = true;
-      render();
+      return;
     }
+    if (!alive || token !== loadToken) return;
+    markMemberRemovedLocally(sourceId);
+    const refreshed = await refreshReview(generationId, token);
+    if (!alive || token !== loadToken) return;
+    busy = false;
+    if (refreshed) {
+      refreshStale = false;
+      render();
+      root.querySelector<HTMLElement>('[data-ui2-control="review-chats-heading"]')?.focus();
+      say(i18n.t("constellation.review.memberRemovedToast"));
+    } else {
+      refreshStale = true;
+      render();
+      root.querySelector<HTMLElement>('[data-ui2-control="review-chats-heading"]')?.focus();
+    }
+  }
+
+  async function retryRefresh(): Promise<void> {
+    if (!review || busy) return;
+    const generationId = review.generation_id;
+    const token = loadToken;
+    busy = true;
+    decisionError = null;
+    render();
+    const refreshed = await refreshReview(generationId, token);
+    if (!alive || token !== loadToken) return;
+    busy = false;
+    refreshStale = !refreshed;
+    render();
+    root.querySelector<HTMLElement>('[data-ui2-control="review-chats-heading"]')?.focus();
   }
 
   function itemRow(item: ReviewItem): HTMLElement {
@@ -231,7 +310,7 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
       cancelLabel: i18n.t("action.cancel"),
       onConfirm: () => void removeMember(member.source_id),
     });
-    remove.trigger.disabled = busy;
+    remove.trigger.disabled = busy || refreshStale;
     const row = createUi2ListRow(doc, {
       title,
       ...(meta ? { meta } : {}),
@@ -243,16 +322,18 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
 
   async function decide(kind: "publish" | "reject"): Promise<void> {
     if (!review || busy) return;
-    const isPkg = isPackageReview(review, asPackageMembers(review));
+    const isPkg = isPackageReview(review);
+    if (kind === "publish" && (!review.can_publish || (isPkg && (chatsLoading || chatsFailed || refreshStale)))) return;
+    const token = loadToken;
     busy = true;
     decisionError = null;
-    memberError = false;
+    memberError = null;
     render();
     try {
       await invoke(kind === "publish" ? "publish_staged_generation" : "reject_staged_generation", {
         generationId: review.generation_id,
       });
-      if (!alive) return;
+      if (!alive || token !== loadToken) return;
       busy = false;
       say(
         i18n.t(
@@ -265,7 +346,7 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
       );
       deps.onDone(kind === "publish");
     } catch (error) {
-      if (!alive) return;
+      if (!alive || token !== loadToken) return;
       busy = false;
       decisionError = kind === "publish" && isSlugConflictError(error) ? "slug_conflict" : "generic";
       render();
@@ -351,7 +432,7 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
 
     const data = review;
     const members = asPackageMembers(data);
-    const isPkg = isPackageReview(data, members);
+    const isPkg = isPackageReview(data);
     const stagedBy = data.staged_by_display_name?.trim() || null;
 
     if (isPkg || stagedBy || typeof data.topic_is_new === "boolean") {
@@ -412,7 +493,7 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
         chatsHeading.tabIndex = -1;
         chatsHeading.dataset.ui2Control = "review-chats-heading";
       }
-      if (memberError) {
+      if (memberError === "remove") {
         chatsCard.body.append(
           createUi2Banner(doc, {
             tone: "danger",
@@ -420,12 +501,36 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
             message: i18n.t("constellation.review.memberRemoveError"),
           }),
         );
+      } else if (refreshStale) {
+        const staleBanner = createUi2Banner(doc, {
+          tone: "warn",
+          title: i18n.t("constellation.review.memberRefreshErrorTitle"),
+          message: i18n.t("constellation.review.memberRefreshErrorBody"),
+          actionLabel: i18n.t("action.retry"),
+          onAction: () => void retryRefresh(),
+        });
+        const retryBtn = staleBanner.querySelector<HTMLButtonElement>("button");
+        if (retryBtn) retryBtn.disabled = busy;
+        chatsCard.body.append(staleBanner);
       }
       if (members.length === 0) {
         const empty = doc.createElement("p");
         empty.className = "ui2-field-hint";
         empty.textContent = i18n.t("constellation.review.packageChatsEmpty");
         chatsCard.body.append(empty);
+      } else if (chatsLoading) {
+        chatsCard.body.append(createUi2LoadingSkeleton(doc, i18n.t("state.loading"), i18n));
+      } else if (chatsFailed) {
+        const chatsErrorBanner = createUi2Banner(doc, {
+          tone: "danger",
+          title: i18n.t("constellation.review.packageChatsErrorTitle"),
+          message: i18n.t("constellation.review.packageChatsErrorBody"),
+          actionLabel: i18n.t("action.retry"),
+          onAction: () => void retryPackageChats(),
+        });
+        const retryBtn = chatsErrorBanner.querySelector<HTMLButtonElement>("button");
+        if (retryBtn) retryBtn.disabled = busy || chatsLoading;
+        chatsCard.body.append(chatsErrorBanner);
       } else {
         chatsCard.body.append(createUi2ListCard(doc, members.slice(0, visibleMembers).map(memberRow)));
         if (members.length > visibleMembers) {
@@ -557,7 +662,7 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
       createUi2Button(doc, {
         label: i18n.t(isPkg ? "constellation.review.publish" : "constellation.review.accept"),
         variant: "primary",
-        disabled: busy || !data.can_publish,
+        disabled: busy || !data.can_publish || (isPkg && (chatsLoading || chatsFailed || refreshStale)),
         onClick: () => void decide("publish"),
       }),
     );

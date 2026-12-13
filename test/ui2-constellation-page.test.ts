@@ -76,6 +76,7 @@ function reviewFixture(overrides: Partial<StagedReview> = {}): StagedReview {
       { item_ref: "shard-00:3", change: "linked", kind: null, title: "Port to Rust", summary: null, rel: "about", other_title: "Bill of materials", evidence_count: 1, confidence: 0.8, reasons: [] },
     ],
     can_publish: true,
+    is_package: false,
     ...overrides,
   };
 }
@@ -83,8 +84,8 @@ function reviewFixture(overrides: Partial<StagedReview> = {}): StagedReview {
 interface RigOptions {
   graph?: unknown | ((args: Record<string, unknown>) => unknown | Promise<unknown>);
   staged?: StagedSummary[] | "fail";
-  review?: StagedReview | ((args: Record<string, unknown>) => StagedReview | Promise<StagedReview>);
-  packageChats?: unknown;
+  review?: StagedReview | ((args: Record<string, unknown>) => unknown | Promise<unknown>);
+  packageChats?: unknown | ((args: Record<string, unknown>) => unknown | Promise<unknown>);
   removeMember?: (args: Record<string, unknown>) => unknown | Promise<unknown>;
   failNode?: boolean;
   goneNode?: boolean;
@@ -117,9 +118,13 @@ function rig(options: RigOptions = {}) {
         return (options.staged ?? []) as T;
       case "review_staged_generation":
         return (typeof options.review === "function" ? await options.review(args) : (options.review ?? reviewFixture())) as T;
-      case "resolve_staged_package_chats":
-        if (options.packageChats instanceof Error) throw options.packageChats;
-        return (options.packageChats ?? []) as T;
+      case "resolve_staged_package_chats": {
+        const chats = typeof options.packageChats === "function"
+          ? await (options.packageChats as (a: Record<string, unknown>) => unknown)(args)
+          : options.packageChats;
+        if (chats instanceof Error) throw chats;
+        return (chats ?? []) as T;
+      }
       case "remove_package_member":
         if (options.removeMember) return (await options.removeMember(args)) as T;
         return { withheld_ops: 0 } as T;
@@ -605,6 +610,7 @@ test("MP-R1-WP05A Part B: new-topic draft package shows app, time, topic badge, 
         can_publish: true,
         staged_by_display_name: "Claude Code",
         topic_is_new: true,
+        is_package: true,
         package_members: [
           { source_id: SRC_A, removed: false },
           { source_id: SRC_B, removed: removedB },
@@ -666,8 +672,9 @@ test("MP-R1-WP05A Part B: new-topic draft package shows app, time, topic badge, 
   assert.doesNotMatch(r.doc.body.innerHTML, /src:v1:|gen:pkg-tax|tax-2026/);
 });
 
-test("MP-R1-WP05A Part B: missing chat titles fall back to Untitled chat and never expose source_id", async () => {
+test("MP-R1-WP05A Part B: single unresolvable chat falls back to Untitled chat without blocking Publish or exposing source_id", async () => {
   const SRC_A = `src:v1:${"3".repeat(64)}`;
+  const SRC_B = `src:v1:${"9".repeat(64)}`;
   const r = rig({
     staged: [
       { generation_id: "gen:pkg-fallback", topic_slug: "notes", topic_name: "Notes", asserted_by: "model", created_at_ms: 1_796_200_000_000, item_count: 1, staged_by_display_name: "Antigravity", topic_is_new: true },
@@ -683,15 +690,27 @@ test("MP-R1-WP05A Part B: missing chat titles fall back to Untitled chat and nev
       can_publish: true,
       staged_by_display_name: "Antigravity",
       topic_is_new: true,
-      package_members: [{ source_id: SRC_A, removed: false }],
+      is_package: true,
+      package_members: [
+        { source_id: SRC_A, removed: false },
+        { source_id: SRC_B, removed: false },
+      ],
     }),
-    packageChats: new Error("MP_PRIVACY_REQUIRES_VAULT"),
+    packageChats: [
+      { source_id: SRC_B, provider: "chatgpt", title: "Resolved planning chat", captured_at: "2026-12-04T09:00:00Z" },
+    ],
   });
   await r.settle();
   r.button("Review")!.click();
   await r.settle();
-  assert.match(r.page.element.textContent ?? "", /Untitled chat/);
-  assert.doesNotMatch(r.doc.body.innerHTML, /src:v1:/, "never leaks source_id when title lookup fails");
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /Untitled chat/);
+  assert.match(text, /Resolved planning chat/);
+  assert.equal(r.button("Publish package")!.disabled, false, "single unresolvable chat does not block Publish");
+  assert.doesNotMatch(r.doc.body.innerHTML, /src:v1:/, "never leaks source_id when one chat title is missing");
+
+  r.i18n.setLocale("id");
+  assert.match(r.page.element.textContent ?? "", /Obrolan tanpa judul/);
 });
 
 test("MP-R1-WP05A Part B: zero-summary package is readable, omits empty stat grid, and can be discarded", async () => {
@@ -713,6 +732,7 @@ test("MP-R1-WP05A Part B: zero-summary package is readable, omits empty stat gri
       can_publish: true,
       staged_by_display_name: "Claude Code",
       topic_is_new: true,
+      is_package: true,
       package_members: [{ source_id: SRC_A, removed: false }],
     }),
     packageChats: [
@@ -753,6 +773,7 @@ test("MP-R1-WP05A Part B: existing-topic package clarifies list is only chats ad
       can_publish: true,
       staged_by_display_name: "Claude Code",
       topic_is_new: false,
+      is_package: true,
       package_members: [{ source_id: SRC_A, removed: false }],
     }),
     packageChats: [
@@ -792,6 +813,7 @@ test("MP-R1-WP05A Part B: topic name clash (MP_TOPIC_SLUG_CONFLICT) shows plain 
       can_publish: true,
       staged_by_display_name: "Claude Code",
       topic_is_new: true,
+      is_package: true,
       package_members: [{ source_id: SRC_A, removed: false }],
     }),
     packageChats: [
@@ -811,4 +833,262 @@ test("MP-R1-WP05A Part B: topic name clash (MP_TOPIC_SLUG_CONFLICT) shows plain 
 
   r.i18n.setLocale("id");
   assert.match(r.page.element.textContent ?? "", /Topik dengan nama ini sudah ada/);
+});
+
+test("MP-R1-WP05A Part B (finding 1): existing-topic package whose chats were all forgotten stays a package review", async () => {
+  const r = rig({
+    staged: [
+      { generation_id: "gen:pkg-all-forgotten", topic_slug: "sibambo", topic_name: "Sibambo", asserted_by: "model", created_at_ms: 1_796_200_000_000, item_count: 1, staged_by_display_name: "Claude Code", topic_is_new: false },
+    ],
+    review: reviewFixture({
+      generation_id: "gen:pkg-all-forgotten",
+      topic_slug: "sibambo",
+      topic_name: "Sibambo",
+      total: 1,
+      counts: { new: 0, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+      exception_total: 0,
+      withheld: 1,
+      exceptions: [],
+      sample: [],
+      can_publish: true,
+      staged_by_display_name: "Claude Code",
+      topic_is_new: false,
+      is_package: true,
+      package_members: [],
+    }),
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /Existing topic/);
+  assert.match(text, /Chats added by this package/);
+  assert.match(text, /No chats are left in this package\./);
+  assert.match(text, /1 summary will be withheld/);
+  assert.doesNotMatch(text, /Some items are hidden|cannot be accepted|Accept these changes/);
+  assert.ok(r.button("Publish package"));
+  assert.equal(r.button("Publish package")!.disabled, false);
+  assert.equal(
+    r.calls.some((c) => c.command === "resolve_staged_package_chats"),
+    false,
+    "no title lookup when all members were forgotten",
+  );
+
+  r.i18n.setLocale("id");
+  const idText = r.page.element.textContent ?? "";
+  assert.match(idText, /Topik yang sudah ada/);
+  assert.match(idText, /Obrolan yang ditambahkan paket ini/);
+  assert.match(idText, /Tidak ada obrolan tersisa di paket ini\./);
+  assert.match(idText, /1 ringkasan tidak akan diterbitkan/);
+  assert.doesNotMatch(idText, /Sebagian item disembunyikan|tidak bisa diterima|Terima perubahan ini/);
+  assert.ok(r.button("Terbitkan paket"));
+});
+
+test("MP-R1-WP05A Part B (finding 2): failed resolve_staged_package_chats shows error with retry and disables Publish until titles load", async () => {
+  const SRC_A = `src:v1:${"7".repeat(64)}`;
+  const SRC_B = `src:v1:${"8".repeat(64)}`;
+  let attempt = 0;
+  const r = rig({
+    staged: [
+      { generation_id: "gen:pkg-chat-err", topic_slug: "tax-2026", topic_name: "Tax 2026", asserted_by: "model", created_at_ms: 1_796_200_000_000, item_count: 2, staged_by_display_name: "Claude Code", topic_is_new: true },
+    ],
+    review: reviewFixture({
+      generation_id: "gen:pkg-chat-err",
+      topic_slug: "tax-2026",
+      topic_name: "Tax 2026",
+      total: 2,
+      counts: { new: 2, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+      exceptions: [],
+      sample: [],
+      can_publish: true,
+      staged_by_display_name: "Claude Code",
+      topic_is_new: true,
+      is_package: true,
+      package_members: [
+        { source_id: SRC_A, removed: false },
+        { source_id: SRC_B, removed: false },
+      ],
+    }),
+    packageChats: () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("MP_PRIVACY_REQUIRES_VAULT");
+      if (attempt === 2) return { not: "an array" };
+      return [
+        { source_id: SRC_A, provider: "chatgpt", title: "Annual tax deductions checklist", captured_at: "2026-12-01T10:00:00Z" },
+      ];
+    },
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /Could not load chat titles/);
+  assert.doesNotMatch(text, /Untitled chat/, "does not silently render Untitled chat rows when title lookup fails");
+  assert.doesNotMatch(r.doc.body.innerHTML, /src:v1:|MP_PRIVACY_REQUIRES_VAULT/);
+  assert.equal(r.button("Publish package")!.disabled, true, "Publish is disabled while chat titles failed to load");
+  assert.equal(r.button("Discard")!.disabled, false, "Discard stays available");
+  assert.ok(r.button("Retry"));
+
+  // Verify Indonesian error copy before retrying.
+  r.i18n.setLocale("id");
+  assert.match(r.page.element.textContent ?? "", /Judul obrolan tidak bisa dimuat/);
+  assert.equal(r.button("Terbitkan paket")!.disabled, true);
+  assert.ok(r.button("Coba lagi"));
+  r.i18n.setLocale("en");
+
+  // Second attempt returns malformed non-array -> stays in error state with Publish disabled.
+  r.button("Retry")!.click();
+  await r.settle();
+  assert.match(r.page.element.textContent ?? "", /Could not load chat titles/);
+  assert.equal(r.button("Publish package")!.disabled, true);
+
+  // Third attempt succeeds with one resolved chat and one genuinely missing chat -> Publish unlocks.
+  r.button("Retry")!.click();
+  await r.settle();
+  const after = r.page.element.textContent ?? "";
+  assert.doesNotMatch(after, /Could not load chat titles/);
+  assert.match(after, /Annual tax deductions checklist/);
+  assert.match(after, /Untitled chat/);
+  assert.equal(r.button("Publish package")!.disabled, false, "Publish unlocks once titles load");
+  assert.notEqual(r.doc.activeElement, r.doc.body, "focus returns to chats heading after retry");
+  assert.equal(r.calls.filter((c) => c.command === "resolve_staged_package_chats").length, 3);
+});
+
+test("MP-R1-WP05A Part B (finding 3): refresh failure after member removal reports stale state, disables Publish, and reloads on Retry", async () => {
+  const SRC_A = `src:v1:${"a".repeat(64)}`;
+  const SRC_B = `src:v1:${"b".repeat(64)}`;
+  let reviewCalls = 0;
+  let removedB = false;
+  const makeReview = () =>
+    reviewFixture({
+      generation_id: "gen:pkg-refresh-err",
+      topic_slug: "tax-2026",
+      topic_name: "Tax 2026",
+      total: 4,
+      counts: { new: removedB ? 2 : 4, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+      withheld: removedB ? 2 : 0,
+      exceptions: [],
+      sample: [],
+      can_publish: true,
+      staged_by_display_name: "Claude Code",
+      topic_is_new: true,
+      is_package: true,
+      package_members: [
+        { source_id: SRC_A, removed: false },
+        { source_id: SRC_B, removed: removedB },
+      ],
+    });
+  const r = rig({
+    staged: [
+      { generation_id: "gen:pkg-refresh-err", topic_slug: "tax-2026", topic_name: "Tax 2026", asserted_by: "model", created_at_ms: 1_796_200_000_000, item_count: 4, staged_by_display_name: "Claude Code", topic_is_new: true },
+    ],
+    review: () => {
+      reviewCalls += 1;
+      if (reviewCalls === 2) throw new Error("MP_STATE_BUSY");
+      if (reviewCalls === 3) return { broken: true };
+      return makeReview();
+    },
+    packageChats: [
+      { source_id: SRC_A, provider: "chatgpt", title: "Annual tax deductions checklist", captured_at: "2026-12-01T10:00:00Z" },
+      { source_id: SRC_B, provider: "claude", title: "Personal grocery receipts", captured_at: "2026-12-02T11:30:00Z" },
+    ],
+    removeMember: (args) => {
+      if (args.sourceId === SRC_B) removedB = true;
+      return { withheld_ops: 2 };
+    },
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+
+  // Remove second chat: removal commits, but the follow-up review_staged_generation fails.
+  const memberRows = [...r.page.element.querySelectorAll<HTMLElement>(".ui2-review-member")];
+  memberRows[1]!.querySelector<HTMLButtonElement>(".ui2-inline-confirm > button")!.click();
+  [...memberRows[1]!.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].at(-1)!.click();
+  await r.settle();
+
+  const staleText = r.page.element.textContent ?? "";
+  assert.match(staleText, /Chat removed, but the summary could not be updated/);
+  assert.doesNotMatch(staleText, /Nothing was changed/, "must not claim nothing was changed when removal committed");
+  assert.equal(r.button("Publish package")!.disabled, true, "Publish is disabled on stale data");
+  assert.equal(r.button("Discard")!.disabled, false, "Discard stays enabled");
+
+  const staleRows = [...r.page.element.querySelectorAll<HTMLElement>(".ui2-review-member")];
+  assert.match(staleRows[1]!.textContent ?? "", /Removed/, "removed chat is shown as Removed, not included");
+  assert.equal(staleRows[1]!.querySelector(".ui2-inline-confirm"), null, "removed chat no longer offers Remove");
+  assert.equal(
+    staleRows[0]!.querySelector<HTMLButtonElement>(".ui2-inline-confirm > button")!.disabled,
+    true,
+    "remaining Remove triggers are disabled while review summary is stale",
+  );
+
+  // Check Indonesian copy while stale.
+  r.i18n.setLocale("id");
+  const staleId = r.page.element.textContent ?? "";
+  assert.match(staleId, /Obrolan dikeluarkan, tetapi ringkasan belum bisa diperbarui/);
+  assert.doesNotMatch(staleId, /Tidak ada yang diubah/);
+  assert.equal(r.button("Terbitkan paket")!.disabled, true);
+  r.i18n.setLocale("en");
+
+  // Retry with malformed refresh response -> stays stale and does not call remove_package_member again.
+  r.button("Retry")!.click();
+  await r.settle();
+  assert.match(r.page.element.textContent ?? "", /Chat removed, but the summary could not be updated/);
+  assert.equal(r.button("Publish package")!.disabled, true);
+  assert.equal(r.calls.filter((c) => c.command === "remove_package_member").length, 1);
+
+  // Retry succeeds -> banner clears, updated withheld count renders, Publish unlocks.
+  r.button("Retry")!.click();
+  await r.settle();
+  const freshText = r.page.element.textContent ?? "";
+  assert.doesNotMatch(freshText, /Chat removed, but the summary could not be updated/);
+  assert.match(freshText, /2 summaries will be withheld/);
+  assert.equal(r.button("Publish package")!.disabled, false);
+  assert.equal(r.calls.filter((c) => c.command === "remove_package_member").length, 1);
+  assert.notEqual(r.doc.activeElement, r.doc.body);
+});
+
+test("MP-R1-WP05A Part B (finding 3): failed remove_package_member still reports Nothing was changed and keeps chat removable", async () => {
+  const SRC_A = `src:v1:${"c".repeat(64)}`;
+  const r = rig({
+    staged: [
+      { generation_id: "gen:pkg-rm-fail", topic_slug: "tax-2026", topic_name: "Tax 2026", asserted_by: "model", created_at_ms: 1_796_200_000_000, item_count: 1, staged_by_display_name: "Claude Code", topic_is_new: true },
+    ],
+    review: reviewFixture({
+      generation_id: "gen:pkg-rm-fail",
+      topic_slug: "tax-2026",
+      topic_name: "Tax 2026",
+      total: 1,
+      counts: { new: 1, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+      exceptions: [],
+      sample: [],
+      can_publish: true,
+      staged_by_display_name: "Claude Code",
+      topic_is_new: true,
+      is_package: true,
+      package_members: [{ source_id: SRC_A, removed: false }],
+    }),
+    packageChats: [
+      { source_id: SRC_A, provider: "chatgpt", title: "Annual tax deductions checklist", captured_at: "2026-12-01T10:00:00Z" },
+    ],
+    removeMember: () => {
+      throw new Error("MP_STATE_BUSY");
+    },
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+
+  const row = r.page.element.querySelector<HTMLElement>(".ui2-review-member")!;
+  row.querySelector<HTMLButtonElement>(".ui2-inline-confirm > button")!.click();
+  [...row.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].at(-1)!.click();
+  await r.settle();
+
+  const text = r.page.element.textContent ?? "";
+  assert.match(text, /Could not remove this chat\. Nothing was changed\. Try again\./);
+  assert.equal(r.button("Publish package")!.disabled, false);
+  const afterRow = r.page.element.querySelector<HTMLElement>(".ui2-review-member")!;
+  assert.ok(afterRow.querySelector(".ui2-inline-confirm > button"), "chat remains removable when removal itself failed");
 });

@@ -259,6 +259,7 @@ pub struct StagedGenerationReview {
     pub can_publish: bool,
     pub staged_by_display_name: Option<String>,
     pub topic_is_new: bool,
+    pub is_package: bool,
     pub package_members: Vec<StagedPackageMember>,
 }
 
@@ -1220,6 +1221,7 @@ impl StateStore {
             },
             staged_by_display_name,
             topic_is_new,
+            is_package,
             package_members,
         })
     }

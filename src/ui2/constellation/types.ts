@@ -160,6 +160,7 @@ export interface StagedReview {
   can_publish: boolean;
   staged_by_display_name?: string | null;
   topic_is_new?: boolean;
+  is_package?: boolean;
   package_members?: StagedPackageMember[];
 }
 

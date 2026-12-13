@@ -67,6 +67,10 @@ const PAGE_HTML = `<!DOCTYPE html>
     const isExisting = variant === "existing";
     const isZero = variant === "zero";
     const isConflict = variant === "conflict";
+    const isAllForgotten = variant === "all-forgotten";
+    const isChatsError = variant === "chats-error";
+    const isRefreshError = variant === "refresh-error";
+    let reviewCallCount = 0;
 
     const packageChats = [
       { source_id: SRC_1, provider: "chatgpt", title: "Annual tax deductions checklist", captured_at: "2026-12-01T10:00:00Z" },
@@ -75,6 +79,28 @@ const PAGE_HTML = `<!DOCTYPE html>
     ];
 
     function buildReview() {
+      if (isAllForgotten) {
+        return {
+          generation_id: "gen:pkg-all-forgotten",
+          topic_slug: "sibambo",
+          topic_name: "Sibambo",
+          asserted_by: "model",
+          created_at_ms: 1796650800000,
+          total: 1,
+          counts: { new: 0, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+          conflict_count: 0,
+          exception_total: 0,
+          withheld: 1,
+          exceptions: [],
+          exceptions_truncated: false,
+          sample: [],
+          can_publish: true,
+          staged_by_display_name: "Claude Code",
+          topic_is_new: false,
+          is_package: true,
+          package_members: [],
+        };
+      }
       if (isZero) {
         return {
           generation_id: "gen:pkg-zero",
@@ -93,6 +119,7 @@ const PAGE_HTML = `<!DOCTYPE html>
           can_publish: true,
           staged_by_display_name: "Claude Code",
           topic_is_new: true,
+          is_package: true,
           package_members: [
             { source_id: SRC_1, removed: false },
             { source_id: SRC_3, removed: false },
@@ -121,6 +148,7 @@ const PAGE_HTML = `<!DOCTYPE html>
         can_publish: true,
         staged_by_display_name: "Claude Code",
         topic_is_new: !isExisting,
+        is_package: true,
         package_members: [
           { source_id: SRC_1, removed: false },
           { source_id: SRC_2, removed: removedSecond },
@@ -151,18 +179,25 @@ const PAGE_HTML = `<!DOCTYPE html>
           };
         case "list_staged_generations":
           return [{
-            generation_id: isZero ? "gen:pkg-zero" : "gen:pkg-demo",
-            topic_slug: isExisting ? "sibambo" : "tax-2026",
-            topic_name: isZero ? "Garden plan" : (isExisting ? "Sibambo" : "Tax 2026"),
+            generation_id: isAllForgotten ? "gen:pkg-all-forgotten" : (isZero ? "gen:pkg-zero" : "gen:pkg-demo"),
+            topic_slug: (isExisting || isAllForgotten) ? "sibambo" : "tax-2026",
+            topic_name: isZero ? "Garden plan" : ((isExisting || isAllForgotten) ? "Sibambo" : "Tax 2026"),
             asserted_by: "model",
             created_at_ms: 1796650800000,
-            item_count: isZero ? 0 : 6,
+            item_count: isZero ? 0 : (isAllForgotten ? 1 : 6),
             staged_by_display_name: "Claude Code",
-            topic_is_new: !isExisting,
+            topic_is_new: !(isExisting || isAllForgotten),
           }];
         case "review_staged_generation":
+          reviewCallCount += 1;
+          if (isRefreshError && reviewCallCount > 1) {
+            throw new Error("MP_STATE_BUSY");
+          }
           return buildReview();
         case "resolve_staged_package_chats":
+          if (isChatsError) {
+            throw new Error("MP_PRIVACY_REQUIRES_VAULT");
+          }
           return packageChats;
         case "remove_package_member":
           if (args.sourceId === SRC_2) removedSecond = true;
@@ -275,15 +310,28 @@ try {
         }
       }
 
-      // Focused state shots at laptop width for Gaps 3, 4, 5 and MP_TOPIC_SLUG_CONFLICT.
-      for (const variant of ["withheld", "existing", "zero", "conflict"]) {
+      // Focused state shots at laptop width for Gaps 3, 4, 5, MP_TOPIC_SLUG_CONFLICT,
+      // and the review-finding remediation states (all-forgotten, chats-error, refresh-error).
+      for (const variant of ["withheld", "existing", "zero", "conflict", "all-forgotten", "chats-error", "refresh-error"]) {
         const context = await browser.newContext({ viewport: { width: 1024, height: 720 }, colorScheme: theme });
         const { page, problems } = await openPage(context, `route=/constellation&variant=${variant}&theme=${theme}&locale=${locale}`);
         await page.getByRole("button", { name: /^(Review|Tinjau)$/ }).click();
-        await page.waitForSelector(".ui2-review-member", { timeout: 30000 });
-        if (variant === "conflict") {
-          await page.getByRole("button", { name: /^(Publish package|Terbitkan paket)$/ }).click();
-          await page.waitForSelector(".ui2-banner-danger", { timeout: 15000 });
+        if (variant === "all-forgotten") {
+          await page.waitForSelector('[data-ui2-control="review-chats-heading"]', { timeout: 30000 });
+          await page.waitForSelector(".ui2-banner-warn", { timeout: 15000 });
+        } else if (variant === "chats-error") {
+          await page.waitForSelector(".ui2-banner-danger", { timeout: 30000 });
+        } else {
+          await page.waitForSelector(".ui2-review-member", { timeout: 30000 });
+          if (variant === "conflict") {
+            await page.getByRole("button", { name: /^(Publish package|Terbitkan paket)$/ }).click();
+            await page.waitForSelector(".ui2-banner-danger", { timeout: 15000 });
+          } else if (variant === "refresh-error") {
+            const secondRow = page.locator(".ui2-review-member").nth(1);
+            await secondRow.locator(".ui2-inline-confirm > button").click();
+            await secondRow.locator(".ui2-inline-confirm-box button").last().click();
+            await page.waitForSelector(".ui2-banner-warn", { timeout: 15000 });
+          }
         }
         await shot(page, `package-${variant}-${theme}-${locale}-laptop.png`);
         if (problems.length > 0) throw new Error(`Package ${variant} errors ${theme}/${locale}: ${problems.join(" | ")}`);
