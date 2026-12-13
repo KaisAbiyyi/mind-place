@@ -106,3 +106,30 @@
 .ui2-list-row[aria-pressed="true"] {
   background: var(--sunken);
 }
+
+/* MP-R1-WP05A Part B: draft package member rows wrap cleanly on narrow viewports. */
+.ui2-review-member {
+  flex-wrap: wrap;
+  row-gap: var(--s2);
+}
+
+.ui2-review-member .ui2-list-row-main {
+  flex: 1 1 40%;
+}
+
+.ui2-review-member .ui2-list-row-end {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+@media (max-width: 780px) {
+  .ui2-review-member .ui2-list-row-main {
+    flex: 1 1 100%;
+  }
+
+  .ui2-review-member .ui2-list-row-end {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}

@@ -51,6 +51,12 @@ function isRemoteClient(client: { id: string }): boolean {
   return client.id.startsWith(REMOTE_CLIENT_PREFIX);
 }
 
+/** Reserved ephemeral hosted-tunnel credential (Amendment A L4): keeps default-deny per-chat grants. */
+const HOSTED_TUNNEL_CLIENT_NAME = "mind place hosted tunnel (ephemeral read-only)";
+function isHostedTunnelClient(client: { display_name: string }): boolean {
+  return client.display_name.trim().toLowerCase() === HOSTED_TUNNEL_CLIENT_NAME;
+}
+
 /**
  * Connections > Let an AI app read your memory. Consent, revoke and
  * credential handling are the same as the classic screen: the key is shown
@@ -343,30 +349,38 @@ export function createAiAccessSection(deps: AiAccessDeps): ConnectionsSection {
                 onConfirm: () => void revoke(client),
               });
           confirmations.set(client.id, { question, control: confirmation });
+          const isTunnel = isHostedTunnelClient(client);
           const actions = doc.createElement("div");
           actions.className = "ui2-row-flex";
-          actions.append(
-            mark(
-              createUi2Button(doc, {
-                label: i18n.t("conn.chooseChats"),
-                variant: "secondary",
-                size: "sm",
-                onClick: (event) => openChoose(client, event.currentTarget as HTMLElement),
-              }),
-              `choose:${appKey(client.id)}`,
-            ),
-            mark(confirmation.element, `revoke:${appKey(client.id)}`),
-          );
-          const count = counts.get(client.id);
-          const tag =
-            count === undefined || count === null
-              ? undefined
-              : count === 0
-                ? { label: i18n.t("conn.allowedNone"), tone: "warn" as const }
-                : { label: i18n.t("conn.allowed", { chats: i18n.tPlural("count.chats", count) }) };
+          if (isTunnel) {
+            actions.append(
+              mark(
+                createUi2Button(doc, {
+                  label: i18n.t("conn.chooseChats"),
+                  variant: "secondary",
+                  size: "sm",
+                  onClick: (event) => openChoose(client, event.currentTarget as HTMLElement),
+                }),
+                `choose:${appKey(client.id)}`,
+              ),
+            );
+          }
+          actions.append(mark(confirmation.element, `revoke:${appKey(client.id)}`));
+          let tag: { label: string; tone?: "warn" } | undefined;
+          if (isTunnel) {
+            const count = counts.get(client.id);
+            tag =
+              count === undefined || count === null
+                ? undefined
+                : count === 0
+                  ? { label: i18n.t("conn.allowedNone"), tone: "warn" as const }
+                  : { label: i18n.t("conn.allowed", { chats: i18n.tPlural("count.chats", count) }) };
+          } else {
+            tag = { label: i18n.t("conn.allChats") };
+          }
           const row = createUi2ListRow(doc, {
             title: client.display_name,
-            meta: i18n.t("conn.readOnly"),
+            meta: i18n.t(isTunnel ? "conn.readOnly" : "conn.localMeta"),
             ...(tag ? { tag } : {}),
             trailing: actions,
           });
@@ -396,6 +410,7 @@ export function createAiAccessSection(deps: AiAccessDeps): ConnectionsSection {
       invoke,
       client: { id: client.id, displayName: client.display_name },
       opener,
+      remote: true,
       onSaved: () => void refreshCount(client.id),
     });
   }
@@ -426,7 +441,14 @@ export function createAiAccessSection(deps: AiAccessDeps): ConnectionsSection {
       listState = "ready";
       render();
       for (const client of page) {
-        if (client.state !== "revoked" && !isRemoteClient(client) && !counts.has(client.id)) void refreshCount(client.id);
+        if (
+          client.state !== "revoked" &&
+          !isRemoteClient(client) &&
+          isHostedTunnelClient(client) &&
+          !counts.has(client.id)
+        ) {
+          void refreshCount(client.id);
+        }
       }
     } catch {
       if (!live()) return;

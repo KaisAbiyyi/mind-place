@@ -10,15 +10,18 @@
 //! written) or commit first (Lock waits). The outcome is decided inside the
 //! gate, so there is no trailing lease check that could misreport a commit.
 use crate::{
-    begin_unlocked, disclosure_fence, open_owner_state, owner_vault, read_memory_authority,
-    security_error, AppState,
+    begin_unlocked, disclosure_fence, gated_blocking, legacy_archive, open_owner_state,
+    owner_vault, read_memory_authority, security_error, vaulted_blocking, AppState,
 };
+use mind_place_archive::ConversationSummary;
+use mind_place_index::vault_archive::StagedPackageChat;
 use mind_place_state::{
     ConstellationGraph, ConstellationNodeDetail, ConstellationQuery, PackageMemberRemovalReceipt,
-    StagedGenerationReview, StagedGenerationSummary, StateStore, CONSTELLATION_MAX_KEY_BYTES,
-    REVIEW_MAX_GENERATIONS,
+    StagedGenerationReview, StagedGenerationSummary, StagedPackageConversation, StateStore,
+    CONSTELLATION_MAX_KEY_BYTES, REVIEW_MAX_GENERATIONS,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use tauri::State;
 
@@ -88,6 +91,69 @@ pub(super) async fn review_staged_generation(
         authority.review_staged_generation(&generation_id)
     })
     .await
+}
+
+fn match_legacy_package_chats(
+    wanted: &[StagedPackageConversation],
+    conversations: &[ConversationSummary],
+) -> Vec<StagedPackageChat> {
+    let by_key: HashMap<(&str, &str), &ConversationSummary> = conversations
+        .iter()
+        .map(|summary| {
+            (
+                (summary.provider.as_str(), summary.conversation_id.as_str()),
+                summary,
+            )
+        })
+        .collect();
+    let mut out = Vec::with_capacity(wanted.len());
+    for entry in wanted {
+        if mind_place_index::conversation_source_id(&entry.provider, &entry.conversation_id)
+            .as_deref()
+            != Some(entry.source_id.as_str())
+        {
+            continue;
+        }
+        let Some(summary) = by_key.get(&(entry.provider.as_str(), entry.conversation_id.as_str()))
+        else {
+            continue;
+        };
+        out.push(StagedPackageChat {
+            source_id: entry.source_id.clone(),
+            provider: summary.provider.clone(),
+            title: summary.title.clone(),
+            captured_at: summary.captured_at.clone(),
+        });
+    }
+    out
+}
+
+/// MP-R1-WP05A Part B: human chat titles for the members of one staged draft
+/// package. Desktop owner command only, never exposed over MCP. Takes only a
+/// generation id (never arbitrary source ids) and returns catalogue metadata
+/// only (no message text or excerpts).
+#[tauri::command]
+pub(super) async fn resolve_staged_package_chats(
+    state: State<'_, AppState>,
+    generation_id: String,
+) -> Result<Vec<StagedPackageChat>, String> {
+    capped(&generation_id, MAX_ID_BYTES)?;
+    let vault_gen = generation_id.clone();
+    if let Some(chats) =
+        vaulted_blocking(&state, move |vault| vault.staged_package_chats(&vault_gen)).await?
+    {
+        return Ok(chats);
+    }
+    let wanted = read_memory_authority(&state, move |authority| {
+        authority.staged_package_conversations(&generation_id)
+    })
+    .await?;
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = legacy_archive(&state)?;
+    let conversations = gated_blocking(&state, move || store.list("")).await?;
+    Ok(match_legacy_package_chats(&wanted, &conversations))
 }
 
 /// Persistent owner step, decided under the Lock gate (see module docs).
@@ -181,5 +247,59 @@ mod tests {
     fn receipt_exposes_only_a_count() {
         let json = serde_json::to_string(&ReviewDecisionReceipt { items_applied: 3 }).unwrap();
         assert_eq!(json, r#"{"items_applied":3}"#);
+    }
+
+    #[test]
+    fn legacy_package_chat_matcher_checks_canonical_source_id() {
+        let canonical = mind_place_index::conversation_source_id("chatgpt", "conv-1").unwrap();
+        let wanted = vec![
+            StagedPackageConversation {
+                source_id: canonical.clone(),
+                provider: "chatgpt".into(),
+                source_namespace: "mind-place-chatgpt-archive-v1".into(),
+                conversation_id: "conv-1".into(),
+            },
+            StagedPackageConversation {
+                source_id: format!("src:v1:{}", "f".repeat(64)),
+                provider: "chatgpt".into(),
+                source_namespace: "foreign-namespace".into(),
+                conversation_id: "conv-2".into(),
+            },
+        ];
+        let summaries = vec![
+            ConversationSummary {
+                id: "archive-1".into(),
+                provider: "chatgpt".into(),
+                conversation_id: "conv-1".into(),
+                title: "Quarterly tax notes".into(),
+                source_url: "https://chatgpt.com/c/conv-1".into(),
+                conversation_date: None,
+                date_source: None,
+                captured_at: "2026-12-10T09:00:00Z".into(),
+                message_count: 4,
+                snapshot_count: 1,
+                completeness: "complete".into(),
+                warnings: Vec::new(),
+            },
+            ConversationSummary {
+                id: "archive-2".into(),
+                provider: "chatgpt".into(),
+                conversation_id: "conv-2".into(),
+                title: "Foreign namespace chat".into(),
+                source_url: "https://chatgpt.com/c/conv-2".into(),
+                conversation_date: None,
+                date_source: None,
+                captured_at: "2026-12-10T09:05:00Z".into(),
+                message_count: 2,
+                snapshot_count: 1,
+                completeness: "complete".into(),
+                warnings: Vec::new(),
+            },
+        ];
+        let matched = match_legacy_package_chats(&wanted, &summaries);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].source_id, canonical);
+        assert_eq!(matched[0].title, "Quarterly tax notes");
+        assert_eq!(matched[0].provider, "chatgpt");
     }
 }

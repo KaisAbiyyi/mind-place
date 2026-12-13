@@ -18,16 +18,25 @@ interface Client {
   policy_revision: number;
 }
 
-function rig(options: { running?: boolean; failShare?: boolean; failIssue?: boolean; failRegister?: boolean; registered?: string[]; tunnelError?: string; clipboard?: "ok" | "missing" | "reject"; clientReload?: Promise<void>; grantCount?: Promise<void> } = {}) {
+const HOSTED_TUNNEL_NAME = "Mind Place hosted tunnel (ephemeral read-only)";
+
+function rig(options: { running?: boolean; failShare?: boolean; failIssue?: boolean; failRegister?: boolean; registered?: string[]; tunnelError?: string; clipboard?: "ok" | "missing" | "reject"; clientReload?: Promise<void>; grantCount?: Promise<void>; includeTunnelClient?: boolean; tunnelSources?: string[] } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { pretendToBeVisual: true });
   const doc = dom.window.document;
   Object.assign(globalThis, { document: doc, window: dom.window });
   const clients: Client[] = [
     { id: "client:v1:one", display_name: "Claude Code", state: "enabled", policy_revision: 2 },
     { id: "client:v1:two", display_name: "Empty app", state: "enabled", policy_revision: 1 },
+    ...(options.includeTunnelClient
+      ? [{ id: "client:v1:tunnel", display_name: HOSTED_TUNNEL_NAME, state: "enabled", policy_revision: 1 }]
+      : []),
     { id: "client:v1:old", display_name: "Old app", state: "revoked", policy_revision: 3 },
   ];
-  const sources: Record<string, string[]> = { "client:v1:one": [sid(1), sid(2)], "client:v1:two": [] };
+  const sources: Record<string, string[]> = {
+    "client:v1:one": [sid(1), sid(2)],
+    "client:v1:two": [],
+    "client:v1:tunnel": options.tunnelSources ?? [],
+  };
   let running = options.running ?? false;
   let registered = options.registered ?? ["chrome"];
   let tunnelRunning = false;
@@ -107,7 +116,7 @@ function rig(options: { running?: boolean; failShare?: boolean; failIssue?: bool
   return { dom, doc, page, calls, i18n, settle, button, written, clients };
 }
 
-test("renders capture and AI access sections with honest status and no identifiers", async () => {
+test("renders capture and AI access sections with local read-all copy and no identifiers", async () => {
   const r = rig();
   await r.settle();
   const text = r.page.element.textContent ?? "";
@@ -115,12 +124,21 @@ test("renders capture and AI access sections with honest status and no identifie
   assert.match(text, /Saving options/);
   assert.match(text, /Set in the browser extension/);
   assert.match(text, /Let an AI app read your memory/);
+  assert.match(text, /Local apps you add can read all saved chats/);
   assert.match(text, /Sharing is off/);
   assert.doesNotMatch(text, /Connected/, "nothing claims a verified connection");
   assert.doesNotMatch(r.doc.body.innerHTML, /client:v1:|src:v1:|mpc_v1_/);
-  assert.match(text, /Can read 2 chats/);
-  assert.match(text, /Cannot read any chats yet/);
+  assert.match(text, /All saved chats/);
+  assert.match(text, /Can read all saved chats · Revoke access to stop it/);
+  assert.doesNotMatch(text, /Can read 2 chats|Cannot read any chats yet|Choose chats/);
+  assert.equal(r.calls.some((c) => c.command === "list_local_mcp_client_sources"), false, "local apps do not query per-chat grants");
   assert.match(text, /Revoked apps \(1\)/);
+
+  r.i18n.setLocale("id");
+  const idText = r.page.element.textContent ?? "";
+  assert.match(idText, /Semua obrolan tersimpan/);
+  assert.match(idText, /Bisa membaca semua obrolan tersimpan · Cabut akses untuk menghentikan/);
+  assert.doesNotMatch(idText, /Belum bisa membaca obrolan apa pun|Pilih obrolan/);
 });
 
 test("sharing switch starts and stops the listener, and a failure leaves it unchanged with an error", async () => {
@@ -277,9 +295,9 @@ test("revoke is an inline two-step; revoking moves the app to the revoked list",
 test("revoke describes the question on focused Cancel and Escape restores the same trigger", async () => {
   let refreshCounts!: () => void;
   const grantCount = new Promise<void>((resolve) => { refreshCounts = resolve; });
-  const r = rig({ grantCount });
+  const r = rig({ includeTunnelClient: true, grantCount });
   await r.settle();
-  const row = r.page.element.querySelectorAll(".ui2-conn-app")[1]!;
+  const row = r.page.element.querySelectorAll(".ui2-conn-app")[2]!;
   const trigger = row.querySelector<HTMLButtonElement>(".ui2-inline-confirm > button")!;
   trigger.focus();
   trigger.click();
@@ -287,7 +305,7 @@ test("revoke describes the question on focused Cancel and Escape restores the sa
   const cancel = group.querySelector("button")!;
   const question = group.getAttribute("aria-labelledby")!;
   assert.equal(group.hidden, false);
-  assert.match(r.doc.getElementById(question)?.textContent ?? "", /Turn off Empty app's access\?/);
+  assert.match(r.doc.getElementById(question)?.textContent ?? "", /Turn off Mind Place hosted tunnel/);
   assert.equal(r.doc.activeElement, cancel);
   assert.equal(cancel.getAttribute("aria-describedby"), question);
   refreshCounts();
@@ -302,13 +320,24 @@ test("revoke describes the question on focused Cancel and Escape restores the sa
   assert.equal(r.calls.some((call) => call.command === "revoke_local_mcp_client"), false);
 });
 
-test("Choose chats opens the approved dialog for that app", async () => {
-  const r = rig();
-  await r.settle();
-  r.button("Choose chats")!.click();
-  await r.settle();
-  assert.match(r.doc.body.textContent ?? "", /Choose chats for Claude Code/);
-  assert.ok(r.calls.some((c) => c.command === "list_local_mcp_grantable_chats" && c.args.clientId === "client:v1:one"));
+test("hosted tunnel stays default deny per chat and keeps Choose chats while local apps do not", async () => {
+  const denied = rig({ includeTunnelClient: true, tunnelSources: [] });
+  await denied.settle();
+  const rows = [...denied.page.element.querySelectorAll(".ui2-conn-app")];
+  assert.equal(rows.length, 3);
+  assert.doesNotMatch(rows[0]!.textContent ?? "", /Choose chats|Cannot read any chats yet/);
+  assert.match(rows[0]!.textContent ?? "", /All saved chats/);
+  assert.match(rows[2]!.textContent ?? "", /Cannot read any chats yet/);
+  assert.match(rows[2]!.textContent ?? "", /Choose chats/);
+  denied.button("Choose chats")!.click();
+  await denied.settle();
+  assert.match(denied.doc.body.textContent ?? "", /Choose chats for Mind Place hosted tunnel/);
+  assert.match(denied.doc.body.textContent ?? "", /sent to .*AI provider/, "hosted tunnel warns that allowed chats leave this computer");
+  assert.ok(denied.calls.some((c) => c.command === "list_local_mcp_grantable_chats" && c.args.clientId === "client:v1:tunnel"));
+
+  const granted = rig({ includeTunnelClient: true, tunnelSources: [sid(1), sid(2)] });
+  await granted.settle();
+  assert.match(granted.page.element.textContent ?? "", /Can read 2 chats/);
 });
 
 test("browser registration shows registered browsers and registers the others", async () => {
