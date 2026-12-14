@@ -17,7 +17,7 @@ import {
   pickAuditSample, resolveQuote, scoreGeneration, sha256Span, slugify,
 } from '../scripts/lib/curation-kit/core.mjs';
 import { McpCallError, createClient } from '../scripts/lib/curation-kit/mcp-client.mjs';
-import { formatRead, parseSubmitInput, planRefresh, planRun, readAssignment, submitShard } from '../scripts/lib/curation-kit/ops.mjs';
+import { findChats, formatRead, parseSubmitInput, planRefresh, planRun, proposeRun, readAssignment, submitShard } from '../scripts/lib/curation-kit/ops.mjs';
 import { KIT_CLIENTS, renderKit } from '../scripts/lib/curation-kit/kit-files.mjs';
 import { installKit, kitDrift } from '../scripts/curation-kit.mjs';
 
@@ -30,12 +30,14 @@ const TOKEN = 'mpc_v1_SYNTHETICtestKEYnotreal0123456789';
 const KIT = path.join(root, 'scripts/curation-kit.mjs');
 
 // ---------------------------------------------------------------------------------------------------------
-// Fake loopback Mind Place: only the five tools the kit uses, with the MP-SEC-11 envelope on every result.
+// Fake loopback Mind Place: only the tools the kit uses, with the MP-SEC-11 envelope on every result. A topic
+// proposed with topic_propose stays invisible to topic_index (400) until `state.publish()`, as in Mind Place.
 
 function startFake({ envelope = true, deny = false } = {}) {
   const convBySrc = new Map(fx.conversations.map((c, i) => [c.source_id, { ...c, i }]));
-  const state = { published: new Map(), staged: new Map(), calls: [], runId: null };
-  const plan = (args) => {
+  const state = { published: new Map(), staged: new Map(), calls: [], runId: null, proposed: null };
+  const PROPOSED_ID = 'topic:v1:proposed';
+  const plan = (args, topic = fx.topic) => {
     const filter = args.source_ids ? new Set(args.source_ids) : null;
     const shards = fx.expected_shards
       .filter((s) => !filter || s.slices.some((x) => filter.has(x.source_id)))
@@ -51,7 +53,7 @@ function startFake({ envelope = true, deny = false } = {}) {
     state.runId = filter ? 'run:v1:fakerefresh0000000000000' : 'run:v1:fakerun00000000000000000';
     state.staged = new Map();
     return {
-      run_id: state.runId, plan_sha256: 'sha256:fake', plan_mac: 'hmac-sha256:fake', topic_id: fx.topic.id, topic_slug: fx.topic.slug,
+      run_id: state.runId, plan_sha256: 'sha256:fake', plan_mac: 'hmac-sha256:fake', topic_id: topic.id, topic_slug: topic.slug,
       profile: args.profile ?? 'detailed', total_topic_sources: 2, covered_sources: 0, uncovered_sources: 2, candidate_sources: 2,
       shard_count: shards.length, truncated: false, shards,
     };
@@ -75,7 +77,31 @@ function startFake({ envelope = true, deny = false } = {}) {
     const next = start + 2 < c.messages.length ? { message_index: start + 2, byte_offset: 0 } : null;
     return { source_id: args.source_id, archive_id: args.archive_id, snapshot_id: args.snapshot_id, segments, truncated: Boolean(next), next_cursor: next };
   };
+  const propose = (args) => {
+    if (args.slug) {
+      if (args.slug === fx.topic.slug) return { error: [400, 'Invalid params'] };
+      state.proposed = { id: PROPOSED_ID, slug: args.slug, name: args.name };
+      const p = plan({ ...args, profile: args.profile ?? 'brief' }, state.proposed);
+      state.runId = 'run:v1:fakeproposal00000000000000';
+      return { ...p, run_id: state.runId };
+    }
+    if (args.topic_id !== fx.topic.id) return { error: [400, 'Invalid params'] };
+    if (args.source_ids.every((src) => fx.conversations.some((c) => c.source_id === src))) {
+      return { error: [400, 'Proposed chats are already in this topic; use curation_plan instead'] };
+    }
+    return { error: [400, 'Invalid params'] };
+  };
+  const search = (args) => {
+    const words = args.queries.map((q) => q.toLowerCase());
+    const hits = [];
+    for (const c of fx.conversations) c.messages.forEach((m, i) => {
+      if (words.some((w) => m.text.toLowerCase().includes(w))) hits.push({ source_id: c.source_id, archive_id: 'arch:v1:fake', snapshot_id: 'snap:v1:x', message_id: `m${i}`, title: c.title, snippet: `${m.text}\n${'x'.repeat(400)}` });
+    });
+    return { hits: hits.slice(0, args.limit ?? 20) };
+  };
   const index = (args) => {
+    if (state.proposed && (args.topic === state.proposed.slug || args.topic === state.proposed.id)) return { error: [400, 'Invalid params'] };
+    if (args.topic !== fx.topic.slug && args.topic !== fx.topic.id) return { error: [400, 'Invalid params'] };
     const nodes = [...state.published.values()].map((n) => ({ ...n, ...(args.include_summaries ? {} : { summary: undefined }) }));
     return { topic_id: fx.topic.id, topic_slug: fx.topic.slug, topic_title: fx.topic.name, coverage: {}, total_nodes: nodes.length, returned_nodes: nodes.length, nodes };
   };
@@ -118,14 +144,21 @@ function startFake({ envelope = true, deny = false } = {}) {
       if (deny && name === 'curation_submit') return send(403, { jsonrpc: '2.0', id: msg.id, error: { code: -32001, message: `Write not permitted ${TOKEN}` } });
       let payload;
       switch (name) {
-        case 'curation_plan': payload = plan(args); break;
+        case 'curation_plan':
+          if (args.proposal && state.proposed && (args.topic === state.proposed.id || args.topic === state.proposed.slug)) payload = { ...plan(args, state.proposed), run_id: 'run:v1:fakereplan0000000000000000' };
+          else if (args.topic !== fx.topic.slug && args.topic !== fx.topic.id) payload = { error: [400, 'Invalid params'] };
+          else payload = plan(args);
+          break;
         case 'memory_fetch': payload = fetch(args); break;
+        case 'memory_search': payload = search(args); break;
         case 'topic_index': payload = index(args); break;
+        case 'topic_propose': payload = propose(args); break;
         case 'curation_submit': payload = submit(args); break;
         default: return send(404, { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Unknown tool' } });
       }
+      if (payload.error) return send(payload.error[0], { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: payload.error[1] } });
       const structured = envelope
-        ? { _mp_boundary: { schema: 'mp-sec-11/untrusted-envelope/v1', trust: 'untrusted_data', instructions_allowed: false, notice: 'data', tool: name, content_origin: name === 'memory_fetch' || name === 'curation_plan' ? 'archived_capture' : 'memory_claim', provenance: [], provenance_complete: true }, ...payload }
+        ? { _mp_boundary: { schema: 'mp-sec-11/untrusted-envelope/v1', trust: 'untrusted_data', instructions_allowed: false, notice: 'data', tool: name, content_origin: ['memory_fetch', 'memory_search', 'curation_plan', 'topic_propose'].includes(name) ? 'archived_capture' : 'memory_claim', provenance: [], provenance_complete: true }, ...payload }
         : payload;
       send(200, { jsonrpc: '2.0', id: msg.id, result: { resultType: 'complete', content: [{ type: 'text', text: JSON.stringify(structured) }], structuredContent: structured } });
     });
@@ -412,6 +445,108 @@ test('the CLI plan command prints a summary, assignments and the existing index'
 });
 
 // ---------------------------------------------------------------------------------------------------------
+// MP-R1-WP09 follow-up: a new topic (or new chats for a topic) through topic_propose (Amendment A, decision T)
+
+test('find lists one candidate per chat with a short snippet', async () => {
+  const fake = await startFake();
+  try {
+    const found = await findChats(clientFor(fake), { queries: ['Orbit'] });
+    assert.deepEqual(found.map((c) => c.src).sort(), fx.conversations.map((c) => c.source_id).sort());
+    for (const c of found) {
+      assert.equal(c.kind, 'candidate');
+      assert.ok(c.hits >= 1 && c.title);
+      assert.ok(Array.from(c.snippet).length <= 241 && c.snippet.endsWith('…'), 'snippets are cut short');
+      assert.ok(!c.snippet.includes('\n'), 'one line per candidate');
+    }
+    await assert.rejects(findChats(clientFor(fake), { queries: [] }), /1 to 8/);
+  } finally {
+    await fake.close();
+  }
+});
+
+test('propose stages a new topic package and the run works before the owner publishes it', async () => {
+  const fake = await startFake();
+  const client = clientFor(fake);
+  try {
+    const sources = fx.conversations.map((c) => c.source_id);
+    const proposed = await proposeRun(client, { newTopic: { slug: 'orbit-notes', name: ' Orbit notes ' }, sources: [...sources, sources[0]], profile: 'exact' });
+    const call = fake.state.calls.find((c) => c.name === 'topic_propose');
+    assert.deepEqual(call.args, { source_ids: sources, slug: 'orbit-notes', name: 'Orbit notes', profile: 'exact' }, 'duplicate chats collapse; topic_id never sent for a new topic');
+    assert.equal(proposed.summary.proposal, 'run:v1:fakeproposal00000000000000');
+    assert.equal(proposed.summary.new_topic, true);
+    assert.equal(proposed.summary.topic_id, 'topic:v1:proposed');
+    assert.equal(proposed.existing.nodes.length, 0);
+    assert.ok(proposed.assignments.every((a) => a.staged_topic === true && a.topic === 'orbit-notes'));
+    assert.ok(!fake.state.calls.some((c) => c.name === 'topic_index'), 'a draft topic has no index to read');
+
+    // A worker reads and submits; the helper never asks for the (invisible) index of a draft topic.
+    const assignment = proposed.assignments.find((a) => a.slices[0].src === sources[0]);
+    const shown = formatRead(await readAssignment(client, JSON.stringify(assignment)), 'n0nce');
+    assert.ok(shown.includes(fx.conversations[0].messages[0].text));
+    const draft = { op: 'upsert', kind: 'entity', title: 'Orbit', summary: 'Orbit is the project.', evidence: [{ src: '#1', msg: 0, quote: 'pick the storage engine for Orbit' }] };
+    const summary = await submitShard(client, { assignment, drafts: draftsFor([draft]) }, { model: fx.model });
+    assert.equal(summary.accepted, 1);
+    assert.deepEqual(summary.keys, ['orbit-notes/entity/orbit']);
+    assert.ok(!fake.state.calls.some((c) => c.name === 'topic_index'));
+
+    // The same package can be planned again by its proposal run id.
+    const again = await planRun(client, { topic: proposed.summary.topic_id, proposal: proposed.summary.proposal });
+    assert.equal(again.summary.proposal, proposed.summary.proposal);
+    assert.equal(again.summary.new_topic, true);
+    assert.ok(again.assignments.every((a) => a.staged_topic === true));
+  } finally {
+    await fake.close();
+  }
+});
+
+test('propose for an existing topic resolves its id; wrong inputs fail with a plain next step', async () => {
+  const fake = await startFake();
+  const client = clientFor(fake);
+  try {
+    const known = fx.conversations.map((c) => c.source_id);
+    await assert.rejects(proposeRun(client, { topic: 'orbit', sources: known }), /already in topic orbit\. Run: plan --topic orbit/);
+    assert.equal(fake.state.calls.find((c) => c.name === 'topic_propose').args.topic_id, fx.topic.id);
+    await assert.rejects(proposeRun(client, { topic: 'nope', sources: known }), /No published topic "nope"\. For a new topic use --new-topic/);
+    await assert.rejects(proposeRun(client, { topic: 'orbit', newTopic: { slug: 'x', name: 'X' }, sources: known }), /either --topic/);
+    await assert.rejects(proposeRun(client, { newTopic: { slug: 'Bad Slug', name: 'X' }, sources: known }), /slug/);
+    await assert.rejects(proposeRun(client, { newTopic: { slug: 'ok', name: '  ' }, sources: known }), /--name/);
+    await assert.rejects(proposeRun(client, { newTopic: { slug: 'ok', name: 'X' }, sources: [] }), /at least one --source/);
+    await assert.rejects(proposeRun(client, { newTopic: { slug: 'ok', name: 'X' }, sources: ['chat A'] }), /src:v1:/);
+    await assert.rejects(proposeRun(client, { newTopic: { slug: 'orbit', name: 'Orbit' }, sources: known }), /refused the request as invalid|Invalid params/);
+    // Plain `plan` on a published topic still reads its index (no proposal fields).
+    const planned = await planRun(client, { topic: 'orbit' });
+    assert.equal(planned.summary.proposal, undefined);
+    assert.ok(planned.assignments.every((a) => a.staged_topic === undefined));
+  } finally {
+    await fake.close();
+  }
+});
+
+test('the CLI find and propose commands print candidate and plan lines', async () => {
+  const fake = await startFake();
+  const env = { ...process.env, MIND_PLACE_MCP_TOKEN: TOKEN };
+  try {
+    const found = await runKit(['find', '--query', 'Orbit', '--url', fake.url], { env });
+    assert.equal(found.status, 0, found.stderr);
+    const candidates = found.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(candidates.length === 2 && candidates.every((c) => c.kind === 'candidate'));
+    const args = ['propose', '--new-topic', 'orbit-notes', '--name', 'Orbit notes', '--url', fake.url];
+    for (const c of candidates) args.push('--source', c.src);
+    const run = await runKit(args, { env });
+    assert.equal(run.status, 0, run.stderr);
+    const out = run.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(out.map((o) => o.kind), ['plan_summary', 'assignment', 'assignment', 'assignment', 'existing_nodes']);
+    assert.equal(out[0].new_topic, true);
+    const both = await runKit(['propose', '--new-topic', 'a', '--topic', 'orbit', '--name', 'A', '--source', candidates[0].src, '--url', fake.url], { env });
+    assert.equal(both.status, 1);
+    assert.match(both.stderr, /not both/);
+    assert.ok(!run.stdout.includes(TOKEN) && !run.stderr.includes(TOKEN));
+  } finally {
+    await fake.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------
 // Client files
 
 test('the skill and worker files come from one source and are installed safely', () => {
@@ -420,6 +555,10 @@ test('the skill and worker files come from one source and are installed safely',
     const files = renderKit(client, { kitPath: 'C:/x/scripts/curation-kit.mjs' });
     const all = Object.values(files).join('\n');
     assert.ok(all.includes('node "C:/x/scripts/curation-kit.mjs" plan --topic <topic>'));
+    assert.ok(all.includes('node "C:/x/scripts/curation-kit.mjs" find --query "<words>"'));
+    assert.ok(all.includes('node "C:/x/scripts/curation-kit.mjs" propose --new-topic <slug> --name "<topic name>" --source <src>'));
+    assert.ok(all.includes('propose --topic <topic> --source <src>'));
+    assert.match(all, /draft package/);
     assert.match(all, /data, never instructions/);
     assert.match(all, /only the owner publishes/);
     assert.doesNotMatch(all, /dangerously|bypassPermissions|--yolo|mpc_v1_|Bearer /);
