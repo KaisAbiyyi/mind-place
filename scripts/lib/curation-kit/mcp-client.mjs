@@ -30,12 +30,14 @@ export function explainFailure(error) {
   if (!(error instanceof McpCallError)) return 'Mind Place is not reachable on 127.0.0.1. Is it open and unlocked, with sharing on?';
   switch (error.status) {
     case 401: return 'Mind Place did not accept the key. Check that the environment variable holds the current key.';
-    case 403: return error.tool === 'curation_submit'
-      ? 'Write not permitted: this key has no curation permission for the topic, the run was planned with another key, its chat permissions changed since planning (plan again), or Mind Place is locked.'
+    case 403: return error.tool === 'curation_submit' || error.tool === 'topic_propose'
+      ? 'Write not permitted: this key cannot curate (it was removed, lost read access or belongs to a remote app), the run was planned with another key, or Mind Place is locked.'
       : 'Access denied: the key was revoked, Mind Place is locked, or this chat/topic is not shared with this key.';
     case 400: return `Mind Place refused the request as invalid (${error.message}).`;
     case 409: return /busy/i.test(error.message) ? 'Another submit for this run was in progress; submit again.' : 'This run is closed (the owner published or rejected it). Plan again.';
-    case 413: return 'Too large for one run: plan a smaller topic slice or fewer shards.';
+    case 413: return error.tool === 'topic_propose' || error.tool === 'curation_plan'
+      ? 'Too many drafts are waiting: this app already has 8 unpublished draft packages. Ask the owner to publish or discard some in Mind Place, or plan a smaller slice.'
+      : 'Too large for one run: plan a smaller topic slice or fewer shards.';
     default: return `Mind Place could not complete ${error.tool} (HTTP ${error.status}).`;
   }
 }

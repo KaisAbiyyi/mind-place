@@ -2,7 +2,9 @@
  * MP-R1-WP06: Mind Place curation agent kit helper. Used by the `mind-place-curate` skill (Claude Code,
  * Antigravity) and its workers; see docs/implementation-plan/2026-12-03-mp-r1-wp06-curation-agent-kit-design.md.
  *
- *   node scripts/curation-kit.mjs plan --topic <slug|id> [--profile exact|detailed|brief] [--source <src>]... [--include-covered] [--max-shards N]
+ *   node scripts/curation-kit.mjs plan --topic <slug|id> [--profile exact|detailed|brief] [--source <src>]... [--include-covered] [--max-shards N] [--proposal <run>]
+ *   node scripts/curation-kit.mjs find --query <words> [--query <words>]... [--limit N]
+ *   node scripts/curation-kit.mjs propose (--new-topic <slug> --name <name> [--description <text>] | --topic <slug|id>) --source <src>... [--profile ...] [--max-shards N] [--model <name>]
  *   node scripts/curation-kit.mjs read [--msgs "#n:a-b,..."]           < assignment line
  *   node scripts/curation-kit.mjs submit [--model <name>] [--dry-run]  < assignment line + draft records (JSONL)
  *   node scripts/curation-kit.mjs refresh --topic <slug|id> --key <key> [--profile ...]
@@ -19,7 +21,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AUDIT, PROFILES, VERDICTS, auditQueue, scoreGeneration } from './lib/curation-kit/core.mjs';
 import { createClient, explainFailure, McpCallError } from './lib/curation-kit/mcp-client.mjs';
-import { formatRead, parseSubmitInput, planRefresh, planRun, readAssignment, submitShard } from './lib/curation-kit/ops.mjs';
+import { findChats, formatRead, parseSubmitInput, planRefresh, planRun, proposeRun, readAssignment, submitShard } from './lib/curation-kit/ops.mjs';
 import { KIT_CLIENTS, REFERENCE_DIR, renderKit } from './lib/curation-kit/kit-files.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -90,6 +92,27 @@ async function main(argv) {
       if (o.profile && !PROFILES.includes(o.profile)) throw new Error(`--profile must be ${PROFILES.join(', ')}`);
       const r = await planRun(client(o), {
         topic: o.topic, profile: o.profile, sources: o.source, includeCovered: o['include-covered'],
+        maxShards: o['max-shards'] ? Number(o['max-shards']) : undefined, proposal: o.proposal,
+      });
+      print(r.summary);
+      for (const a of r.assignments) print(a);
+      print(r.existing);
+      return;
+    }
+    case 'find': {
+      const o = options(rest, { multi: ['query'] });
+      if (!o.query?.length) throw new Error('find needs --query <words> (up to 8)');
+      for (const c of await findChats(client(o), { queries: o.query, limit: o.limit ? Number(o.limit) : undefined })) print(c);
+      return;
+    }
+    case 'propose': {
+      const o = options(rest, { multi: ['source'] });
+      if (o.profile && !PROFILES.includes(o.profile)) throw new Error(`--profile must be ${PROFILES.join(', ')}`);
+      if (o['new-topic'] && o.topic) throw new Error('propose takes --new-topic or --topic, not both');
+      const r = await proposeRun(client(o), {
+        topic: o.topic,
+        newTopic: o['new-topic'] ? { slug: o['new-topic'], name: o.name, description: o.description } : undefined,
+        sources: o.source, profile: o.profile, model: o.model,
         maxShards: o['max-shards'] ? Number(o['max-shards']) : undefined,
       });
       print(r.summary);
@@ -159,7 +182,7 @@ async function main(argv) {
       return;
     }
     default:
-      process.stderr.write('Usage: curation-kit.mjs plan|read|submit|refresh|audit|score|kit … (see the file header)\n');
+      process.stderr.write('Usage: curation-kit.mjs plan|find|propose|read|submit|refresh|audit|score|kit … (see the file header)\n');
       process.exitCode = 2;
   }
 }
