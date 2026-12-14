@@ -1,6 +1,6 @@
 # MP-ADR-018 Amendment 1: the cloud tier reads in three layers
 
-**Status: ADOPTED BY PLANNER (Opus 5.5), PENDING OWNER ACCEPTANCE.** Owner direction 2026-12-07. Work package: `MP-R1-WP09` (realign). Lock: `hosted-account`.
+**Status: ACCEPTED by the owner on 2026-12-09** (at the MP-R1-WP09 Gate L run on `61a87fe`, items A1 to A6 included; adopted by the planner, Opus 5.5, on 2026-12-07). Owner direction 2026-12-07. Work package: `MP-R1-WP09` (realign). Lock: `hosted-account`.
 
 **Authorship and planner-class rule.** A Sonnet-class model drafted this amendment at the owner's request (commit `6bbf21f`). Under the role rule in `AGENTS.md`, a plan, ADR or DAG change from a lower tier is a draft until a planner-class model adopts it and the owner accepts it. On 2026-12-07 a planner-class model (Claude Opus 5.5) audited the draft against `MP-ADR-018`, the code on this branch and the independent review on `6bbf21f`. It **adopts** the draft with the changes listed under "Planner audit". This adoption is **not** owner acceptance. It changes no live setting, grants no account action and merges nothing. The code on this branch implements an adopted amendment that the owner has not accepted yet. It needs independent review by a session that did not write it. Gate L/O cells stay `NOT_RUN` until the owner runs them.
 
@@ -51,9 +51,9 @@ Changed on adoption (all implemented on this branch):
 | A5 | Invariant 3 is new. It states the observed `403` for a granted-then-redacted fetch instead of folding it into invariant 2 (IR finding 3 asked for `400`). | This is the shared MP-7MCP-02 rule, kept on purpose. Changing it only for the cloud tier would split one authority path in two. The reviewer may ask for a follow-up if `400` is preferred. |
 | A6 | A plain-words notice on the Choose chats screen for remote apps (EN + ID): allowed chats are sent to the AI provider, filtering is best-effort (draft follow-up #4). | The owner's grant is the real boundary, so the owner must see what a grant means. Recorded in `docs/ui/evidence/mp-r1-wp09/design-gap-ledger.md`. |
 
-## Companion changes to apply when syncing with `main`
+## Companion changes (applied after owner acceptance)
 
-These files are not on this branch (`MAIN-PLAN.md` lives on `claude/project-plan-review-y4rrmf`, the other two on `main`). **Apply them only after the owner accepts this amendment.** Each one is a text replacement.
+Applied on `integration/r1-curation` by the MP-R1-WP09 Gate L follow-up, after the owner accepted this amendment on 2026-12-09. Each one is a text replacement; kept here as the record of what changed.
 
 **1. `docs/MAIN-PLAN.md` §1, items 3 and 4**
 
@@ -92,7 +92,7 @@ These files are not on this branch (`MAIN-PLAN.md` lives on `claude/project-plan
 1. **Collection label "readable by remote apps"** (for example casual chats), so the owner can allow a whole set at once. Needs a state-schema change (lock `memory-state-schema`, independent review).
 2. **Time-limited grant** ("let this app search everything for one hour"), confirmed with the quick Allow / Deny notification already in WP09, bound to one request and one epoch (T13). Never for chats marked private.
 3. **Layer 2, auto-recall:** background curation with a provenance guard, notes marked "auto".
-4. Apply the companion changes above after owner acceptance.
+4. ~~Apply the companion changes above after owner acceptance.~~ Done (MP-R1-WP09 Gate L follow-up).
 5. Measure cloud `memory_search` latency with masked snippets in the 100K gate.
 
 ## Verification
@@ -105,7 +105,8 @@ Local Windows, 2026-12-07, on the head that carries this text: see the PR body f
 - grant revoke and rotation between pages: `cloud_tier_grant_revoke_or_rotation_mid_paging_fails_the_next_page_closed`;
 - redacted granted source (vault, `--features vault-mcp`): `cloud_tier_redacted_granted_source_has_no_hits_and_fetch_fails_closed`;
 - cloud fetch bounds and catalog wording: `cloud_tier_fetch_is_bounded_tighter_than_local`;
-- curated layer through the envelope: `cloud_tier_reads_curated_memory_through_the_envelope_scoped_and_masked`.
+- curated layer through the envelope: `cloud_tier_reads_curated_memory_through_the_envelope_scoped_and_masked`;
+- the owner's Gate L run end to end (local `topic_propose`, owner publish, masked cloud read of chat A only, revoke, lock), with the runbook chats: `crates/integration-core/tests/wp09_gate_l_rehearsal.rs`.
 
 Unit tests: `remote_read::tests` (snippet window, marker never cut, fallback when the query hit inside a secret, fetch bounds), `secret_shield::tests::masks_vendor_tokens` (including `mpg_*_v1_`), and `state-core/tests/curated_store.rs::curated_reads_serve_only_active_nodes_and_never_leak_superseded_ones`.
 
