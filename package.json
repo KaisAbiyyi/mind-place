@@ -28,7 +28,7 @@
     "marked": "^17.0.1"
   },
   "devDependencies": {
-    "@playwright/test": "^1.64.1",
+    "@playwright/test": "^1.66.0",
     "@tauri-apps/cli": "^2.10.1",
     "@types/jsdom": "^27.0.0",
     "@types/katex": "^0.16.7",
