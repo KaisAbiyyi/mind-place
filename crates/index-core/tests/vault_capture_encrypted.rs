@@ -398,3 +398,305 @@ fn ordinary_vault_save_rejects_every_historical_and_generic_method() {
     // Control: a genuine live capture is still accepted.
     assert!(store.save(capture("2026-10-26T03:00:00Z")).is_ok());
 }
+
+const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+fn parity_capture(provider: &str, at: &str, data_url: Option<&str>) -> Capture {
+    let (conversation_id, source_url) = match provider {
+        "claude" => (
+            "123e4567-e89b-12d3-a456-426614174001",
+            "https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174001",
+        ),
+        _ => (
+            "AbCd1234efGh5678",
+            "https://gemini.google.com/app/AbCd1234efGh5678",
+        ),
+    };
+    serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "provider": provider,
+        "conversation_id": conversation_id,
+        "source_url": source_url,
+        "title": "Synthetic parity capture",
+        "captured_at": at,
+        "capture_method": "automatic-dom",
+        "completeness": "partial",
+        "warnings": [],
+        "messages": [{
+            "id": format!("{provider}:user:fp-0000abcd"),
+            "role": "user",
+            "text": format!("synthetic {provider} parityneedle question"),
+            "format": "plain",
+            "attachments": [{
+                "id": "attachment-1",
+                "name": "diagram.png",
+                "mime_type": "image/png",
+                "data_url": data_url,
+            }]
+        }, {
+            "id": format!("{provider}:assistant:fp-0000beef"),
+            "role": "assistant",
+            "text": "Synthetic **answer**",
+            "format": "markdown",
+            "attachments": []
+        }]
+    }))
+    .unwrap()
+}
+
+fn fresh_vault(
+    secret: &[u8],
+) -> (
+    tempfile::TempDir,
+    SecurityGate,
+    UnlockLease,
+    CryptoVault,
+    mind_place_security::vault::RecoverySecret,
+    mind_place_security::vault::VaultManifest,
+    std::path::PathBuf,
+) {
+    let home = tempfile::tempdir().unwrap();
+    let gate = SecurityGate::open(home.path().join("security.json")).unwrap();
+    gate.initialize(secret).unwrap();
+    let lease = gate.require_unlocked().unwrap();
+    let (vault, recovery, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+    let root = home.path().join("vault");
+    manifest.persist_new(&root).unwrap();
+    (home, gate, lease, vault, recovery, manifest, root)
+}
+
+/// MP-R1-WP09.5 Part E: Claude and Gemini automatic-dom captures keep their
+/// safe inline PNG as an encrypted, content-addressed vault asset that the
+/// reader can decrypt; nothing about the image is stored in plaintext, a
+/// browser-supplied archive path or unsafe media is refused with no write, the
+/// online backup's exact object-tree check accepts the asset, and Lock fails
+/// closed.
+#[test]
+fn claude_and_gemini_automatic_dom_inline_png_becomes_an_encrypted_vault_asset() {
+    let png = format!("data:image/png;base64,{PNG_1X1}");
+    let (home, gate, lease, vault, recovery, manifest, root) =
+        fresh_vault(b"synthetic-wp09-5-asset-secret");
+    let store = VaultCaptureStore::open(&root, vault, &gate, lease).unwrap();
+    let mut saved = Vec::new();
+    for provider in ["claude", "gemini"] {
+        let receipt = store
+            .save(parity_capture(provider, "2026-12-15T03:00:00Z", Some(&png)))
+            .unwrap();
+        assert!(!receipt.unchanged);
+        // Re-observing the same loaded DOM later is the same revision.
+        let again = store
+            .save(parity_capture(provider, "2026-12-15T03:05:00Z", Some(&png)))
+            .unwrap();
+        assert!(again.unchanged, "{provider}");
+        assert_eq!(again.snapshot_id, receipt.snapshot_id);
+        let loaded = store.read(&receipt.id, None).unwrap();
+        assert_eq!(loaded.capture.capture_method, "automatic-dom");
+        let attachment = &loaded.capture.messages[0].attachments[0];
+        assert!(attachment.data_url.is_none(), "{provider}");
+        let name = attachment.asset_path.clone().unwrap();
+        assert!(name.ends_with(".png") && name.len() == 68, "{name}");
+        let asset = store.asset(&receipt.id, &name).unwrap();
+        assert_eq!(asset.mime_type, "image/png");
+        assert_eq!(asset.data_url, png);
+        // Wrong conversation or a forged name never discloses the image.
+        assert!(store.asset(&"0".repeat(64), &name).is_err());
+        assert!(store
+            .asset(&receipt.id, &format!("{}.png", "a".repeat(64)))
+            .is_err());
+        saved.push((receipt, name));
+    }
+    // Same bytes in two conversations are two conversation-bound objects.
+    assert_eq!(saved[0].1, saved[1].1);
+
+    // At rest: no plaintext PNG signature or base64 payload anywhere.
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                assert!(
+                    !bytes.windows(8).any(|w| w == b"\x89PNG\r\n\x1a\n"),
+                    "plaintext PNG in {}",
+                    path.display()
+                );
+                assert!(!bytes
+                    .windows(PNG_1X1.len())
+                    .any(|w| w == PNG_1X1.as_bytes()));
+            }
+        }
+    }
+
+    // Refusals write nothing: SVG data, mismatched type, and a browser path.
+    let objects = |root: &std::path::Path| {
+        let mut count = 0;
+        let mut stack = vec![root.join("archive")];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let before = objects(&root);
+    let mut svg = parity_capture("claude", "2026-12-15T04:00:00Z", None);
+    svg.messages[0].attachments[0].mime_type = "image/svg+xml".into();
+    svg.messages[0].attachments[0].data_url = Some("data:image/svg+xml;base64,PHN2Zy8+".into());
+    assert!(store.save(svg).is_err());
+    let mut mismatched = parity_capture("gemini", "2026-12-15T04:00:00Z", Some(&png));
+    mismatched.messages[0].attachments[0].mime_type = "image/jpeg".into();
+    assert!(store.save(mismatched).is_err());
+    let mut forged = parity_capture("gemini", "2026-12-15T04:00:00Z", None);
+    forged.messages[0].attachments[0].asset_path = Some(saved[1].1.clone());
+    assert!(store.save(forged).is_err());
+    assert_eq!(objects(&root), before);
+
+    // The exact object-tree check of the online backup admits the assets and
+    // the restored vault still decrypts them.
+    let state = store.open_state_store().unwrap();
+    let index = store.open_index_store().unwrap();
+    index
+        .sync_vault_with_check(&store, &state, || Ok(()))
+        .unwrap();
+    assert_eq!(index.search("parityneedle", false, 10).unwrap().len(), 2);
+    drop(state);
+    let verified = CryptoVault::restore_with_recovery(&gate, lease, &manifest, &recovery).unwrap();
+    let backup = home.path().join("portable-bundle");
+    mind_place_index::vault_online_backup::VaultOnlineBackup::create(
+        &gate, lease, &verified, &root, &backup, 1,
+    )
+    .unwrap();
+    let destination = home.path().join("restored-vault");
+    mind_place_index::vault_online_backup::VaultOnlineBackup::restore(
+        &gate,
+        lease,
+        &backup,
+        &destination,
+        &recovery,
+    )
+    .unwrap();
+    let rebuilt = CryptoVault::restore_with_recovery(&gate, lease, &manifest, &recovery).unwrap();
+    let restored = VaultCaptureStore::open(&destination, rebuilt, &gate, lease).unwrap();
+    for (receipt, name) in &saved {
+        assert_eq!(restored.asset(&receipt.id, name).unwrap().data_url, png);
+    }
+
+    gate.lock();
+    for (receipt, name) in &saved {
+        assert!(store.asset(&receipt.id, name).is_err());
+    }
+    assert!(store
+        .save(parity_capture("claude", "2026-12-15T05:00:00Z", Some(&png)))
+        .is_err());
+}
+
+/// An unreferenced asset object planted in the archive tree is still refused
+/// by the online backup's exact inverse-correspondence check.
+#[test]
+fn an_unreferenced_vault_asset_object_still_fails_the_backup_tree_check() {
+    let png = format!("data:image/png;base64,{PNG_1X1}");
+    let (home, gate, lease, vault, _recovery, manifest, root) =
+        fresh_vault(b"synthetic-wp09-5-orphan-secret");
+    let store = VaultCaptureStore::open(&root, vault, &gate, lease).unwrap();
+    store
+        .save(parity_capture("claude", "2026-12-15T03:00:00Z", Some(&png)))
+        .unwrap();
+    let state = store.open_state_store().unwrap();
+    drop(state);
+    let verified = CryptoVault::restore_with_recovery(&gate, lease, &manifest, &_recovery).unwrap();
+    let storage = ImmutableVaultStorage::new(&root, &verified, &gate, lease).unwrap();
+    storage
+        .write_immutable(
+            &gate,
+            lease,
+            ContentKind::Archive,
+            format!("asset/{}/{}.png", "0".repeat(64), "1".repeat(64)).as_bytes(),
+            b"synthetic orphan asset",
+        )
+        .unwrap();
+    assert!(
+        mind_place_index::vault_online_backup::VaultOnlineBackup::create(
+            &gate,
+            lease,
+            &verified,
+            &root,
+            &home.path().join("bundle"),
+            1,
+        )
+        .is_err()
+    );
+}
+
+/// MP-R1-WP09.5 IR P1-2: a live capture owns its image objects, so the online
+/// backup's catalog verification must reject a vault whose referenced
+/// live-capture asset object is (a) missing or (b) has modified ciphertext,
+/// instead of silently producing an incomplete or corrupt backup.
+#[test]
+fn backup_verification_fails_when_a_live_capture_asset_is_missing_or_corrupted() {
+    let png = format!("data:image/png;base64,{PNG_1X1}");
+    for damage in ["missing", "corrupted"] {
+        let (home, gate, lease, vault, recovery, manifest, root) =
+            fresh_vault(b"synthetic-wp09-5-asset-damage-secret");
+        let store = VaultCaptureStore::open(&root, vault, &gate, lease).unwrap();
+        let receipt = store
+            .save(parity_capture("claude", "2026-12-15T03:00:00Z", Some(&png)))
+            .unwrap();
+        let name = store.read(&receipt.id, None).unwrap().capture.messages[0].attachments[0]
+            .asset_path
+            .clone()
+            .unwrap();
+        let verified =
+            CryptoVault::restore_with_recovery(&gate, lease, &manifest, &recovery).unwrap();
+        let object = verified
+            .storage_name(
+                &gate,
+                lease,
+                ContentKind::Archive,
+                format!("asset/{}/{name}", receipt.id).as_bytes(),
+            )
+            .unwrap();
+        let path = root.join("archive").join(&object[..2]).join(&object);
+        assert!(
+            path.is_file(),
+            "{damage}: the asset object must exist first"
+        );
+        // Baseline: the undamaged vault backs up.
+        mind_place_index::vault_online_backup::VaultOnlineBackup::create(
+            &gate,
+            lease,
+            &verified,
+            &root,
+            &home.path().join("baseline-bundle"),
+            1,
+        )
+        .unwrap();
+        match damage {
+            "missing" => fs::remove_file(&path).unwrap(),
+            _ => {
+                let mut bytes = fs::read(&path).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0x01;
+                fs::write(&path, bytes).unwrap();
+            }
+        }
+        assert!(
+            mind_place_index::vault_online_backup::VaultOnlineBackup::create(
+                &gate,
+                lease,
+                &verified,
+                &root,
+                &home.path().join("damaged-bundle"),
+                1,
+            )
+            .is_err(),
+            "{damage} live-capture asset must fail backup verification"
+        );
+    }
+}

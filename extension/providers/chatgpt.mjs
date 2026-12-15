@@ -199,8 +199,8 @@ export function captureConversation(options = {}) {
         attachment.unavailable_reason = 'This inline media type is not supported for safe local capture.';
       } else {
         const encoded = data[2];
-        const validBase64 = encoded.length % 4 === 0
-          && /^(?:[a-z0-9+/]{4})*(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?$/i.test(encoded);
+        const validBase64 = encoded.length > 0 && encoded.length % 4 === 0
+          && /^[a-z0-9+/]*={0,2}$/i.test(encoded) /* linear: a grouped pattern overflows V8's stack above ~3 MiB */;
         const estimate = Math.max(0, Math.floor(encoded.length * 3 / 4) - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0));
         if (!validBase64) {
           attachment.unavailable_reason = 'The inline image data is malformed.';

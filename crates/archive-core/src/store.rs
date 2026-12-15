@@ -394,7 +394,10 @@ pub fn validate_stored_capture(c: &Capture) -> Result<()> {
     }
     match c.provider.as_str() {
         "gemini" => {
-            if !matches!(c.capture_method.as_str(), "manual-dom" | "takeout-import") {
+            if !matches!(
+                c.capture_method.as_str(),
+                "manual-dom" | "automatic-dom" | "takeout-import"
+            ) {
                 return Err(invalid("Invalid Gemini stored capture method"));
             }
         }
@@ -412,7 +415,10 @@ pub fn validate_stored_capture(c: &Capture) -> Result<()> {
             }
         }
         "claude" => {
-            if !matches!(c.capture_method.as_str(), "manual-dom" | "export-import") {
+            if !matches!(
+                c.capture_method.as_str(),
+                "manual-dom" | "automatic-dom" | "export-import"
+            ) {
                 return Err(invalid("Invalid Claude stored capture method"));
             }
         }
@@ -441,9 +447,8 @@ pub fn validate_live_capture(c: &mut Capture) -> Result<()> {
     if c.schema_version != 1 || !matches!(c.provider.as_str(), "chatgpt" | "gemini" | "claude") {
         return Err(invalid("Unsupported archive schema or provider"));
     }
-    if matches!(c.provider.as_str(), "gemini" | "claude") && c.capture_method != "manual-dom" {
-        return Err(invalid("Gemini capture is explicit manual DOM only"));
-    }
+    // MP-ADR-019 D5: ChatGPT, Gemini and Claude share the same live browser
+    // methods. Automatic saving remains loaded-DOM only and always partial.
     if !matches!(c.capture_method.as_str(), "manual-dom" | "automatic-dom") {
         return Err(invalid("Unsupported capture method"));
     }
@@ -919,29 +924,17 @@ impl ArchiveStore {
         checked_dir(&dir.join("assets"))?;
         checked_dir(&dir.join("captures"))?;
         // Validate all supplied images before writing any; references are never fetched.
+        // Same per-capture total as VaultCaptureStore (MAX_INLINE_IMAGE_TOTAL_BYTES).
         let mut assets = Vec::new();
+        let mut inline_total = 0usize;
         for m in &mut capture.messages {
             for a in &mut m.attachments {
                 if let Some(data) = a.data_url.take() {
-                    if data.len() > MAX_IMAGE_BYTES * 4 / 3 + 128 {
-                        return Err(invalid("Inline image exceeds the 8 MiB limit"));
+                    let (name, bytes) = decode_inline_image(&data, &a.mime_type)?;
+                    inline_total = inline_total.saturating_add(bytes.len());
+                    if inline_total > MAX_INLINE_IMAGE_TOTAL_BYTES {
+                        return Err(invalid("Inline images exceed the 16 MiB capture limit"));
                     }
-                    let (prefix, encoded) = data
-                        .split_once(",")
-                        .ok_or_else(|| invalid("Invalid inline image"))?;
-                    let bytes = STANDARD
-                        .decode(encoded)
-                        .map_err(|_| invalid("Invalid inline image encoding"))?;
-                    let (mime, ext) = image_kind(&bytes).ok_or_else(|| {
-                        invalid("Only PNG, JPEG, GIF and WebP image data may be stored inline")
-                    })?;
-                    if prefix != format!("data:{mime};base64")
-                        || a.mime_type != mime
-                        || bytes.len() > MAX_IMAGE_BYTES
-                    {
-                        return Err(invalid("Invalid inline image type or size"));
-                    }
-                    let name = format!("{}.{}", digest(&bytes), ext);
                     a.asset_path = Some(name.clone());
                     assets.push((name, bytes));
                 } else if let Some(name) = &a.asset_path {
@@ -1300,6 +1293,34 @@ impl ArchiveStore {
 
 /// Shared plaintext-in-memory validation for legacy and encrypted image reads.
 /// Never fetch a URL or trust a filename/MIME without byte and digest checks.
+/// Total decoded inline image bytes one live capture may carry (MP-ADR-019 D4).
+pub const MAX_INLINE_IMAGE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decode and verify one browser-supplied inline raster image. Returns the
+/// content-addressed archive asset name (`<sha256>.<ext>`) and the bytes. The
+/// declared data URL type and attachment MIME type must both match the magic
+/// bytes; only PNG, JPEG, GIF and WebP up to 8 MiB are accepted.
+pub fn decode_inline_image(data: &str, declared_mime: &str) -> Result<(String, Vec<u8>)> {
+    if data.len() > MAX_IMAGE_BYTES * 4 / 3 + 128 {
+        return Err(invalid("Inline image exceeds the 8 MiB limit"));
+    }
+    let (prefix, encoded) = data
+        .split_once(',')
+        .ok_or_else(|| invalid("Invalid inline image"))?;
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| invalid("Invalid inline image encoding"))?;
+    let (mime, ext) = image_kind(&bytes)
+        .ok_or_else(|| invalid("Only PNG, JPEG, GIF and WebP image data may be stored inline"))?;
+    if prefix != format!("data:{mime};base64")
+        || declared_mime != mime
+        || bytes.len() > MAX_IMAGE_BYTES
+    {
+        return Err(invalid("Invalid inline image type or size"));
+    }
+    Ok((format!("{}.{}", digest(&bytes), ext), bytes))
+}
+
 pub fn verified_image_asset(name: &str, bytes: &[u8]) -> Result<AssetResult> {
     if !asset_name(name) || bytes.len() > MAX_IMAGE_BYTES {
         return Err(invalid("Invalid archive asset path or size"));

@@ -136,6 +136,7 @@ pub(super) async fn unlock_vault_with_recovery(
     let archive_root = state.archive_root.clone();
     let active_hosted_id = super::hosted_tunnel::active_client_id(&state);
     let commit_gate = state.document_authority_gate.clone();
+    let index_write_gate = state.archive_index_write_gate.clone();
     let shutdown_requested = state.shutdown_requested.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _attempt = owner_unlock_gate
@@ -190,6 +191,7 @@ pub(super) async fn unlock_vault_with_recovery(
                     &security,
                     lease,
                     &commit_gate,
+                    &index_write_gate,
                     &shutdown_requested,
                     &native_capture,
                     &holder,

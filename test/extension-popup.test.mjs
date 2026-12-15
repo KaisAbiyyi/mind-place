@@ -383,25 +383,42 @@ test('manual history routing times out when the active-tab query never settles',
   } finally { controller.destroy(); dom.window.close(); }
 });
 
-test('Claude Save ignores ChatGPT-only history scrolling and submits a partial loaded capture', async () => {
-  const url = 'https://claude.ai/chat/' + conversationId;
-  const page = new JSDOM('<title>Conversation - Claude</title><main>'
+for (const [provider, url, markup] of [
+  ['claude', 'https://claude.ai/chat/' + conversationId, '<title>Conversation - Claude</title><main>'
     + '<div data-testid="user-message" data-message-id="u1">Hello</div>'
-    + '<div data-testid="assistant-message" data-message-id="a1">Hi</div></main>',
-    { url, runScripts: 'outside-only' });
-  page.window.TextEncoder = TextEncoder;
-  const fake = makeChrome({ page, tabUrl: url });
-  const dom = new JSDOM(await readFile(new URL('../extension/popup.html', import.meta.url), 'utf8'), { url: 'chrome-extension://test/popup.html' });
-  const controller = initPopup({ chromeApi: fake.chromeApi, documentRef: dom.window.document });
-  try {
-    await controller.whenIdle();
-    assert.equal(dom.window.document.querySelector('#load-history').checked, true);
-    dom.window.document.querySelector('#save').click();
-    await controller.whenIdle();
-    assert.equal(fake.nativeRequests.length, 1);
-    assert.equal(fake.nativeRequests[0].request.capture.provider, 'claude');
-    assert.equal(fake.nativeRequests[0].request.capture.capture_method, 'manual-dom');
-    assert.equal(fake.nativeRequests[0].request.capture.completeness, 'partial');
-    assert.equal(dom.window.document.querySelector('#load-history').checked, false);
-  } finally { controller.destroy(); dom.window.close(); page.window.close(); }
-});
+    + '<div data-testid="assistant-message" data-message-id="a1">Hi</div></main>'],
+  ['gemini', 'https://gemini.google.com/app/AbCd1234efGh5678', '<title>Conversation - Gemini</title><main>'
+    + '<user-query data-message-id="u1"><div class="query-text">Hello</div></user-query>'
+    + '<model-response data-response-id="a1"><div class="markdown"><p>Hi</p></div></model-response></main>'],
+]) {
+  test(`${provider} Save with history loading starts the bounded worker job; unchecked submits a loaded capture`, async () => {
+    const page = new JSDOM(markup, { url, runScripts: 'outside-only' });
+    page.window.TextEncoder = TextEncoder;
+    const fake = makeChrome({ page, tabUrl: url });
+    const sent = [];
+    fake.chromeApi.runtime.sendMessage = async message => {
+      sent.push(message);
+      if (message.type === 'start-capture') return { job: { operationId: 'op', active: false, phase: 'saved', status: 'Saved locally.', warning: '', messageCount: 2 } };
+      return { job: null };
+    };
+    const dom = new JSDOM(await readFile(new URL('../extension/popup.html', import.meta.url), 'utf8'), { url: 'chrome-extension://test/popup.html' });
+    const controller = initPopup({ chromeApi: fake.chromeApi, documentRef: dom.window.document });
+    try {
+      await controller.whenIdle();
+      const loadHistory = dom.window.document.querySelector('#load-history');
+      assert.equal(loadHistory.checked, true);
+      assert.doesNotMatch(dom.window.document.body.textContent, /ChatGPT messages by scrolling|loaded only\)/);
+      dom.window.document.querySelector('#save').click();
+      await controller.whenIdle();
+      assert.deepEqual(sent.find(message => message.type === 'start-capture'), { type: 'start-capture', loadHistory: true });
+      assert.equal(fake.nativeRequests.length, 0);
+      loadHistory.checked = false;
+      dom.window.document.querySelector('#save').click();
+      await controller.whenIdle();
+      assert.equal(fake.nativeRequests.length, 1);
+      assert.equal(fake.nativeRequests[0].request.capture.provider, provider);
+      assert.equal(fake.nativeRequests[0].request.capture.capture_method, 'manual-dom');
+      assert.equal(fake.nativeRequests[0].request.capture.completeness, 'partial');
+    } finally { controller.destroy(); dom.window.close(); page.window.close(); }
+  });
+}

@@ -1,6 +1,7 @@
 import { resolveCaptureAdapter, captureMatchesIdentity } from './providers/index.mjs';
 import { NATIVE_HOST, validReceipt, withTimeout } from './native.mjs';
-import { AUTO_ORIGINS } from './automatic.mjs';
+import { AUTO_PROVIDERS, AUTO_PROVIDER_ORIGINS } from './automatic.mjs';
+const PROVIDER_NAMES = Object.freeze({ chatgpt: 'ChatGPT', claude: 'Claude', gemini: 'Gemini' });
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalThis.document, saveTimeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
@@ -10,12 +11,14 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
   const loadHistory = documentRef?.querySelector('#load-history');
   const stop = documentRef?.querySelector('#stop');
   const cancel = documentRef?.querySelector('#cancel');
-  const autoSave = documentRef?.querySelector('#auto-save');
-  const autoStatus = documentRef?.querySelector('#auto-status');
+  const autoToggles = Object.fromEntries(AUTO_PROVIDERS.map(provider => [provider, {
+    box: documentRef?.querySelector(`#auto-save-${provider}`),
+    status: documentRef?.querySelector(`#auto-status-${provider}`),
+    flight: null,
+  }]).filter(([, toggle]) => toggle.box));
   if (!button || !status) return { whenIdle: () => Promise.resolve(), destroy() {} };
 
   let inFlight = null;
-  let autoFlight = null;
   let workerJob = null;
   let pollTimer;
   let destroyed = false;
@@ -84,51 +87,70 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
     initializing = false;
     if (!workerJob?.active && !inFlight) button.disabled = false;
   });
-  const renderAutomatic = response => {
-    if (destroyed || !autoSave) return;
-    autoSave.checked = response?.enabled === true;
-    if (autoStatus) autoStatus.textContent = response?.error || (response?.enabled
-      ? response.status?.message || 'ON. Saves loaded messages after changes; never scrolls.'
-      : 'OFF. Use Save this conversation to capture manually.');
+  const setAutoStatus = (provider, text) => { const node = autoToggles[provider]?.status; if (node) node.textContent = text; };
+  const renderProvider = (provider, enabled, statusValue, error) => {
+    const toggle = autoToggles[provider];
+    if (destroyed || !toggle) return;
+    toggle.box.checked = enabled === true;
+    setAutoStatus(provider, error || (enabled ? statusValue?.message || 'ON. Saves loaded messages after changes; never scrolls.' : 'OFF'));
   };
-  const automaticInitialization = autoSave && chromeApi?.runtime?.sendMessage
+  const renderAutomatic = response => {
+    for (const provider of Object.keys(autoToggles)) {
+      renderProvider(provider, response?.providers?.[provider] === true, response?.statusByProvider?.[provider]);
+    }
+  };
+  const anyToggle = Object.keys(autoToggles).length > 0;
+  const automaticInitialization = anyToggle && chromeApi?.runtime?.sendMessage
     ? withTimeout(chromeApi.runtime.sendMessage({ type: 'auto-saving-state' }), 5000)
-      .then(renderAutomatic, error => { if (autoStatus) autoStatus.textContent = `Automatic saving status unavailable: ${String(error?.message ?? error).slice(0, 300)}`; })
-      .finally(() => { if (!destroyed) autoSave.disabled = false; })
+      .then(renderAutomatic, error => {
+        for (const provider of Object.keys(autoToggles)) setAutoStatus(provider, `Status unavailable: ${String(error?.message ?? error).slice(0, 300)}`);
+      })
+      .finally(() => { if (!destroyed) for (const toggle of Object.values(autoToggles)) toggle.box.disabled = false; })
     : Promise.resolve();
-  if (autoSave) autoSave.disabled = true;
-  const onAutoChange = () => {
-    if (autoFlight || !autoSave) return;
-    const requested = autoSave.checked;
-    let activationStage = requested ? 'requesting ChatGPT permission' : 'updating automatic saving';
-    autoSave.disabled = true;
+  for (const toggle of Object.values(autoToggles)) toggle.box.disabled = true;
+  const onAutoChange = event => {
+    const provider = event?.currentTarget?.dataset?.provider ?? event?.target?.dataset?.provider;
+    const toggle = autoToggles[provider];
+    if (!toggle || toggle.flight) return;
+    const requested = toggle.box.checked;
+    const name = PROVIDER_NAMES[provider] ?? provider;
+    let activationStage = requested ? `requesting ${name} permission` : 'updating automatic saving';
+    toggle.box.disabled = true;
     // Request in the checkbox gesture, before any await, as required by Chromium.
+    // Only this provider's own origin is requested.
     let permission;
-    try { permission = requested ? chromeApi.permissions.request({ origins: AUTO_ORIGINS }) : Promise.resolve(true); }
+    try { permission = requested ? chromeApi.permissions.request({ origins: [...AUTO_PROVIDER_ORIGINS[provider]] }) : Promise.resolve(true); }
     catch (error) { permission = Promise.reject(error); }
-    autoFlight = Promise.resolve(permission).then(async granted => {
-      if (!granted) { renderAutomatic({ enabled: false, error: 'OFF. ChatGPT access was not granted.' }); return; }
+    toggle.flight = Promise.resolve(permission).then(async granted => {
+      if (!granted) { renderProvider(provider, false, undefined, `OFF. ${name} access was not granted.`); return; }
       activationStage = 'updating automatic saving';
-      const response = await withTimeout(chromeApi.runtime.sendMessage({ type: 'set-auto-saving', enabled: requested }), 10_000);
+      const response = await withTimeout(chromeApi.runtime.sendMessage({ type: 'set-auto-saving', provider, enabled: requested }), 10_000);
       if (typeof response?.enabled !== 'boolean') throw new Error('The capture worker returned no setting acknowledgement. Reload the extension.');
-      renderAutomatic(response);
+      renderProvider(provider, response.enabled, undefined, response.error);
     }).catch(async error => {
-      if (activationStage === 'requesting ChatGPT permission') autoSave.checked = false;
+      if (activationStage.startsWith('requesting')) toggle.box.checked = false;
       const detail = error?.message === 'MIND_PLACE_TIMEOUT' ? 'The setting acknowledgement timed out.' : String(error?.message ?? error).slice(0, 300);
-      if (autoStatus) autoStatus.textContent = `Could not change automatic saving (${activationStage}): ${detail}`;
-      if (activationStage !== 'requesting ChatGPT permission') {
+      setAutoStatus(provider, `Could not change automatic saving (${activationStage}): ${detail}`);
+      if (!activationStage.startsWith('requesting')) {
         try {
           const current = await withTimeout(chromeApi.runtime.sendMessage({ type: 'auto-saving-state' }), 3000);
-          if (!destroyed && typeof current?.enabled === 'boolean') autoSave.checked = current.enabled;
+          if (!destroyed && typeof current?.providers?.[provider] === 'boolean') toggle.box.checked = current.providers[provider];
         } catch { /* Keep the explicit uncertain acknowledgement visible. */ }
       }
-    }).finally(() => { if (!destroyed) autoSave.disabled = false; autoFlight = null; });
+    }).finally(() => { if (!destroyed) toggle.box.disabled = false; toggle.flight = null; });
   };
-  autoSave?.addEventListener('click', onAutoChange);
+  for (const toggle of Object.values(autoToggles)) toggle.box.addEventListener('click', onAutoChange);
   const onAutoStorage = (changes, area) => {
-    if (destroyed || area !== 'local' || !autoSave) return;
-    if (changes.automaticSavingEnabled) autoSave.checked = changes.automaticSavingEnabled.newValue === true;
-    if (changes.automaticSavingStatus && autoSave.checked && autoStatus) autoStatus.textContent = changes.automaticSavingStatus.newValue?.message || 'ON. Loaded messages only; never scrolls.';
+    if (destroyed || area !== 'local') return;
+    if (changes.automaticSavingProviders) {
+      for (const provider of Object.keys(autoToggles)) autoToggles[provider].box.checked = changes.automaticSavingProviders.newValue?.[provider] === true;
+    }
+    const statusByProvider = changes.automaticSavingStatusByProvider?.newValue;
+    if (statusByProvider) {
+      for (const [provider, value] of Object.entries(statusByProvider)) {
+        if (autoToggles[provider]?.box.checked) setAutoStatus(provider, value?.message || 'ON. Loaded messages only; never scrolls.');
+      }
+    }
   };
   chromeApi.storage?.onChanged?.addListener(onAutoStorage);
 
@@ -270,14 +292,14 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
   };
   button.addEventListener('click', onClick);
   return {
-    whenIdle: () => inFlight ?? autoFlight ?? Promise.all([initialization, automaticInitialization]),
+    whenIdle: () => inFlight ?? Object.values(autoToggles).find(toggle => toggle.flight)?.flight ?? Promise.all([initialization, automaticInitialization]),
     destroy: () => {
       destroyed = true;
       clearTimeout(pollTimer);
       button.removeEventListener('click', onClick);
       stop?.removeEventListener('click', onStop);
       cancel?.removeEventListener('click', onCancel);
-      autoSave?.removeEventListener('click', onAutoChange);
+      for (const toggle of Object.values(autoToggles)) toggle.box.removeEventListener('click', onAutoChange);
       chromeApi.storage?.onChanged?.removeListener(onAutoStorage);
     },
   };

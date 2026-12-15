@@ -362,6 +362,12 @@ fn reclaim_dead_owner_descriptor(archive_root: &std::path::Path, own_port: u16) 
     fs::remove_file(parent.join("capture-ipc-v1.json")).is_ok()
 }
 
+/// Runs after a browser capture committed a NEW revision and its receipt was
+/// answered (MP-R1-WP09.5 Part E). The desktop wires the incremental search
+/// index sync here. It is best-effort: it never changes the committed raw
+/// capture or its receipt, and it must stop on its own once the lease ends.
+pub(super) type AfterNewRevision = Arc<dyn Fn() + Send + Sync>;
+
 impl NativeCaptureIpc {
     pub(super) fn start(
         archive_root: PathBuf,
@@ -369,6 +375,24 @@ impl NativeCaptureIpc {
         security: SecurityGate,
         lease: UnlockLease,
         commit_gate: Arc<Mutex<()>>,
+    ) -> Result<Self, String> {
+        Self::start_with_index_sync(
+            archive_root,
+            writer,
+            security,
+            lease,
+            commit_gate,
+            Arc::new(|| {}),
+        )
+    }
+
+    pub(super) fn start_with_index_sync(
+        archive_root: PathBuf,
+        writer: Arc<VaultCaptureStore>,
+        security: SecurityGate,
+        lease: UnlockLease,
+        commit_gate: Arc<Mutex<()>>,
+        after_new_revision: AfterNewRevision,
     ) -> Result<Self, String> {
         security
             .validate_lease(lease)
@@ -516,6 +540,7 @@ impl NativeCaptureIpc {
                             continue;
                         }
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut new_revision = false;
                         let result = (|| -> Result<serde_json::Value, ()> {
                             security.validate_lease(lease).map_err(|_| ())?;
                             #[cfg(test)]
@@ -552,6 +577,7 @@ impl NativeCaptureIpc {
                             security.validate_lease(lease).map_err(|_| ())?;
                             let receipt = writer.save(capture).map_err(|_| ())?;
                             security.validate_lease(lease).map_err(|_| ())?;
+                            new_revision = !receipt.unchanged;
                             serde_json::to_value(receipt).map_err(|_| ())
                         })();
                         // Never expose verification, key or filesystem details
@@ -610,6 +636,14 @@ impl NativeCaptureIpc {
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
                                 .active_cleared = Some(Instant::now());
+                        }
+                        // The browser already has its receipt. Index sync runs
+                        // outside the commit gate and never on a lock/teardown.
+                        if new_revision
+                            && !terminate.load(Ordering::Acquire)
+                            && security.validate_lease(lease).is_ok()
+                        {
+                            after_new_revision();
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1509,5 +1543,129 @@ mod qualification {
         run_process_probe(&archive_root, "old-session");
         run_process_probe(&archive_root, "allowed");
         drop(next);
+    }
+    /// MP-R1-WP09.5 Part E: a browser capture that commits a new revision is
+    /// searchable through the production post-capture sync without a manual
+    /// rebuild; an unchanged re-save does not sync again, and a capture whose
+    /// sync cannot run (lease gone) keeps its committed receipt.
+    #[test]
+    fn new_browser_revision_is_indexed_once_without_manual_rebuild() {
+        use std::sync::atomic::AtomicUsize;
+        let home = tempfile::tempdir().unwrap();
+        let archive_root = home.path().join("archive-v1");
+        let gate = SecurityGate::open(home.path().join("security-v1.json")).unwrap();
+        gate.initialize(b"synthetic-post-capture-sync").unwrap();
+        let lease = gate.require_unlocked().unwrap();
+        let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+        let vault_root = home.path().join("encrypted-vault-v1");
+        manifest.persist_new(&vault_root).unwrap();
+        let writer = Arc::new(VaultCaptureStore::open(&vault_root, vault, &gate, lease).unwrap());
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let production = crate::post_capture_index_sync(
+            writer.clone(),
+            Arc::new(Mutex::new(())),
+            gate.clone(),
+            lease,
+        );
+        let counted = syncs.clone();
+        let ipc = NativeCaptureIpc::start_with_index_sync(
+            archive_root.clone(),
+            writer.clone(),
+            gate.clone(),
+            lease,
+            Arc::new(Mutex::new(())),
+            Arc::new(move || {
+                production();
+                counted.fetch_add(1, Ordering::AcqRel);
+            }),
+        )
+        .unwrap();
+        let wait_for = |expected: usize| {
+            let started = Instant::now();
+            while syncs.load(Ordering::Acquire) < expected {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "sync never ran"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let origin = format!("chrome-extension://{}/", extension_id());
+        let first = mind_place_capture_host::ipc::forward_capture(
+            &archive_root,
+            &origin,
+            synthetic_capture(),
+        )
+        .unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["unchanged"], false);
+        wait_for(1);
+        let index = writer.open_index_store().unwrap();
+        let hits = index.search("synthetic", false, 5).unwrap();
+        assert!(!hits.is_empty(), "a new capture must be searchable at once");
+        assert!(hits
+            .iter()
+            .all(|hit| hit.archive_id == first["id"].as_str().unwrap()));
+
+        let again = mind_place_capture_host::ipc::forward_capture(
+            &archive_root,
+            &origin,
+            synthetic_capture(),
+        )
+        .unwrap();
+        assert_eq!(again["unchanged"], true);
+        // The worker answers before it would sync; give it time to (not) run.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(syncs.load(Ordering::Acquire), 1);
+        drop(ipc);
+    }
+
+    /// MP-R1-WP09.5 IR P1-1: the post-capture sync takes the disclosure
+    /// (privacy reader) fence BEFORE the archive index write gate, the same
+    /// order as refresh/rebuild and import sync. While an exclusive privacy
+    /// transition (redaction/forget) holds the fence, the hook must wait
+    /// without holding the index gate, then finish once the fence is released.
+    #[test]
+    fn post_capture_sync_takes_disclosure_fence_before_index_gate() {
+        use mind_place_security::vault_fence::VaultWriterFence;
+        use std::sync::mpsc;
+        let home = tempfile::tempdir().unwrap();
+        let gate = SecurityGate::open(home.path().join("security-v1.json")).unwrap();
+        gate.initialize(b"synthetic-post-capture-lock-order")
+            .unwrap();
+        let lease = gate.require_unlocked().unwrap();
+        let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+        let vault_root = home.path().join("encrypted-vault-v1");
+        manifest.persist_new(&vault_root).unwrap();
+        let writer = Arc::new(VaultCaptureStore::open(&vault_root, vault, &gate, lease).unwrap());
+        // A committed revision so the sync has to read through the fence.
+        writer.save(synthetic_capture()).unwrap();
+        let index_gate = Arc::new(Mutex::new(()));
+        let hook =
+            crate::post_capture_index_sync(writer.clone(), index_gate.clone(), gate.clone(), lease);
+
+        let redaction = VaultWriterFence::privacy(&vault_root).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            hook();
+            done_tx.send(()).unwrap();
+        });
+        // The hook is now parked on the disclosure fence.
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the hook must wait for the exclusive privacy transition"
+        );
+        assert!(
+            index_gate.try_lock().is_ok(),
+            "the hook must not hold the index write gate while it waits for the disclosure fence"
+        );
+        drop(redaction);
+        done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the hook must finish once the privacy fence is released");
+        worker.join().unwrap();
+        let index = writer.open_index_store().unwrap();
+        assert!(!index.search("synthetic", false, 5).unwrap().is_empty());
     }
 }

@@ -998,12 +998,51 @@ fn owner_session_present(
             .is_some()
 }
 
+/// MP-R1-WP09.5 Part E: a browser capture that committed a new revision is
+/// made searchable at once by an incremental encrypted index sync, serialized
+/// with every other archive-index writer. The lease is rechecked before every
+/// source, so Lock cancels it; a failure leaves the committed raw capture
+/// untouched (Rebuild search can always derive the index again) and is never
+/// reported with content, keys or paths.
+fn post_capture_index_sync(
+    writer: Arc<VaultCaptureStore>,
+    index_write_gate: Arc<Mutex<()>>,
+    security: SecurityGate,
+    lease: UnlockLease,
+) -> native_capture_ipc::AfterNewRevision {
+    Arc::new(move || {
+        // Lock order matches refresh/rebuild_archive_index and
+        // sync_index_after_import: disclosure (privacy reader) fence FIRST,
+        // archive index write gate SECOND. The reverse order can deadlock
+        // (AB-BA) against a queued redaction/forget.
+        let synced = writer.disclosure_fence().and_then(|_privacy| {
+            serialized_archive_index_writer(&index_write_gate, &security, lease, || {
+                let authority = writer.open_state_store()?;
+                let index = writer.open_index_store()?;
+                index.sync_vault_with_check(&writer, &authority, || {
+                    security
+                        .validate_lease(lease)
+                        .map_err(|_| IndexError::Revoked)
+                })?;
+                Ok(())
+            })
+        });
+        if let Err(error) = synced {
+            eprintln!(
+                "mind-place: post-capture index sync deferred ({})",
+                error.code()
+            );
+        }
+    })
+}
+
 fn publish_owner_capture_with_hook(
     archive_root: PathBuf,
     writer: Arc<VaultCaptureStore>,
     security: &SecurityGate,
     lease: UnlockLease,
     commit_gate: &Arc<Mutex<()>>,
+    index_write_gate: &Arc<Mutex<()>>,
     shutdown_requested: &AtomicBool,
     native_capture: &Arc<Mutex<Option<native_capture_ipc::NativeCaptureIpc>>>,
     vault: &Arc<Mutex<Option<Arc<VaultCaptureStore>>>>,
@@ -1026,12 +1065,18 @@ fn publish_owner_capture_with_hook(
     // This callback is a no-op in production; tests use it to force a
     // deterministic overlap while the real publication gate is held.
     before_start();
-    let receiver = native_capture_ipc::NativeCaptureIpc::start(
+    let receiver = native_capture_ipc::NativeCaptureIpc::start_with_index_sync(
         archive_root,
         writer.clone(),
         security.clone(),
         lease,
         commit_gate.clone(),
+        post_capture_index_sync(
+            writer.clone(),
+            index_write_gate.clone(),
+            security.clone(),
+            lease,
+        ),
     )?;
     if let Err(error) = security.validate_lease(lease) {
         // A live receiver's Drop joins a worker which may need commit_gate.
@@ -1054,6 +1099,7 @@ fn publish_owner_capture(
     security: &SecurityGate,
     lease: UnlockLease,
     commit_gate: &Arc<Mutex<()>>,
+    index_write_gate: &Arc<Mutex<()>>,
     shutdown_requested: &AtomicBool,
     native_capture: &Arc<Mutex<Option<native_capture_ipc::NativeCaptureIpc>>>,
     vault: &Arc<Mutex<Option<Arc<VaultCaptureStore>>>>,
@@ -1065,6 +1111,7 @@ fn publish_owner_capture(
         security,
         lease,
         commit_gate,
+        index_write_gate,
         shutdown_requested,
         native_capture,
         vault,
@@ -1089,6 +1136,7 @@ async fn unlock_security(
         let archive_root = state.archive_root.clone();
         let active_hosted_id = hosted_tunnel::active_client_id(&state);
         let commit_gate = state.document_authority_gate.clone();
+        let index_write_gate = state.archive_index_write_gate.clone();
         let shutdown_requested = state.shutdown_requested.clone();
         return tauri::async_runtime::spawn_blocking(move || {
             let _attempt = owner_unlock_gate
@@ -1158,6 +1206,7 @@ async fn unlock_security(
                 &security,
                 lease,
                 &commit_gate,
+                &index_write_gate,
                 &shutdown_requested,
                 &native_capture,
                 &vault,
@@ -2090,6 +2139,7 @@ mod shutdown_race_regression_tests {
                 &self.state.security,
                 self.lease,
                 &self.state.document_authority_gate,
+                &self.state.archive_index_write_gate,
                 &self.state.shutdown_requested,
                 &self.state.native_capture,
                 &self.state.vault,
@@ -2168,6 +2218,7 @@ mod shutdown_race_regression_tests {
                 &publisher_state.security,
                 lease,
                 &publisher_state.document_authority_gate,
+                &publisher_state.archive_index_write_gate,
                 &publisher_state.shutdown_requested,
                 &publisher_state.native_capture,
                 &publisher_state.vault,
@@ -2230,6 +2281,7 @@ mod shutdown_race_regression_tests {
                 &state.security,
                 lease,
                 &state.document_authority_gate,
+                &state.archive_index_write_gate,
                 &state.shutdown_requested,
                 &state.native_capture,
                 &state.vault,
@@ -2354,6 +2406,7 @@ mod shutdown_race_regression_tests {
             &fixture.state.security,
             current,
             &fixture.state.document_authority_gate,
+            &fixture.state.archive_index_write_gate,
             &fixture.state.shutdown_requested,
             &fixture.state.native_capture,
             &fixture.state.vault,
