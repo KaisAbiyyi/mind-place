@@ -277,7 +277,9 @@ for (const provider of ['claude', 'gemini']) {
   test(`${provider}: attachment references are capped across collected windows`, async () => {
     const page = virtualPage(provider, { media: true });
     try {
-      const result = await page.run();
+      // 16 images per turn make each read heavy; give the job room so the cap,
+      // not the time budget, is what ends collection on a loaded CI machine.
+      const result = await page.run({ maxDurationMs: 30000 });
       assert.equal(result.ok, true, result.error);
       assert.equal(result.capture.messages.reduce((sum, message) => sum + message.attachments.length, 0), 120);
       assert.match(result.capture.warnings.join(' '), /first 120 collected attachments/);

@@ -121,6 +121,19 @@ for (const provider of ["claude", "gemini"] as const) {
     assert.equal(view.querySelector("a")?.getAttribute("href"), "https://example.com/a%28b%29");
     assert.equal(view.querySelectorAll("a").length, 1);
   });
+
+  test(`${provider}: pipes and backslashes in table cells never split or leak escapes`, () => {
+    const [, answer] = capture(provider, "q",
+      "<table><tr><th>Text</th><th>Code</th><th>Plain code</th></tr>"
+      + "<tr><td>a \\| b \\ c</td><td><code>x | y</code></td><td><code>z</code></td></tr></table>"
+      + "<p>Outside a \\| b</p>");
+    const view = rendered(answer);
+    const cells = [...view.querySelectorAll("td")].map(cell => cell.textContent);
+    assert.deepEqual(cells, ["a \\| b \\ c", "x | y", "z"]);
+    assert.equal(view.querySelectorAll("tr")[1].children.length, 3);
+    assert.equal(view.querySelector("td:nth-child(3) code")?.textContent, "z");
+    assert.equal(view.querySelector("p")?.textContent, "Outside a \\| b");
+  });
 }
 
 test("claude: artifact cards stay in place as placeholders and the exact old Claude text is unchanged for the owner", () => {

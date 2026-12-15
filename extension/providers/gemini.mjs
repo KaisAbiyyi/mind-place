@@ -124,7 +124,7 @@ export function captureGeminiConversation(options = {}) {
     } catch { return null; }
   };
   const escapeInline = value => value
-    .replace(/[\\`*_[\]<>~]/g, '\\$&')
+    .replace(/[\\`*_[\]<>~|]/g, '\\$&')
     .replace(/&(?=#?[a-z0-9]+;)/gi, '\\&');
   // Collapsed prose cannot contain newlines, so only the start of a text run can
   // look like a block marker. Escaping it is visually harmless anywhere in a line.
@@ -179,7 +179,7 @@ export function captureGeminiConversation(options = {}) {
       const rows = [...element.querySelectorAll('tr')].filter(row => row.closest('table') === element && !skipped(row, root));
       const cells = rows.map(row => [...row.children].filter(cell => /^(td|th)$/i.test(cell.tagName))
         .map(cell => [...cell.childNodes].map(child => walk(child, { ...ctx, table: true })).join('')
-          .replace(/\s*\n\s*/g, ' ').replace(/\|/g, '\\|').trim()));
+          .replace(/\s*\n\s*/g, ' ').trim()));
       const width = Math.max(0, ...cells.map(row => row.length));
       if (!width) return '';
       const line = row => `| ${Array.from({ length: width }, (_, index) => row[index] ?? '').join(' | ')} |`;
@@ -214,6 +214,8 @@ export function captureGeminiConversation(options = {}) {
       if (tag === 'hr') return block('---');
       if (tag === 'pre' && ctx.table) {
         const source = (element.textContent ?? '').replace(/\s+/g, ' ').trim();
+        // A pipe would split the GFM cell; keep the text, escaped, instead of a code span.
+        if (source.includes('|')) return escapeInline(source);
         const ticks = '`'.repeat(Math.max(0, ...[...source.matchAll(/`+/g)].map(match => match[0].length)) + 1);
         return source ? `${ticks} ${source} ${ticks}` : '';
       }
@@ -225,6 +227,7 @@ export function captureGeminiConversation(options = {}) {
       if (tag === 'code') {
         const source = (element.textContent ?? '').replace(/\s+/g, ' ');
         if (!source.trim()) return '';
+        if (ctx.table && source.includes('|')) return escapeInline(source);
         const ticks = '`'.repeat(Math.max(0, ...[...source.matchAll(/`+/g)].map(match => match[0].length)) + 1);
         const pad = /^`|`$/.test(source) ? ' ' : '';
         return `${ticks}${pad}${source}${pad}${ticks}`;
