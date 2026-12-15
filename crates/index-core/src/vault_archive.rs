@@ -667,6 +667,15 @@ impl VaultCaptureStore {
         format!("capture/{archive_id}/{snapshot_id}")
     }
 
+    /// Identity of one content-addressed inline image of a live capture
+    /// (MP-R1-WP09.5 Part E). Sealed as an `Archive` object whose AEAD binding
+    /// and keyed filename are separated from capture objects by this prefix
+    /// and bound to its conversation, so an asset can never be read through
+    /// another conversation or mistaken for capture evidence.
+    pub(crate) fn asset_identity(archive_id: &str, name: &str) -> String {
+        format!("asset/{archive_id}/{name}")
+    }
+
     /// Map an archive conversation back to its versioned state authority.
     /// Unindexed legacy import types have no provider canonical identity here;
     /// migration/unsupported-provider policy is a separate release gate.
@@ -740,6 +749,33 @@ impl VaultCaptureStore {
         }
         // One shared identity implementation for both stores (archive-core).
         let id = archive_id(&capture.provider, &capture.conversation_id);
+        // Part E: a live capture's safe inline raster images become encrypted,
+        // content-addressed asset objects, exactly like `ArchiveStore::save`.
+        // Every image is verified before anything is written. The browser never
+        // supplies an archive path. A consented migration stays byte-exact.
+        let mut assets: Vec<(String, Vec<u8>)> = Vec::new();
+        if !migration {
+            let mut total = 0usize;
+            for message in &mut capture.messages {
+                for attachment in &mut message.attachments {
+                    if attachment.asset_path.is_some() {
+                        return Err(IndexError::InvalidEvidence);
+                    }
+                    if let Some(data) = attachment.data_url.take() {
+                        let (name, bytes) =
+                            mind_place_archive::decode_inline_image(&data, &attachment.mime_type)?;
+                        total = total.saturating_add(bytes.len());
+                        if total > mind_place_archive::MAX_INLINE_IMAGE_TOTAL_BYTES {
+                            return Err(IndexError::InvalidEvidence);
+                        }
+                        attachment.asset_path = Some(name.clone());
+                        if !assets.iter().any(|(known, _)| known == &name) {
+                            assets.push((name, bytes));
+                        }
+                    }
+                }
+            }
+        }
         // Observation timestamps do not mint a new immutable revision.
         let mut normalized = capture.clone();
         normalized.captured_at.clear();
@@ -810,6 +846,21 @@ impl VaultCaptureStore {
             return Err(IndexError::InvalidEvidence);
         }
         let storage = self.storage()?;
+        // Assets are published before the capture that references them, so a
+        // committed revision never points at a missing image. Identical bytes
+        // adopt the existing object; a crash leaves only unreferenced
+        // ciphertext that the next identical save adopts.
+        for (name, bytes) in &assets {
+            storage
+                .write_immutable(
+                    &self.gate,
+                    self.lease,
+                    ContentKind::Archive,
+                    Self::asset_identity(&id, name).as_bytes(),
+                    bytes,
+                )
+                .map_err(|_| IndexError::InvalidEvidence)?;
+        }
         let previous_current_identity = if migration {
             db.query_row(
                 "SELECT capture.identity
@@ -1185,6 +1236,32 @@ impl VaultCaptureStore {
             &conversation.capture.conversation_id,
         )?;
         let storage = self.storage()?;
+        // Live captures (Part E) keep their images as vault asset objects;
+        // migrated legacy captures keep them in the raw legacy inventory.
+        let identity = Self::asset_identity(archive_id, name);
+        if storage
+            .contains(
+                &self.gate,
+                self.lease,
+                ContentKind::Archive,
+                identity.as_bytes(),
+            )
+            .map_err(|_| IndexError::InvalidEvidence)?
+        {
+            let bytes = storage
+                .read(
+                    &self.gate,
+                    self.lease,
+                    ContentKind::Archive,
+                    identity.as_bytes(),
+                )
+                .map_err(|_| IndexError::InvalidEvidence)?;
+            let image = mind_place_archive::verified_image_asset(name, &bytes)?;
+            self.gate
+                .validate_lease(self.lease)
+                .map_err(|_| IndexError::Revoked)?;
+            return Ok(image);
+        }
         let inventory = crate::vault_legacy_objects::RawLegacyInventory::read(
             &self.root,
             &self.vault,
@@ -1416,6 +1493,33 @@ impl VaultCaptureStore {
                     snapshot_identity(&capture).map_err(|_| IndexError::InvalidEvidence)?;
                 let warnings: Vec<String> = serde_json::from_str(&row.get::<_, String>(10)?)
                     .map_err(|_| IndexError::InvalidEvidence)?;
+                // Part E asset objects of this revision are expected objects
+                // too, so the exact object-tree check still rejects any
+                // unreferenced ciphertext. Migrated legacy images live in the
+                // raw legacy inventory and are listed by it instead.
+                for message in &capture.messages {
+                    for attachment in &message.attachments {
+                        let Some(name) = &attachment.asset_path else {
+                            continue;
+                        };
+                        let asset = Self::asset_identity(&id, name);
+                        if storage
+                            .contains(gate, lease, ContentKind::Archive, asset.as_bytes())
+                            .map_err(|_| IndexError::InvalidEvidence)?
+                        {
+                            expected.archive.insert(
+                                vault
+                                    .storage_name(
+                                        gate,
+                                        lease,
+                                        ContentKind::Archive,
+                                        asset.as_bytes(),
+                                    )
+                                    .map_err(|_| IndexError::InvalidEvidence)?,
+                            );
+                        }
+                    }
+                }
                 if id != expected_id
                     || snapshot != expected_snapshot
                     || capture.provider != row.get::<_, String>(3)?

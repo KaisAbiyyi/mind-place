@@ -928,25 +928,7 @@ impl ArchiveStore {
         for m in &mut capture.messages {
             for a in &mut m.attachments {
                 if let Some(data) = a.data_url.take() {
-                    if data.len() > MAX_IMAGE_BYTES * 4 / 3 + 128 {
-                        return Err(invalid("Inline image exceeds the 8 MiB limit"));
-                    }
-                    let (prefix, encoded) = data
-                        .split_once(",")
-                        .ok_or_else(|| invalid("Invalid inline image"))?;
-                    let bytes = STANDARD
-                        .decode(encoded)
-                        .map_err(|_| invalid("Invalid inline image encoding"))?;
-                    let (mime, ext) = image_kind(&bytes).ok_or_else(|| {
-                        invalid("Only PNG, JPEG, GIF and WebP image data may be stored inline")
-                    })?;
-                    if prefix != format!("data:{mime};base64")
-                        || a.mime_type != mime
-                        || bytes.len() > MAX_IMAGE_BYTES
-                    {
-                        return Err(invalid("Invalid inline image type or size"));
-                    }
-                    let name = format!("{}.{}", digest(&bytes), ext);
+                    let (name, bytes) = decode_inline_image(&data, &a.mime_type)?;
                     a.asset_path = Some(name.clone());
                     assets.push((name, bytes));
                 } else if let Some(name) = &a.asset_path {
@@ -1305,6 +1287,34 @@ impl ArchiveStore {
 
 /// Shared plaintext-in-memory validation for legacy and encrypted image reads.
 /// Never fetch a URL or trust a filename/MIME without byte and digest checks.
+/// Total decoded inline image bytes one live capture may carry (MP-ADR-019 D4).
+pub const MAX_INLINE_IMAGE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decode and verify one browser-supplied inline raster image. Returns the
+/// content-addressed archive asset name (`<sha256>.<ext>`) and the bytes. The
+/// declared data URL type and attachment MIME type must both match the magic
+/// bytes; only PNG, JPEG, GIF and WebP up to 8 MiB are accepted.
+pub fn decode_inline_image(data: &str, declared_mime: &str) -> Result<(String, Vec<u8>)> {
+    if data.len() > MAX_IMAGE_BYTES * 4 / 3 + 128 {
+        return Err(invalid("Inline image exceeds the 8 MiB limit"));
+    }
+    let (prefix, encoded) = data
+        .split_once(',')
+        .ok_or_else(|| invalid("Invalid inline image"))?;
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| invalid("Invalid inline image encoding"))?;
+    let (mime, ext) = image_kind(&bytes)
+        .ok_or_else(|| invalid("Only PNG, JPEG, GIF and WebP image data may be stored inline"))?;
+    if prefix != format!("data:{mime};base64")
+        || declared_mime != mime
+        || bytes.len() > MAX_IMAGE_BYTES
+    {
+        return Err(invalid("Invalid inline image type or size"));
+    }
+    Ok((format!("{}.{}", digest(&bytes), ext), bytes))
+}
+
 pub fn verified_image_asset(name: &str, bytes: &[u8]) -> Result<AssetResult> {
     if !asset_name(name) || bytes.len() > MAX_IMAGE_BYTES {
         return Err(invalid("Invalid archive asset path or size"));
