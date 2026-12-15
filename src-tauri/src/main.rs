@@ -1011,15 +1011,21 @@ fn post_capture_index_sync(
     lease: UnlockLease,
 ) -> native_capture_ipc::AfterNewRevision {
     Arc::new(move || {
-        let synced = serialized_archive_index_writer(&index_write_gate, &security, lease, || {
-            let authority = writer.open_state_store()?;
-            let index = writer.open_index_store()?;
-            index.sync_vault_with_check(&writer, &authority, || {
-                security
-                    .validate_lease(lease)
-                    .map_err(|_| IndexError::Revoked)
-            })?;
-            Ok(())
+        // Lock order matches refresh/rebuild_archive_index and
+        // sync_index_after_import: disclosure (privacy reader) fence FIRST,
+        // archive index write gate SECOND. The reverse order can deadlock
+        // (AB-BA) against a queued redaction/forget.
+        let synced = writer.disclosure_fence().and_then(|_privacy| {
+            serialized_archive_index_writer(&index_write_gate, &security, lease, || {
+                let authority = writer.open_state_store()?;
+                let index = writer.open_index_store()?;
+                index.sync_vault_with_check(&writer, &authority, || {
+                    security
+                        .validate_lease(lease)
+                        .map_err(|_| IndexError::Revoked)
+                })?;
+                Ok(())
+            })
         });
         if let Err(error) = synced {
             eprintln!(

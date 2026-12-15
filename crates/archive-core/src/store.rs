@@ -924,11 +924,17 @@ impl ArchiveStore {
         checked_dir(&dir.join("assets"))?;
         checked_dir(&dir.join("captures"))?;
         // Validate all supplied images before writing any; references are never fetched.
+        // Same per-capture total as VaultCaptureStore (MAX_INLINE_IMAGE_TOTAL_BYTES).
         let mut assets = Vec::new();
+        let mut inline_total = 0usize;
         for m in &mut capture.messages {
             for a in &mut m.attachments {
                 if let Some(data) = a.data_url.take() {
                     let (name, bytes) = decode_inline_image(&data, &a.mime_type)?;
+                    inline_total = inline_total.saturating_add(bytes.len());
+                    if inline_total > MAX_INLINE_IMAGE_TOTAL_BYTES {
+                        return Err(invalid("Inline images exceed the 16 MiB capture limit"));
+                    }
                     a.asset_path = Some(name.clone());
                     assets.push((name, bytes));
                 } else if let Some(name) = &a.asset_path {

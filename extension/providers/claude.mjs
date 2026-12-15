@@ -303,7 +303,7 @@ export function captureClaudeConversation(options = {}) {
         return { attachment, inlineBytes };
       }
       const encoded = data[2];
-      const validBase64 = encoded.length % 4 === 0 && /^[a-z0-9+/]*={0,2}$/i.test(encoded) /* linear: a grouped pattern overflows V8's stack above ~3 MiB */;
+      const validBase64 = encoded.length > 0 && encoded.length % 4 === 0 && /^[a-z0-9+/]*={0,2}$/i.test(encoded) /* linear: a grouped pattern overflows V8's stack above ~3 MiB */;
       const estimate = Math.max(0, Math.floor(encoded.length * 3 / 4) - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0));
       if (!validBase64) attachment.unavailable_reason = 'The inline image data is malformed.';
       else if (estimate > MAX_INLINE_IMAGE_BYTES || inlineBytes + estimate > MAX_INLINE_MEDIA_BYTES) attachment.unavailable_reason = 'The inline image exceeds the capture size limit.';
@@ -330,6 +330,9 @@ export function captureClaudeConversation(options = {}) {
   const decorative = image => image.closest('button,header,nav,aside,[role="button"],[aria-hidden="true"],[role="presentation"]')
     || image.getAttribute('role') === 'presentation' || image.getAttribute('aria-hidden') === 'true'
     || ['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; });
+  const decorativeInChip = (image, chip) => image.getAttribute('role') === 'presentation' || image.getAttribute('aria-hidden') === 'true'
+    || ['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; })
+    || (() => { const ancestor = image.parentElement?.closest('[aria-hidden="true"],[role="presentation"]'); return Boolean(ancestor) && ancestor !== chip && chip.contains(ancestor); })();
   const chipSelector = '[data-testid*="file-thumbnail" i],[data-testid*="attachment" i]:not(a),[data-testid*="artifact" i],[data-testid*="file-card" i]';
   // File and artifact chips are read in place (some are buttons). Their content is
   // never fetched; a readable link or thumbnail inside is used as the reference.
@@ -339,7 +342,9 @@ export function captureClaudeConversation(options = {}) {
       || chip.querySelector('[data-testid*="title" i],[class*="title" i],[class*="name" i]')?.textContent
       || chip.textContent).replace(/^(?:open|view|preview)\s+/i, '').slice(0, 120) || (artifact ? 'Claude artifact' : 'Uploaded file');
     const link = [...chip.querySelectorAll('a[href]')].find(anchor => /^https?:\/\//i.test(anchor.getAttribute('href') ?? ''));
-    const image = chip.querySelector('img[src]');
+    // A small file-type icon inside a card is not the attachment (IR P2-3). The chip
+    // itself may be a button, so only icon traits inside the chip are tested here.
+    const image = [...chip.querySelectorAll('img[src]')].find(img => !decorativeInChip(img, chip));
     return { artifact, label, media: link ?? image ?? null };
   };
   const chipPlaceholder = chip => {

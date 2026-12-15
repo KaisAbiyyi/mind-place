@@ -754,3 +754,34 @@ fn plaintext_store_ids_match_the_shared_identity_golden_values() {
         mind_place_archive::snapshot_identity(&capture).unwrap()
     );
 }
+
+/// MP-R1-WP09.5 IR P2-2: the legacy store enforces the same 16 MiB per-capture
+/// inline image total as the encrypted vault store, and writes nothing when the
+/// total is exceeded even though every single image is under 8 MiB.
+#[test]
+fn inline_images_over_the_16_mib_capture_total_are_rejected_without_writes() {
+    use base64::Engine as _;
+    let dir = tempdir().unwrap();
+    let store = ArchiveStore::open(dir.path()).unwrap();
+    let mut c = capture();
+    for index in 0..3u8 {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(6 * 1024 * 1024 - 64, index);
+        let data = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        c.messages[0].attachments.push(Attachment {
+            id: format!("img-{index}"),
+            name: format!("big-{index}.png"),
+            mime_type: "image/png".into(),
+            source_url: None,
+            data_url: Some(data),
+            asset_path: None,
+            unavailable_reason: None,
+        });
+    }
+    let error = store.save(c).unwrap_err();
+    assert!(error.to_string().contains("16 MiB"), "{error}");
+    assert!(store.list("").unwrap().is_empty());
+}

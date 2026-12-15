@@ -149,6 +149,29 @@ test('browser revocation of one origin disables only the provider that lost acce
   assert.equal(fake.chrome.scripting.registered.has('mind-place-loaded-auto-save-gemini'), false);
 });
 
+test('concurrent toggles of two providers never overwrite each other (IR P2-1)', async () => {
+  const fake = await fixture();
+  await fake.chrome.permissions.request({ origins: [...AUTO_PROVIDER_ORIGINS.claude] });
+  await fake.chrome.permissions.request({ origins: [...AUTO_PROVIDER_ORIGINS.gemini] });
+  // A slow storage read widens the read-modify-write window so an unserialized
+  // writer would lose one of the two updates.
+  const local = fake.chrome.storage.local;
+  const get = local.get;
+  local.get = async keys => { const value = await get(keys); await pause(15); return value; };
+  const [claude, gemini] = await Promise.all([
+    fake.send({ type: 'set-auto-saving', provider: 'claude', enabled: true }),
+    fake.send({ type: 'set-auto-saving', provider: 'gemini', enabled: true }),
+  ]);
+  assert.equal(claude.enabled, true);
+  assert.equal(gemini.enabled, true);
+  assert.deepEqual(fake.stored.automaticSavingProviders, { chatgpt: false, claude: true, gemini: true });
+  await Promise.all([
+    fake.send({ type: 'set-auto-saving', provider: 'claude', enabled: false }),
+    fake.send({ type: 'set-auto-saving', provider: 'gemini', enabled: false }),
+  ]);
+  assert.deepEqual(fake.stored.automaticSavingProviders, { chatgpt: false, claude: false, gemini: false });
+});
+
 test('Gemini automatic capture is loaded-only, deduplicated and recorded per provider', async () => {
   const fake = await fixture();
   await fake.enable('gemini');

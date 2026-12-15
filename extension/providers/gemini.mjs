@@ -309,7 +309,7 @@ export function captureGeminiConversation(options = {}) {
         return { attachment, inlineBytes };
       }
       const encoded = data[2];
-      const validBase64 = encoded.length % 4 === 0 && /^[a-z0-9+/]*={0,2}$/i.test(encoded) /* linear: a grouped pattern overflows V8's stack above ~3 MiB */;
+      const validBase64 = encoded.length > 0 && encoded.length % 4 === 0 && /^[a-z0-9+/]*={0,2}$/i.test(encoded) /* linear: a grouped pattern overflows V8's stack above ~3 MiB */;
       const estimate = Math.max(0, Math.floor(encoded.length * 3 / 4) - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0));
       if (!validBase64) attachment.unavailable_reason = 'The inline image data is malformed.';
       else if (estimate > MAX_INLINE_IMAGE_BYTES || inlineBytes + estimate > MAX_INLINE_MEDIA_BYTES) attachment.unavailable_reason = 'The inline image exceeds the capture size limit.';
@@ -336,6 +336,9 @@ export function captureGeminiConversation(options = {}) {
   const decorative = image => image.closest('button,header,nav,aside,[role="button"],[aria-hidden="true"],[role="presentation"]')
     || image.getAttribute('role') === 'presentation' || image.getAttribute('aria-hidden') === 'true'
     || ['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; });
+  const decorativeInChip = (image, chip) => image.getAttribute('role') === 'presentation' || image.getAttribute('aria-hidden') === 'true'
+    || ['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; })
+    || (() => { const ancestor = image.parentElement?.closest('[aria-hidden="true"],[role="presentation"]'); return Boolean(ancestor) && ancestor !== chip && chip.contains(ancestor); })();
   const chipSelector = '[data-test-id*="uploaded-file" i]:not(a):not(img),[data-test-id*="file-chip" i]:not(a):not(img),[data-test-id*="attachment" i]:not(a):not(img),.file-preview,.attachment-container,immersive-entry-chip,[data-test-id*="immersive" i]:not(a)';
   // Uploaded-file chips and Canvas entries are read in place. Their content is never
   // fetched; a readable link or preview image inside is used as the reference.
@@ -346,7 +349,9 @@ export function captureGeminiConversation(options = {}) {
       || chip.querySelector('[data-test-id*="name" i],[data-test-id*="title" i],[class*="title" i],[class*="name" i]')?.textContent
       || chip.textContent).replace(/^(?:open|view|preview)\s+/i, '').slice(0, 120) || (artifact ? 'Gemini Canvas' : 'Uploaded file');
     const link = [...chip.querySelectorAll('a[href]')].find(anchor => /^https?:\/\//i.test(anchor.getAttribute('href') ?? ''));
-    const image = chip.querySelector('img[src]');
+    // A small file-type icon inside a card is not the attachment (IR P2-3). The chip
+    // itself may be a button, so only icon traits inside the chip are tested here.
+    const image = [...chip.querySelectorAll('img[src]')].find(img => !decorativeInChip(img, chip));
     return { artifact, label, media: link ?? image ?? null };
   };
   const chipPlaceholder = chip => {

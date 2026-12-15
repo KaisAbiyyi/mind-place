@@ -1464,6 +1464,7 @@ impl VaultCaptureStore {
             .map_err(|_| IndexError::InvalidEvidence)?;
         Self::integrity(&db).map_err(|_| IndexError::InvalidEvidence)?;
         let mut expected = BackupCatalogObjects::default();
+        let mut verified_assets = std::collections::HashSet::new();
         {
             let mut statement = db.prepare("SELECT archive_id,snapshot_id,identity,provider,conversation_id,title,source_url,captured_at,message_count,completeness,warnings_json FROM vault_captures ORDER BY archive_id,snapshot_id")?;
             let mut rows = statement.query([])?;
@@ -1495,28 +1496,46 @@ impl VaultCaptureStore {
                     .map_err(|_| IndexError::InvalidEvidence)?;
                 // Part E asset objects of this revision are expected objects
                 // too, so the exact object-tree check still rejects any
-                // unreferenced ciphertext. Migrated legacy images live in the
-                // raw legacy inventory and are listed by it instead.
+                // unreferenced ciphertext. A LIVE capture owns its image
+                // objects: each referenced asset must exist, decrypt and
+                // verify against its content-addressed name, or the backup is
+                // rejected. Migrated legacy images live in the raw legacy
+                // inventory and are listed and verified by it instead.
+                let origin: Option<String> = db
+                    .query_row(
+                        "SELECT origin FROM vault_capture_origin
+                         WHERE archive_id=?1 AND snapshot_id=?2",
+                        params![id, snapshot],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let live = origin.as_deref() == Some("live");
                 for message in &capture.messages {
                     for attachment in &message.attachments {
                         let Some(name) = &attachment.asset_path else {
                             continue;
                         };
                         let asset = Self::asset_identity(&id, name);
-                        if storage
+                        let asset_object = vault
+                            .storage_name(gate, lease, ContentKind::Archive, asset.as_bytes())
+                            .map_err(|_| IndexError::InvalidEvidence)?;
+                        if live {
+                            if !verified_assets.insert(asset_object.clone()) {
+                                continue;
+                            }
+                            // `read` fails closed on a missing object and on
+                            // ciphertext that does not authenticate.
+                            let bytes = storage
+                                .read(gate, lease, ContentKind::Archive, asset.as_bytes())
+                                .map_err(|_| IndexError::InvalidEvidence)?;
+                            mind_place_archive::verified_image_asset(name, &bytes)
+                                .map_err(|_| IndexError::InvalidEvidence)?;
+                            expected.archive.insert(asset_object);
+                        } else if storage
                             .contains(gate, lease, ContentKind::Archive, asset.as_bytes())
                             .map_err(|_| IndexError::InvalidEvidence)?
                         {
-                            expected.archive.insert(
-                                vault
-                                    .storage_name(
-                                        gate,
-                                        lease,
-                                        ContentKind::Archive,
-                                        asset.as_bytes(),
-                                    )
-                                    .map_err(|_| IndexError::InvalidEvidence)?,
-                            );
+                            expected.archive.insert(asset_object);
                         }
                     }
                 }

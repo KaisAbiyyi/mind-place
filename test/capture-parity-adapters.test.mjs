@@ -119,6 +119,51 @@ for (const provider of ['claude', 'gemini']) {
   });
 }
 
+// IR P2-3 / P2-4 (MP-R1-WP09.5 re-review fixes).
+for (const provider of ['claude', 'gemini']) {
+  const entry = providers[provider];
+  const chipWith = (name, inner) => entry.fileChip(name).replace('</div>', `${inner}</div>`);
+
+  test(`${provider}: a small file-type icon inside a file card is not taken as the attachment image`, () => {
+    const result = oneShot(provider, entry.turn('user',
+      `${chipWith('report.pdf', `<img width="16" height="16" alt="pdf" src="${PNG}">`)}`
+      + `${chipWith('notes.pdf', `<span aria-hidden="true"><img alt="doc" src="${PNG}"></span>`)}`
+      + `${chipWith('photo.png', `<img alt="thumb" src="${PNG}">`)}Please read`, 'u1')
+      + entry.turn('assistant', '<p>Answer</p>', 'a1'));
+    assert.equal(result.ok, true, result.error);
+    const [pdf, notes, photo] = result.capture.messages[0].attachments;
+    for (const document of [pdf, notes]) {
+      assert.equal(document.data_url, undefined, document.name);
+      assert.match(document.unavailable_reason, /not exposed as a safe readable file URL/, document.name);
+    }
+    assert.equal(photo.data_url, PNG);
+  });
+
+  test(`${provider}: an empty inline image payload is one unavailable attachment, not a failed capture`, () => {
+    const result = oneShot(provider, entry.turn('user', 'q', 'u1')
+      + entry.turn('assistant', `<p>See</p><img alt="empty" src="data:image/png;base64,"><img alt="ok" src="${PNG}">`, 'a1'));
+    assert.equal(result.ok, true, result.error);
+    const [empty, ok] = result.capture.messages[1].attachments;
+    assert.equal(empty.data_url, undefined);
+    assert.match(empty.unavailable_reason, /malformed/);
+    assert.equal(ok.data_url, PNG);
+  });
+}
+
+test('chatgpt: an empty inline image payload is one unavailable attachment, not a failed capture', async () => {
+  const { chatGptAdapter } = await import('../extension/providers/chatgpt.mjs');
+  const dom = new JSDOM(`<title>E - ChatGPT</title><main><div data-message-author-role="user" data-message-id="u1">Picture</div><div data-message-author-role="assistant" data-message-id="a1">Here<img alt="empty" src="data:image/png;base64,"></div></main>`,
+    { url: 'https://chatgpt.com/c/123e4567-e89b-12d3-a456-426614174000', runScripts: 'outside-only' });
+  dom.window.TextEncoder = TextEncoder;
+  try {
+    const result = dom.window.eval(`(${chatGptAdapter.capture.toString()})({})`);
+    assert.equal(result.ok, true, result.error);
+    const [empty] = result.capture.messages[1].attachments;
+    assert.equal(empty.data_url, undefined);
+    assert.match(empty.unavailable_reason, /malformed/);
+  } finally { dom.window.close(); }
+});
+
 // ---- Bounded manual history scrolling ------------------------------------------------
 const options = { loadHistory: true, operationId: 'scroll-test', pollIntervalMs: 10, settleMs: 60, maxDurationMs: 4000 };
 

@@ -633,3 +633,70 @@ fn an_unreferenced_vault_asset_object_still_fails_the_backup_tree_check() {
         .is_err()
     );
 }
+
+/// MP-R1-WP09.5 IR P1-2: a live capture owns its image objects, so the online
+/// backup's catalog verification must reject a vault whose referenced
+/// live-capture asset object is (a) missing or (b) has modified ciphertext,
+/// instead of silently producing an incomplete or corrupt backup.
+#[test]
+fn backup_verification_fails_when_a_live_capture_asset_is_missing_or_corrupted() {
+    let png = format!("data:image/png;base64,{PNG_1X1}");
+    for damage in ["missing", "corrupted"] {
+        let (home, gate, lease, vault, recovery, manifest, root) =
+            fresh_vault(b"synthetic-wp09-5-asset-damage-secret");
+        let store = VaultCaptureStore::open(&root, vault, &gate, lease).unwrap();
+        let receipt = store
+            .save(parity_capture("claude", "2026-12-15T03:00:00Z", Some(&png)))
+            .unwrap();
+        let name = store.read(&receipt.id, None).unwrap().capture.messages[0].attachments[0]
+            .asset_path
+            .clone()
+            .unwrap();
+        let verified =
+            CryptoVault::restore_with_recovery(&gate, lease, &manifest, &recovery).unwrap();
+        let object = verified
+            .storage_name(
+                &gate,
+                lease,
+                ContentKind::Archive,
+                format!("asset/{}/{name}", receipt.id).as_bytes(),
+            )
+            .unwrap();
+        let path = root.join("archive").join(&object[..2]).join(&object);
+        assert!(
+            path.is_file(),
+            "{damage}: the asset object must exist first"
+        );
+        // Baseline: the undamaged vault backs up.
+        mind_place_index::vault_online_backup::VaultOnlineBackup::create(
+            &gate,
+            lease,
+            &verified,
+            &root,
+            &home.path().join("baseline-bundle"),
+            1,
+        )
+        .unwrap();
+        match damage {
+            "missing" => fs::remove_file(&path).unwrap(),
+            _ => {
+                let mut bytes = fs::read(&path).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0x01;
+                fs::write(&path, bytes).unwrap();
+            }
+        }
+        assert!(
+            mind_place_index::vault_online_backup::VaultOnlineBackup::create(
+                &gate,
+                lease,
+                &verified,
+                &root,
+                &home.path().join("damaged-bundle"),
+                1,
+            )
+            .is_err(),
+            "{damage} live-capture asset must fail backup verification"
+        );
+    }
+}

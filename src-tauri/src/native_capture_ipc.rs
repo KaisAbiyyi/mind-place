@@ -1619,4 +1619,53 @@ mod qualification {
         assert_eq!(syncs.load(Ordering::Acquire), 1);
         drop(ipc);
     }
+
+    /// MP-R1-WP09.5 IR P1-1: the post-capture sync takes the disclosure
+    /// (privacy reader) fence BEFORE the archive index write gate, the same
+    /// order as refresh/rebuild and import sync. While an exclusive privacy
+    /// transition (redaction/forget) holds the fence, the hook must wait
+    /// without holding the index gate, then finish once the fence is released.
+    #[test]
+    fn post_capture_sync_takes_disclosure_fence_before_index_gate() {
+        use mind_place_security::vault_fence::VaultWriterFence;
+        use std::sync::mpsc;
+        let home = tempfile::tempdir().unwrap();
+        let gate = SecurityGate::open(home.path().join("security-v1.json")).unwrap();
+        gate.initialize(b"synthetic-post-capture-lock-order")
+            .unwrap();
+        let lease = gate.require_unlocked().unwrap();
+        let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+        let vault_root = home.path().join("encrypted-vault-v1");
+        manifest.persist_new(&vault_root).unwrap();
+        let writer = Arc::new(VaultCaptureStore::open(&vault_root, vault, &gate, lease).unwrap());
+        // A committed revision so the sync has to read through the fence.
+        writer.save(synthetic_capture()).unwrap();
+        let index_gate = Arc::new(Mutex::new(()));
+        let hook =
+            crate::post_capture_index_sync(writer.clone(), index_gate.clone(), gate.clone(), lease);
+
+        let redaction = VaultWriterFence::privacy(&vault_root).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            hook();
+            done_tx.send(()).unwrap();
+        });
+        // The hook is now parked on the disclosure fence.
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the hook must wait for the exclusive privacy transition"
+        );
+        assert!(
+            index_gate.try_lock().is_ok(),
+            "the hook must not hold the index write gate while it waits for the disclosure fence"
+        );
+        drop(redaction);
+        done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the hook must finish once the privacy fence is released");
+        worker.join().unwrap();
+        let index = writer.open_index_store().unwrap();
+        assert!(!index.search("synthetic", false, 5).unwrap().is_empty());
+    }
 }

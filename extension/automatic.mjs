@@ -41,6 +41,17 @@ export function initAutomaticSaving(chromeApi, { saveTimeoutMs = 15_000, attachm
   const writeProviders = async providers => {
     await local.set({ [PROVIDERS_KEY]: Object.fromEntries(AUTO_PROVIDERS.map(id => [id, providers[id] === true])) });
   };
+  // Serialize every read-modify-write of PROVIDERS_KEY so two quick toggles of
+  // different providers cannot overwrite each other's update.
+  let providersChain = Promise.resolve();
+  const updateProvider = (provider, value) => {
+    providersChain = providersChain.catch(() => {}).then(async () => {
+      const providers = await readProviders();
+      providers[provider] = value;
+      await writeProviders(providers);
+    });
+    return providersChain;
+  };
   const enabledFor = async adapter => Boolean(adapter) && (await readProviders())[adapter.id] === true && await permitted(adapter);
   const isPage = sender => sender?.id === chromeApi.runtime.id && sender.frameId === 0
     && Number.isInteger(sender.tab?.id) && !sender.tab.incognito
@@ -92,15 +103,12 @@ export function initAutomaticSaving(chromeApi, { saveTimeoutMs = 15_000, attachm
     if (!adapter) return { provider, enabled: false, error: 'This provider does not support automatic saving.' };
     generation.set(provider, generation.get(provider) + 1);
     for (const [tabId, saved] of lastSaved) if (saved.provider === provider) lastSaved.delete(tabId);
-    const providers = await readProviders();
     if (requested && !await permitted(adapter)) {
-      providers[provider] = false;
-      await writeProviders(providers);
+      await updateProvider(provider, false);
       const host = adapter.automatic.origins[0].replace(/^https:\/\//, '').replace(/\/\*$/, '');
       return { provider, enabled: false, error: `Allow access to ${host} to enable automatic saving for ${PROVIDER_NAMES[provider] ?? provider}.` };
     }
-    providers[provider] = requested;
-    await writeProviders(providers);
+    await updateProvider(provider, requested);
     if (!requested) {
       const tabs = await chromeApi.tabs.query({ url: [...adapter.automatic.origins] });
       void Promise.allSettled(tabs.filter(tab => !tab.incognito).map(tab =>
