@@ -30,9 +30,8 @@ export function createCaptureWorker(chromeApi, { saveTimeoutMs = 15_000, capture
       if (!adapter.capabilities.manualDom) {
         throw new Error('This provider does not support manual capture.');
       }
-      // The popup defaults to ChatGPT history loading; Gemini deliberately
-      // captures only the loaded window without scrolling. The worker owns this
-      // provider decision so the popup never needs a second tab/permission read.
+      // The worker owns the provider decision so the popup never needs a second
+      // tab/permission read; an adapter without manual history reads loaded turns only.
       loadHistory = loadHistory && adapter.capabilities.manualHistory;
       target.adapter = adapter;
       target.tabId = tab.id;

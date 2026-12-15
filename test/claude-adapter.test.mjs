@@ -14,8 +14,10 @@ test('Claude registry recognizes only exact saved routes and official origin', (
   const selected = resolveCaptureAdapter(source);
   assert.equal(selected.adapter.id, 'claude');
   assert.equal(selected.identity.conversationId, id);
-  assert.equal(selected.adapter.capabilities.manualHistory, false);
-  assert.equal(selected.adapter.capabilities.automaticLoadedDom, false);
+  // MP-ADR-019: bounded manual history and opt-in loaded-only automatic saving.
+  assert.equal(selected.adapter.capabilities.manualHistory, true);
+  assert.equal(selected.adapter.capabilities.automaticLoadedDom, true);
+  assert.deepEqual(selected.adapter.automatic.origins, ['https://claude.ai/*']);
   assert.equal(captureAdapterForPage('https://claude.ai/').id, 'claude');
   assert.equal(resolveCaptureAdapter('https://claude.ai/project/' + id + '/chat/' + id).identity.conversationId, id);
   for (const url of [
@@ -26,7 +28,7 @@ test('Claude registry recognizes only exact saved routes and official origin', (
   ]) assert.equal(resolveCaptureAdapter(url), null, url);
 });
 
-test('self-contained Claude reader is loaded-only and preserves explicit observed model/branch metadata', () => {
+test('self-contained Claude reader preserves explicit observed model/branch metadata', () => {
   const { adapter, identity } = resolveCaptureAdapter(source);
   const dom = new JSDOM(html, { url: source, runScripts: 'outside-only' });
   dom.window.TextEncoder = TextEncoder;
@@ -43,10 +45,15 @@ test('self-contained Claude reader is loaded-only and preserves explicit observe
     assert.equal(result.capture.messages[0].id, 'claude:user:u1');
     assert.equal(result.capture.messages[1].id, 'claude:assistant:a1:branch-b2:regen-2');
     assert.equal(result.capture.messages[1].model, 'claude-test');
-    assert.equal(result.capture.messages[1].text, 'Reply one');
+    assert.equal(result.capture.messages[0].format, 'plain');
+    assert.equal(result.capture.messages[1].format, 'markdown');
+    assert.equal(result.capture.messages[1].text, 'Reply **one**');
     assert.ok(!JSON.stringify(result).includes('hidden reasoning'));
-    assert.equal(read({ automatic:true }).ok, false);
-    assert.equal(read({ loadHistory:true }).ok, false);
+    const automatic = read({ automatic:true });
+    assert.equal(automatic.ok, true, automatic.error);
+    assert.equal(automatic.capture.capture_method, 'automatic-dom');
+    assert.equal(captureMatchesIdentity(adapter, identity, automatic.capture, true), true);
+    assert.equal(read({ automatic:true, loadHistory:true }).ok, false);
     const privateTag = dom.window.document.createElement('button');
     privateTag.setAttribute('aria-pressed','true');
     privateTag.setAttribute('aria-label','Temporary Chat');
@@ -62,10 +69,14 @@ test('Claude refuses ambiguous messages and never invents absent provider metada
   try {
     const result = dom.window.eval('(' + adapter.capture.toString() + ')()');
     assert.equal(result.ok, true);
-    assert.match(result.capture.warnings.join(' '), /positional/);
+    assert.match(result.capture.warnings.join(' '), /fingerprint/);
     assert.equal(result.capture.messages[0].model, undefined);
     assert.equal(result.capture.messages[0].authored_at, undefined);
-    assert.equal(result.capture.messages[0].id, 'claude:user:rendered-0');
+    assert.match(result.capture.messages[0].id, /^claude:user:fp-[0-9a-f]{8}$/);
+    // Identical unlabeled turns are disambiguated, never positional.
+    dom.window.document.querySelector('main').innerHTML = '<div data-testid="user-message">Same</div><div data-testid="user-message">Same</div>';
+    const twice = dom.window.eval('(' + adapter.capture.toString() + ')()').capture.messages.map(m => m.id);
+    assert.equal(twice[1], twice[0] + '-2');
     dom.window.document.querySelector('main').innerHTML = '<div data-testid="assistant-message" data-message-id="same">One</div>'
       + '<div data-testid="assistant-message" data-message-id="same">Two</div>';
     assert.equal(dom.window.eval('(' + adapter.capture.toString() + ')()').ok, false);
