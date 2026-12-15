@@ -10,6 +10,8 @@ import { chromium } from '@playwright/test';
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const output = fs.mkdtempSync(path.join(project, 'outputs', 'automatic-browser-'));
 const archive = path.join(output, 'archive');
+// Since MP-9B the host never creates a plaintext archive; the isolated legacy test archive must exist.
+fs.mkdirSync(archive);
 const extension = path.join(output, 'fixture-extension');
 fs.cpSync(path.join(project, 'extension'), extension, { recursive: true });
 const id = 'dninfeidggaaioioficnigfpfjkdicjh', origin = `chrome-extension://${id}/`;
