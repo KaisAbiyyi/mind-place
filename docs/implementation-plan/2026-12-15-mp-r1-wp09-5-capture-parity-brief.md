@@ -31,7 +31,7 @@ Every path below was inspected on `origin/integration/r1-curation` and must be r
 | Layer | Files | Current state to change |
 | --- | --- | --- |
 | **Policy & packaging guards** | `extension/manifest.json`, `scripts/verify-repo.mjs:44`, `scripts/tauri.mjs:58`, `test/extension-manifest.test.mjs:26`, `test/tunnel-package.test.mjs:91,260`, `AGENTS.md`, `extension/README.md`, `docs/implementation-plan/phase-7e-provider-integration.md` | Hardcodes `optional_host_permissions: ["https://chatgpt.com/*"]`. Must expand to exact three-origin allow-list (`chatgpt.com`, `claude.ai`, `gemini.google.com`) after ADR-019 acceptance. |
-| **Native archive & vault validation** | `crates/archive-core/src/store.rs:396-418,444-446`, `crates/archive-core/tests/validation_boundaries.rs:306`, `crates/capture-host/tests/{adapter_regression,claude_adapter,provider_integration}.rs`, `crates/index-core/tests/vault_capture_encrypted.rs` | `validate_live_capture` and `validate_stored_capture` reject `"automatic-dom"` for `claude` and `gemini`. `capture-host` and `vault_archive.rs` already delegate validation to `archive-core` and persist inline raster images generically. |
+| **Native archive & vault validation** | `crates/archive-core/src/store.rs:396-418,444-446`, `crates/archive-core/tests/validation_boundaries.rs:306`, `crates/capture-host/tests/{adapter_regression,claude_adapter,provider_integration}.rs`, `crates/index-core/src/vault_archive.rs:730-951`, `crates/index-core/tests/vault_capture_encrypted.rs`, `src-tauri/src/native_capture_ipc.rs:549-556` | `validate_live_capture` and `validate_stored_capture` reject `"automatic-dom"` for `claude` and `gemini`. In addition, verified on `08ae9e0`: (1) `VaultCaptureStore::save_internal_with_checkpoint` does **not** yet extract inline `data_url` images into encrypted `ContentKind::Asset` blobs + `asset_path` (while `src/ui2/chats/thread.ts:29,57` only renders images from `asset_path`), and (2) `native_capture_ipc.rs:553` commits `writer.save(capture)` without refreshing the derived FTS5 search index (`sync_vault_with_check`). |
 | **Claude & Gemini adapters** | `extension/providers/claude.mjs`, `extension/providers/gemini.mjs`, `extension/providers/capability-matrix.mjs` | `manualHistory: false`, `automaticLoadedDom: false`, `control: () => false`, `finish: () => {}`, `automatic: null`, `attachments: []`, positional fallback IDs (`rendered-N` / `position-N`). |
 | **Automatic coordinator & observers** | `extension/automatic.mjs`, `extension/auto-observer.js`, plus new `extension/auto-observer-claude.js` & `extension/auto-observer-gemini.js` | Single global `automaticSavingEnabled` boolean and `AUTO_ORIGINS` requests/revokes all automatic origins together. `auto-observer.js` hardcodes ChatGPT selectors. |
 | **Popup & worker UI** | `extension/popup.html`, `extension/popup.mjs`, `extension/worker.mjs` | Single auto-save checkbox mentioning ChatGPT only; manual-scroll checkbox says `(Gemini/Claude: loaded only)`. `worker.mjs` already supports provider-agnostic bounded jobs (`capture`, `control`, `finish`, `capture-progress`). |
@@ -42,7 +42,7 @@ Every path below was inspected on `origin/integration/r1-curation` and must be r
 
 ## Execution Slices
 
-Implementors may land `MP-R1-WP09.5` as **one clean stacked PR** (with one commit per slice) or **4 sequential Draft PRs** into `integration/r1-curation`. Keep each slice self-contained and passing all cheap checks.
+Implementors may land `MP-R1-WP09.5` as **one clean stacked PR** (with one commit per slice) or **5 sequential Draft PRs** into `integration/r1-curation`. Keep each slice self-contained and passing all cheap checks.
 
 ### Part A — Policy Guardrails, Manifest & Native Admission
 
@@ -179,6 +179,23 @@ Implementors may land `MP-R1-WP09.5` as **one clean stacked PR** (with one commi
 
 ---
 
+### Part E — Encrypted-Vault Asset Persistence & Post-Capture Search Index Sync (From-Scratch Capture → Curate Flow)
+
+**Why this slice is required (owner Gate L direction, 2026-12-15; verified in code on `08ae9e0`).**
+The owner's end-to-end Gate L will start **from scratch** on a fresh encrypted vault using a real subset of the owner's chats: **capture chats first → immediately curate from those captured chats → publish → continue to remote read (`WP09`) and R1 acceptance (`WP10`)**. Two concrete gaps in `08ae9e0` would break that from-scratch experience if left unfixed:
+
+1. **Encrypted-vault inline image asset extraction (`crates/index-core/src/vault_archive.rs`):**
+   - Today `ArchiveStore::save()` (`crates/archive-core/src/store.rs:925-955`) takes `a.data_url.take()`, verifies raster magic bytes + 8/16 MiB caps, stores the image asset, and sets `a.asset_path = Some(name)`. The UI2 reader (`src/ui2/chats/thread.ts:29,57`) only displays captured images via `invoke("get_asset", { id, assetPath: attachment.asset_path })`.
+   - `VaultCaptureStore::save_internal_with_checkpoint()` (`crates/index-core/src/vault_archive.rs:730-951`) currently serializes `capture` directly without extracting `data_url` into encrypted `ContentKind::Asset` blobs or populating `asset_path`.
+   - **Fix:** For live captures (`!migration`), mirror `ArchiveStore::save()` inside `VaultCaptureStore::save_internal_with_checkpoint()`: decode and magic-byte-verify safe raster `data_url` attachments (PNG/JPEG/GIF/WebP, ≤ 8 MiB per image, ≤ 16 MiB total), write each encrypted blob under `ContentKind::Asset` (consistent with `VaultCaptureStore::asset()` at line 1158), clear `a.data_url`, and set `a.asset_path = Some(name)`. Preserve immutable raw evidence and lock ordering (`VaultWriterFence::privacy` → `VaultWriterFence::writer`, lease revalidation before commit). Note: keep offline legacy migration (`migration == true`) byte-exact as documented.
+2. **Incremental search-index sync on live browser capture (`src-tauri/src/native_capture_ipc.rs`):**
+   - Today `native_capture_ipc.rs:553` calls `writer.save(capture)` and returns immediately without refreshing the derived FTS5 search index (`index.sqlite3`). A freshly captured chat therefore returns 0 hits in `memory_search` and `curation-kit find` until the user manually triggers Rebuild search.
+   - **Fix:** Immediately after `writer.save(capture)` commits (when `!receipt.unchanged`), run incremental `sync_vault_with_check` under the active unlock lease (revalidating the lease so Lock still cancels cleanly). If index sync fails or is interrupted by Lock, **do not fail or roll back the already-committed raw capture receipt** — log/surface metadata-only status so the raw capture stays durable and can be rebuilt later.
+3. **Automated end-to-end rehearsal test (Capture → Search → Curate → Publish):**
+   - Add a synthetic encrypted-vault integration test proving the exact from-scratch chain: fresh encrypted vault → live capture for ChatGPT, Claude, and Gemini (including a safe inline PNG attachment and `automatic-dom` revision) → `get_asset` returns the decrypted PNG → immediate `memory_search` finds all three providers with **no manual rebuild** → `topic_propose` + staged curated notes + `publish_generation` succeed on those captured chats.
+
+---
+
 ## Verification & Qualification Plan
 
 ### 1. Cloud Gate (`C`) — Implementor runs before requesting IR
@@ -201,29 +218,50 @@ Report every check truthfully as `PASS`, `FAIL`, or `NOT_RUN` on the exact pushe
 
 Sonnet-class read-only reviewer (`Claude Sonnet 5.5`, effort High) reviews the exact head SHA against MP-ADR-019 §3. A new commit voids a prior verdict.
 
-### 3. Local Qualification (`L`) — Real Windows Browser + Live Accounts Runbook
+### 3. Local Qualification (`L`) — Owner From-Scratch Real-Data End-to-End Runbook
 
-Run by the owner on Windows x64 (Chrome, Edge, or Brave with Mind Place unlocked and encrypted vault active) on the exact reviewed SHA. Because `claude.ai` and `gemini.google.com` DOM selectors were last verified live on 2026-10-24, Gate L **also serves as live DOM drift verification**:
+**Owner direction (2026-12-15):** Gate L starts **truly from scratch** on a fresh encrypted Mind Place vault using **a real subset of the owner's own chats**, flowing continuously across **Capture (`WP09.5`) → Curate (`WP05A`/`WP06`) → Remote Read (`WP09`) → R1 Candidate (`WP10`)**. Because `claude.ai` and `gemini.google.com` DOM selectors were last verified live on 2026-10-24, Stage 1 also verifies current live DOM compatibility.
 
-1. **Clean defaults:** Reload unpacked extension (`1.4.0`). Confirm all three automatic toggles (`ChatGPT`, `Claude`, `Gemini`) start **OFF** and `chrome://extensions` shows zero granted site access.
-2. **Per-provider permission isolation:**
-   - Enable **Claude** automatic saving → browser permission prompt lists **only** `claude.ai`. Confirm `chatgpt.com` and `gemini.google.com` are not granted and do not auto-save.
-   - Disable **Claude** → confirm `claude.ai` permission is removed. Repeat for **Gemini** (`gemini.google.com`).
-3. **Live opt-in automatic saving (Claude & Gemini):**
-   - Enable Claude auto-save, open a regular saved Claude chat, send a follow-up turn → confirm automatic save creates a new immutable revision without moving the page scroll bar, and unchanged state deduplicates.
-   - Navigate to a different Claude chat → confirm no stale messages from chat 1 leak into chat 2.
-   - Open a Temporary / Incognito Claude chat → confirm refused, nothing saved.
-   - Repeat all three checks on Gemini (`gemini.google.com/app/<id>`).
-4. **Live bounded manual history scrolling (Claude & Gemini):**
-   - Open a long multi-screen conversation on Claude and on Gemini.
-   - Click **Save this conversation** with **Load older messages by scrolling** checked → verify upward sweep, floating overlay progress counter, scroll offset restored after completion, and saved message count exceeds the initially visible viewport.
-   - Re-run and test **Stop & save** (saves partial collected turns) and **Cancel** (saves nothing).
-5. **Live attachments (Claude & Gemini):**
-   - Capture a Claude chat containing an uploaded image and an uploaded file/artifact chip, and a Gemini chat containing an image and an uploaded file chip.
-   - Verify in Mind Place reader: safe inline raster images display cleanly (or `https://` reference / honest `unavailable_reason` is shown), zero CSP violations, zero remote network fetch during capture.
-6. **Encrypted vault & Lock fail-closed:**
-   - Lock Mind Place desktop app → trigger both manual save and automatic save on Claude and Gemini → confirm both fail closed with an honest error and **zero** writes to any legacy plaintext directory.
-   - Unlock Mind Place → confirm saving works again and captured Claude/Gemini turns are searchable in Mind Place.
+> **Mandatory Real-Data Privacy Rule for Gate L Evidence:**
+> Never paste real chat transcripts, real conversation titles, real personal details, real credentials, or unredacted screenshots of real chats into GitHub PR comments, commits, Notion pages, or tracked files (`AGENTS.md`). Record only counts, PASS/FAIL statuses, opaque/redacted IDs, and results from the dedicated synthetic canary chat.
+
+#### Stage 0 — Clean Start (From Scratch)
+1. Initialize a **fresh, empty encrypted Mind Place vault** (strict unlock) on Windows x64 and unlock it.
+2. Reload the unpacked extension (`1.4.0`) in Chrome/Edge/Brave and register the browser in Mind Place → Connections.
+3. Confirm all three automatic-saving toggles (`ChatGPT`, `Claude`, `Gemini`) start **OFF** and `chrome://extensions` shows zero granted site access.
+
+#### Stage 1 — Capture Real Chats (`WP09.5`)
+1. **Per-provider permission isolation:**
+   - Enable **Claude** automatic saving → confirm browser prompt asks **only** for `claude.ai`; verify `chatgpt.com` and `gemini.google.com` remain unpermitted and do not auto-save.
+   - Disable **Claude** → confirm `claude.ai` permission is revoked. Repeat for **Gemini** (`gemini.google.com`).
+2. **Real-chat manual scroll & attachments (ChatGPT, Claude, Gemini):**
+   - Open a few real conversations (including at least one long multi-screen conversation and at least one conversation with an image and a file/artifact chip on Claude and Gemini).
+   - Run **Save this conversation** with **Load older messages by scrolling** checked → verify upward sweep, floating progress overlay, scroll offset restoration, saved message count > initially visible viewport, and test **Stop & save** + **Cancel**.
+   - Open the captured chats in the Mind Place UI2 reader → verify safe inline raster images render cleanly via encrypted `get_asset` (or honest `source_url` / `unavailable_reason`), zero CSP violations, and zero remote fetches during capture.
+3. **Real-chat opt-in automatic saving (Claude & Gemini):**
+   - Enable auto-save for Claude (then Gemini), send a new turn in a regular saved chat → confirm automatic save creates a new immutable revision without moving scroll offset and deduplicates unchanged state.
+   - Switch tabs/chats → confirm zero stale-DOM leakage across conversations.
+   - Open a Temporary / Incognito chat → confirm refused, nothing saved.
+4. **Synthetic Secret-Shield canary chat (keep real secrets out of tests):**
+   - Capture (or import) one small **synthetic canary chat** containing fake secret tokens (matching the `WP09` runbook test patterns) alongside the real captured chats so Secret-Shield masking is proven without ever using real credentials.
+5. **Encrypted vault & Lock fail-closed:**
+   - Lock Mind Place → trigger manual save and automatic save → confirm both fail closed with an honest error and **zero** legacy plaintext writes. Unlock Mind Place again.
+
+#### Stage 2 — Curate Directly from the Captured Chats (`WP05A` + `WP06`)
+1. **Immediate searchability:** without clicking manual Rebuild search, run local `memory_search` / `curation-kit find` for terms from the real chats just captured in Stage 1 → confirm the newly captured chats appear immediately.
+2. **Propose & stage:** using the local curation agent kit (`find` → `propose` → `plan --proposal` → `submit`) with a local `read` key (no per-topic grant), propose a real topic from a subset of the captured chats (plus the canary chat if testing WP09 masking in the same run) and submit curated notes + links.
+3. **Owner review & publish:** open Mind Place UI review screen → inspect proposed topic, chats, and staged notes → click **Publish package** → verify published nodes, links, and evidence drill-down in **Constellation**.
+
+#### Stage 3 — Continue to Remote Read (`WP09`) & R1 Acceptance (`WP10`)
+1. Start the remote gateway (Tailscale Funnel + OAuth) and connect hosted **Claude (`claude.ai`)** and **Gemini app**.
+2. Grant the remote client **only a subset** of the real captured chats (leave at least one real captured chat **ungranted** to prove cross-chat isolation) plus the synthetic canary chat.
+3. Verify on both hosted Claude and Gemini:
+   - Exact 6 cloud tools exposed; local-only and write tools refused;
+   - `curated_topics` / `topic_index` / `curated_node` / `curated_edges` read published curated notes from Stage 2 with Secret-Shield masking verified on the canary;
+   - Grant-scoped `memory_search` / `memory_fetch` returns masked hits only from granted chats (`revision` and `> 64 KiB` refused);
+   - **Ungranted real chats are 100% invisible** through curated notes, search, and direct fetch by ID;
+   - **Revoke** client/grant and **Lock** Mind Place immediately cut remote access cleanly.
+4. Carry the frozen SHA forward into **`MP-R1-WP10`** batched qualification and final R1 acceptance.
 
 ### 4. Owner Acceptance (`O`)
 
