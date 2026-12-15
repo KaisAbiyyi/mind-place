@@ -394,7 +394,10 @@ pub fn validate_stored_capture(c: &Capture) -> Result<()> {
     }
     match c.provider.as_str() {
         "gemini" => {
-            if !matches!(c.capture_method.as_str(), "manual-dom" | "takeout-import") {
+            if !matches!(
+                c.capture_method.as_str(),
+                "manual-dom" | "automatic-dom" | "takeout-import"
+            ) {
                 return Err(invalid("Invalid Gemini stored capture method"));
             }
         }
@@ -412,7 +415,10 @@ pub fn validate_stored_capture(c: &Capture) -> Result<()> {
             }
         }
         "claude" => {
-            if !matches!(c.capture_method.as_str(), "manual-dom" | "export-import") {
+            if !matches!(
+                c.capture_method.as_str(),
+                "manual-dom" | "automatic-dom" | "export-import"
+            ) {
                 return Err(invalid("Invalid Claude stored capture method"));
             }
         }
@@ -441,9 +447,8 @@ pub fn validate_live_capture(c: &mut Capture) -> Result<()> {
     if c.schema_version != 1 || !matches!(c.provider.as_str(), "chatgpt" | "gemini" | "claude") {
         return Err(invalid("Unsupported archive schema or provider"));
     }
-    if matches!(c.provider.as_str(), "gemini" | "claude") && c.capture_method != "manual-dom" {
-        return Err(invalid("Gemini capture is explicit manual DOM only"));
-    }
+    // MP-ADR-019 D5: ChatGPT, Gemini and Claude share the same live browser
+    // methods. Automatic saving remains loaded-DOM only and always partial.
     if !matches!(c.capture_method.as_str(), "manual-dom" | "automatic-dom") {
         return Err(invalid("Unsupported capture method"));
     }

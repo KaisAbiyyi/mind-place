@@ -81,8 +81,8 @@ fn native_claude_rejects_origin_identity_privacy_and_mode_spoofing() {
             "conversation_id",
             json!("223e4567-e89b-12d3-a456-426614174000"),
         ),
-        ("capture_method", json!("automatic-dom")),
         ("capture_method", json!("legacy-import")),
+        ("capture_method", json!("background-dom")),
         ("completeness", json!("complete")),
     ] {
         let dir = tempdir().unwrap();
@@ -95,4 +95,28 @@ fn native_claude_rejects_origin_identity_privacy_and_mode_spoofing() {
             .unwrap()
             .is_empty());
     }
+}
+
+/// MP-ADR-019 D5: opt-in automatic loaded-DOM saving is admitted for Claude as a
+/// new immutable partial revision; it never replaces the earlier manual revision.
+#[test]
+fn native_claude_admits_automatic_dom_as_a_new_partial_revision() {
+    let dir = tempdir().unwrap();
+    let manual = submit(capture(), dir.path());
+    assert_eq!(manual["ok"], true);
+    let mut automatic = capture();
+    automatic["capture_method"] = json!("automatic-dom");
+    automatic["messages"][1]["text"] = json!("Reply plus a newer loaded turn");
+    let saved = submit(automatic, dir.path());
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["completeness"], "partial");
+    assert_ne!(saved["snapshot_id"], manual["snapshot_id"]);
+    let store = ArchiveStore::open(dir.path()).unwrap();
+    let id = manual["id"].as_str().unwrap();
+    assert_eq!(store.snapshots(id).unwrap().len(), 2);
+    let first = store
+        .read(id, Some(manual["snapshot_id"].as_str().unwrap()))
+        .unwrap();
+    assert_eq!(first.capture.capture_method, "manual-dom");
+    assert_eq!(first.capture.messages[1].text, "Reply");
 }

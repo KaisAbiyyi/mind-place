@@ -157,7 +157,7 @@ fn gemini_native_host_roundtrip_revisions_and_fail_closed_identity() {
             json!("https://gemini.google.com/app/AbCd1234efGh5678?temporary=true"),
         ),
         ("conversation_id", json!("abcd1234efgh5678")),
-        ("capture_method", json!("automatic-dom")),
+        ("capture_method", json!("background-dom")),
         ("capture_method", json!("legacy-import")),
         ("completeness", json!("complete")),
     ] {

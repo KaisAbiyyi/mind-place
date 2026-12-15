@@ -41,8 +41,9 @@ if (extension.manifest_version !== 3) throw new Error('Capture extension must us
 if (JSON.stringify(extension.permissions) !== JSON.stringify(['activeTab', 'scripting', 'nativeMessaging', 'storage'])) {
   throw new Error('Unexpected capture extension permissions');
 }
-if (JSON.stringify(extension.optional_host_permissions) !== JSON.stringify(['https://chatgpt.com/*'])) {
-  throw new Error('Only optional ChatGPT origin access may be declared');
+// MP-ADR-019 D1: exactly the three official provider origins, each optional and per provider.
+if (JSON.stringify(extension.optional_host_permissions) !== JSON.stringify(['https://chatgpt.com/*', 'https://claude.ai/*', 'https://gemini.google.com/*'])) {
+  throw new Error('Only optional ChatGPT, Claude and Gemini origin access may be declared');
 }
 if (extension.content_scripts?.length || extension.host_permissions?.length) {
   throw new Error('Capture extension cannot contain unconditional page scripts or host permissions');

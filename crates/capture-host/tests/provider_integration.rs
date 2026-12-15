@@ -146,13 +146,19 @@ fn native_host_rejects_cross_provider_spoof_and_generic_browser_bypass_without_w
         (
             "claude",
             "123e4567-e89b-12d3-a456-426614174000",
-            "https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174000",
+            "https://gemini.google.com/app/AbCd1234efGh5678",
             "automatic-dom",
         ),
         (
             "gemini",
             "AbCd1234efGh5678",
-            "https://gemini.google.com/app/AbCd1234efGh5678",
+            "https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174000",
+            "automatic-dom",
+        ),
+        (
+            "generic",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "mindplace-import://generic/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "automatic-dom",
         ),
     ] {
@@ -168,4 +174,71 @@ fn native_host_rejects_cross_provider_spoof_and_generic_browser_bypass_without_w
         .list("")
         .unwrap()
         .is_empty());
+}
+
+/// MP-ADR-019 D4/D5: Claude and Gemini automatic loaded-DOM captures store a safe
+/// inline raster image as an archive asset; SVG data and browser asset paths fail closed.
+#[test]
+fn claude_and_gemini_automatic_dom_store_safe_inline_png_and_refuse_unsafe_media() {
+    use mind_place_archive::Attachment;
+    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    for (provider, conversation_id, source_url) in [
+        (
+            "claude",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174000",
+        ),
+        (
+            "gemini",
+            "AbCd1234efGh5678",
+            "https://gemini.google.com/app/AbCd1234efGh5678",
+        ),
+    ] {
+        let base = || {
+            let mut capture = fixture();
+            capture.provider = provider.into();
+            capture.conversation_id = conversation_id.into();
+            capture.source_url = source_url.into();
+            capture.capture_method = "automatic-dom".into();
+            capture.messages.truncate(1);
+            capture.messages[0].attachments = vec![Attachment {
+                id: "attachment-1".into(),
+                name: "diagram.png".into(),
+                mime_type: "image/png".into(),
+                source_url: None,
+                data_url: Some(format!("data:image/png;base64,{PNG_1X1}")),
+                asset_path: None,
+                unavailable_reason: None,
+            }];
+            capture
+        };
+        let dir = tempdir().unwrap();
+        let saved = submit(&base(), dir.path());
+        assert_eq!(saved["ok"], true, "{provider}: {saved}");
+        let store = ArchiveStore::open(dir.path()).unwrap();
+        let read = store.read(saved["id"].as_str().unwrap(), None).unwrap();
+        let attachment = &read.capture.messages[0].attachments[0];
+        assert!(attachment.data_url.is_none());
+        let asset = attachment.asset_path.as_deref().unwrap();
+        assert!(asset.ends_with(".png"), "{asset}");
+
+        let refused = tempdir().unwrap();
+        let mut svg = base();
+        svg.messages[0].attachments[0].mime_type = "image/svg+xml".into();
+        svg.messages[0].attachments[0].data_url = Some("data:image/svg+xml;base64,PHN2Zy8+".into());
+        assert_eq!(submit(&svg, refused.path())["ok"], false, "{provider} svg");
+        let mut forged = base();
+        forged.messages[0].attachments[0].data_url = None;
+        forged.messages[0].attachments[0].asset_path = Some(format!("{}.png", "a".repeat(64)));
+        assert_eq!(
+            submit(&forged, refused.path())["ok"],
+            false,
+            "{provider} asset_path"
+        );
+        assert!(ArchiveStore::open(refused.path())
+            .unwrap()
+            .list("")
+            .unwrap()
+            .is_empty());
+    }
 }
