@@ -1,6 +1,6 @@
 # MP-ADR-019: Browser capture parity for Claude and Gemini (manual scroll, per-provider opt-in auto-save, and safe attachments)
 
-- **Status:** PROPOSED (2026-12-15) — awaits explicit owner acceptance before code implementing these policy changes is merged.
+- **Status:** **ACCEPTED by the owner (2026-12-16)** — D1–D5 and D7 accepted 2026-12-15; D6 (user verbatim `plain`, assistant escaped `markdown` with verbatim fenced code/Mermaid/HTML, matching PR #296) and full ADR accepted 2026-12-16.
 - **Author:** Antigravity · Gemini 4 Neon (planner-class, 2026-12-15).
 - **Work package:** `MP-R1-WP09.5` (absorbs `MP-PAR-03`).
 - **Implementation brief:** [2026-12-15-mp-r1-wp09-5-capture-parity-brief.md](../implementation-plan/2026-12-15-mp-r1-wp09-5-capture-parity-brief.md).
@@ -90,11 +90,10 @@ Extend ChatGPT's bounded capture guarantees to **Claude (`https://claude.ai`)** 
 - Historical imports (`validate_historical_capture`) continue to reject `"manual-dom"` and `"automatic-dom"`.
 - Encrypted-vault installations continue to route browser captures exclusively through authenticated desktop IPC (`crates/capture-host/src/lib.rs` → `crates/index-core/src/vault_archive.rs`), failing closed when locked without legacy fallback.
 
-### D6. Claude message text format (proposed default: safe Markdown)
+### D6. Claude and Gemini message text format (ACCEPTED 2026-12-16)
 
-- Today `claude.mjs` emits `format: "plain"`, while `chatgpt.mjs` and `gemini.mjs` emit `format: "markdown"`.
-- **Proposed default:** upgrade `claude.mjs` to emit safe `format: "markdown"` (preserving fenced code blocks with language hints, inline code, links, bold/italic, lists, headings, blockquotes, tables, and KaTeX annotations when present), while retaining the relative-clock exclusion fix (`PR #107`) and excluding hidden thinking/reasoning blocks. Existing stored `plain` snapshots remain valid and immutable.
-- **Alternative:** keep `claude.mjs` as `format: "plain"` if the owner prefers minimal diff in message rendering.
+- Today `claude.mjs` originally emitted `format: "plain"` while `chatgpt.mjs` and `gemini.mjs` emitted `format: "markdown"`.
+- **Owner decision (accepted 2026-12-16, matching PR #296):** store the **user's** messages verbatim as `format: "plain"`, and render **assistant** answers as **escaped `format: "markdown"`** — escaping prose Markdown/HTML characters so literal HTML/Markdown stays literal, preserving code/Mermaid/HTML/SVG blocks verbatim inside adaptive fences, and emitting explicit placeholders (`[Diagram]`, `[Embedded content]`, `[Artifact: ...]`) for non-readable visual embeds. Existing stored snapshots remain valid and immutable.
 
 ---
 
@@ -124,14 +123,14 @@ Once the owner accepts this ADR, the implementing PR for `MP-R1-WP09.5` updates:
 
 ---
 
-## 5. Owner Decisions Needed to Accept This ADR
+## 5. Owner Decisions (ACCEPTED 2026-12-16)
 
-| ID | Decision | Proposed default |
+| ID | Decision | Status |
 | --- | --- | --- |
-| **D1** | Per-provider optional host permissions (`chatgpt.com`, `claude.ai`, `gemini.google.com`) with independent OFF-by-default toggles | **Accept** |
-| **D2** | Zero-scroll loaded-DOM automatic saving for Claude and Gemini | **Accept** |
-| **D3** | Bounded manual history scrolling (3 min / 2,000 steps / Stop & save / Cancel) for Claude and Gemini | **Accept** |
-| **D4** | Safe attachment capture (refs + safe inline raster ≤ 8/16 MiB + honest `unavailable_reason`, zero remote fetch) for Claude and Gemini | **Accept** |
-| **D5** | Native `archive-core` admission of `"automatic-dom"` for `claude` and `gemini` (legacy + encrypted vault) | **Accept** |
-| **D6** | Upgrade Claude DOM text rendering from `plain` to safe `markdown` (matching ChatGPT/Gemini) | **Accept** (or choose *Keep `plain`*) |
-| **D7** | Gate `MP-R1-WP10` (Release 1 candidate) on `MP-R1-WP09.5` | **Accept** (can proceed in parallel with `MP-R1-WP09` Gate L) |
+| **D1** | Per-provider optional host permissions (`chatgpt.com`, `claude.ai`, `gemini.google.com`) with independent OFF-by-default toggles | **ACCEPTED (2026-12-15)** |
+| **D2** | Zero-scroll loaded-DOM automatic saving for Claude and Gemini | **ACCEPTED (2026-12-15)** |
+| **D3** | Bounded manual history scrolling (3 min / 2,000 steps / Stop & save / Cancel) for Claude and Gemini | **ACCEPTED (2026-12-15)** |
+| **D4** | Safe attachment capture (refs + safe inline raster ≤ 8/16 MiB + honest `unavailable_reason`, zero remote fetch) for Claude and Gemini | **ACCEPTED (2026-12-15)** |
+| **D5** | Native `archive-core` admission of `"automatic-dom"` for `claude` and `gemini` (legacy + encrypted vault) | **ACCEPTED (2026-12-15)** |
+| **D6** | User messages verbatim `plain`; assistant answers escaped `markdown` with verbatim fenced code/Mermaid/HTML (PR #296 design) | **ACCEPTED (2026-12-16)** |
+| **D7** | Gate `MP-R1-WP10` (Release 1 candidate) on `MP-R1-WP09.5` | **ACCEPTED (2026-12-15)** |

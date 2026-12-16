@@ -1,6 +1,6 @@
 # MP-R1-WP09.5 — Implementation brief: browser capture parity for Claude and Gemini
 
-Status: **brief ready for claim; code changes gated on owner acceptance of [MP-ADR-019](../security/mp-adr-019-capture-parity-claude-gemini.md) before merge.**
+Status: **MP-ADR-019 ACCEPTED by the owner (2026-12-16, D1–D7); implementation PR #296 (`8c11ca3`) has independent code review PASS; ready for owner Gate L.**
 Written by a planner-class model (Antigravity · Gemini 4 Neon), 2026-12-15, at the owner's request.
 Absorbs `MP-PAR-03` (previously Backlog `v1.1`).
 
