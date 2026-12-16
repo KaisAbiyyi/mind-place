@@ -26,13 +26,16 @@ gates, evidence rules and the owner-controlled merge policy in `AGENTS.md` still
    `film`). A project is a topic that also carries work state. Curation, retrieval scope,
    Resume Packs and navigation are addressed by topic. Topic membership is a derived assertion
    with provenance and may be many-to-many.
-3. **Cloud tier sees the curated layer only.** Hosted clients never receive raw conversation
-   hits. Curated data may be as detailed as raw; its fidelity is set by the curation request.
-   When a decision changed over time (A → B), the curated layer carries B and links A as
-   superseded.
+3. **Cloud tier reads in three layers (MP-ADR-018 Amendment 1).** Hosted clients read the
+   curated layer first: accepted, current notes and the short quotes they cite. They may also
+   search and read raw chats, but only the chats the owner allowed for that app, masked for
+   obvious secrets, bounded per call and marked as untrusted archived text. Curated data may be
+   as detailed as raw; its fidelity is set by the curation request. When a decision changed over
+   time (A → B), the curated layer carries B and links A as superseded.
 4. **Tier is decided by transport and credential class, not by product name.** Local tier
    (Claude Code, Codex, Cowork local): read raw, write curated, bulk and curation jobs. Cloud
-   tier (hosted clients through the remote gateway): read curated; write later.
+   tier (hosted clients through the remote gateway): read curated, read owner-granted raw chats
+   (masked, bounded); write later.
 5. **Curation is done by agent swarms outside the app.** An orchestrator model delegates to
    cheaper worker models. Mind Place is the deterministic referee: it shards the work, issues
    narrow credentials, and rejects any curated item that cannot cite its evidence.

@@ -347,10 +347,14 @@ export function normalizeDraft(draft, ctx) {
 // ---------------------------------------------------------------------------------------------------------
 // Plan -> assignments
 
-/** Compact per-shard assignment a worker passes back to `read` and `submit`. */
-export function assignmentsFromPlan(plan) {
+/**
+ * Compact per-shard assignment a worker passes back to `read` and `submit`. `stagedTopic` marks a plan for a topic
+ * the agent proposed and the owner has not published yet: it has no published nodes and no readable index.
+ */
+export function assignmentsFromPlan(plan, { stagedTopic = false } = {}) {
   if (!plan || typeof plan.run_id !== 'string' || !Array.isArray(plan.shards)) throw new Error('not a curation plan');
   const base = { v: KIT_VERSION, kind: 'assignment', run_id: plan.run_id, topic: plan.topic_slug, profile: plan.profile };
+  if (stagedTopic) base.staged_topic = true;
   const slice = (s) => ({ src: s.source_id, archive_id: s.archive_id, snapshot_id: s.snapshot_id, from: s.start_msg, to: s.end_msg, title: s.title });
   const out = plan.shards.map((shard) => ({
     ...base,
