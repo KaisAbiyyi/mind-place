@@ -53,10 +53,10 @@ Implementors may land `MP-R1-WP09.6` as **one stacked Draft PR** (one clean comm
      - Add `.cdk-visually-hidden`, `.visually-hidden`, `[class*="visually-hidden" i]` to `skipped()` in `gemini.mjs` (both `plainText` and `markdownText`) so `"You said "` and `"Gemini said"` never leak into captured text.
    - **Fix 4 — Strip `- Google Gemini` title suffix:**
      - Change `gemini.mjs:460` title cleanup from `/\s*[-–|]\s*Gemini\s*$/i` to `/\s*[-–|]\s*(?:Google\s+)?Gemini\s*$/i`.
-   - **Fix 5 — Image attachment rendering / Owner Decision Q1:**
+   - **Fix 5 — Image attachment rendering / Owner Decision Q1 (DECIDED 2026-12-16: `Q1-A` primary):**
      - Verify whether Gemini's displayed images use `https://` URLs (e.g., `lh3.googleusercontent.com` / grounded image URLs) or `blob:` / `data:` URLs.
-     - Under current MP-ADR-019 D4 (zero remote network fetch during capture), `https://` images are stored as `source_url` references (and `[Image: alt]` + caption preserved in text) and rendered as clean reference cards in the Archive reader (see Part D).
-     - **Open Owner Decision Q1:** If the owner wants captured remote `https://` images from Gemini/Claude to display as **offline embedded images inside Mind Place** (not just clickable reference cards), decide whether to add a small ADR amendment permitting **already-loaded same-tab pixel/image capture** (opt-in, bounded ≤ 8/16 MiB, zero background scraping) — default without amendment stays safe `source_url` reference card + inline `data_url` → `asset_path`.
+     - **Owner decision (`Q1-A`, active for `MP-R1-WP09.6`, zero new ADR):** keep strict MP-ADR-019 D4 zero-remote-network-fetch during capture — store `https://` images as structured `source_url` references (with `alt`, `caption`, and `source_domain` preserved) and render clean, non-fetching UI2 reference cards in the Archive reader (see Part D), while still storing inline `data_url` images as encrypted local `asset_path`.
+     - **Contingency if `Q1-A` still fails (`Q1-B`, gated follow-up — do NOT implement in `MP-R1-WP09.6` without an `MP-ADR-019` amendment):** if remote image capture/download is later required, it MUST never download silently; it must show an explicit **Accept / Reject download** consent popup (with an optional, revocable **"Always accept"** toggle that defaults to OFF, bounded ≤ 8/16 MiB, zero background scraping).
 
 ---
 
@@ -146,11 +146,11 @@ Follow `docs/ui/UI-PRINCIPLES.md` strictly (tokens only, EN + ID copy together, 
 
 ---
 
-## Open Owner Decision Before/During Implementation
+## Owner Decision Recorded (2026-12-16)
 
-| ID | Question | Default if not changed |
+| ID | Decision | Rule |
 | --- | --- | --- |
-| **Q1** | For **remote `https://` images** in Gemini/Claude replies (like grounded web images in Gate L Screenshot 1): keep strict zero-network-fetch references (shown as tidy image-reference cards with alt/caption + open link in Mind Place), **or** draft a narrow ADR allowing opt-in same-tab rendered pixel capture (`canvas` / cached browser image when CORS allows, ≤ 8/16 MiB, zero background fetching)? | **Keep zero remote fetch** (clean reference card + inline `data_url` → `asset_path` images), plus fix clickable `<button>` + multi-block Gemini capture so images & captions are never silently lost. |
+| **Q1** | **`Q1-A` APPROVED** (primary for `MP-R1-WP09.6`), with **`Q1-B` explicit-consent fallback** if `Q1-A` still proves insufficient. | **Implement `Q1-A` now:** keep strict zero remote network fetch (`MP-ADR-019` D4); fix clickable `<button>` lightbox + multi-block Gemini capture so `https://` images & captions are never silently dropped, and render them as tidy non-fetching UI2 reference cards (`src`, `alt`, `caption`, `source_domain`) in Archive (while inline `data_url` images still save locally to encrypted `asset_path`). **If `Q1-A` still fails / is insufficient later:** do **not** auto-download silently — draft a narrow `MP-ADR-019` amendment for **`Q1-B`** using an explicit **Accept / Reject download** popup prompt with an optional, revocable **"Always accept"** setting (default OFF, bounded ≤ 8/16 MiB). |
 
 ---
 
@@ -197,6 +197,7 @@ docs/implementation-plan/2026-12-16-mp-r1-wp09-6-live-capture-ux-agent-curation-
 dan hasil Gate L di Notion MP-R1-WP09.5 (https://app.notion.com/p/437c4a6aaf73814e8d5cdfbe78ad9706).
 Claim MP-R1-WP09.6 di Notion (Status=Claimed, Claim Owner, locks: capture-claude, capture-gemini, extension-ui, ui-archive, mcp-write-local, curation-agent-kit).
 Basis branch: integration/r1-curation (atau stack di atas PR #296 + PR #283 bila belum di-merge ke integration/r1-curation; cek dulu status PR #296 & #283). Buka PR Draft dan biarkan Draft; jangan mark Ready, jangan dispatch 100K, implementor tidak merge.
+Keputusan Owner Q1 (2026-12-16): gunakan Q1-A (zero remote network fetch — tangkap metadata gambar remote https:// + caption dan render sebagai UI2 reference card rapi di Archive; inline data_url tetap disimpan lokal sebagai encrypted asset_path). JANGAN implementasikan Q1-B di PR ini; fallback Q1-B hanya bila Q1-A gagal dan harus lewat amandemen MP-ADR-019 terlebih dulu dengan UX popup Accept / Reject download + opsi Always accept (default OFF).
 Untuk Part A (Claude live DOM): bila butuh struktur DOM claude.ai terbaru (tag/attribute/scroller saja, tanpa isi chat), minta 1 snippet struktur ke owner sebelum mengunci selector.
 Jalankan seluruh verifikasi Cloud Gate di brief, sertakan design gap ledger + screenshot UI2 (termasuk popup extension), lalu minta independent review read-only pada exact head SHA.
 ```
