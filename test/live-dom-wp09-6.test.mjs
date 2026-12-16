@@ -91,6 +91,26 @@ test('claude: the chat is read from the <main> that holds it, not the first one'
   assert.deepEqual(result.capture.messages.map(item => [item.role, item.text]), [['user', 'Question'], ['assistant', 'Answer']]);
 });
 
+// Inside one Dec 2026 answer: a screen-reader heading, a tool/thinking status row,
+// the reply itself, and the message toolbar.
+test('claude: the status row and toolbar inside an answer are not stored as the answer', () => {
+  const result = run(claudeAdapter, claudeUrl, '<title>T - Claude</title><main data-testid="chat-column">'
+    + '<div data-testid="user-message">Question</div>'
+    + '<div data-testid="assistant-message" data-turn-key="t2"><h3 class="sr-only">Claude responded</h3><div>'
+    + '<div data-testid="TurnStatus"><div role="group"><span class="cds-row-label">Searched the web</span>'
+    + '<span class="cds-row-subject">private reasoning summary</span><button><span aria-hidden="true">v</span></button></div>'
+    + `<img alt="result" src="${PNG}"><span role="status" class="sr-only">Done</span></div>`
+    + '<div data-reply-words><div class="standard-markdown"><p>Answer.</p><ul><li>One</li></ul></div></div></div>'
+    + '<div><div data-testid="message-actions" role="toolbar"><button data-testid="action-bar-copy">Copy</button>'
+    + '<time datetime="2026-12-16T10:00:00Z"><span aria-hidden="true">5 PM</span><span class="sr-only">December 16</span></time>'
+    + '</div></div></div></main>');
+  assert.equal(result.ok, true, result.error);
+  const answer = result.capture.messages[1];
+  assert.equal(answer.text, 'Answer.\n\n- One');
+  assert.deepEqual(answer.attachments, []);
+  assert.equal(answer.authored_at, '2026-12-16T10:00:00.000Z');
+});
+
 test('claude: automatic saving watches the <main> that holds the chat', async () => {
   const observerSource = readFileSync(new URL('../extension/auto-observer-claude.js', import.meta.url), 'utf8');
   const dom = new JSDOM(claudeTwoMains, { url: claudeUrl, runScripts: 'outside-only' });

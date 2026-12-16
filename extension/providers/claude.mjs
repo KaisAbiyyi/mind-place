@@ -93,7 +93,7 @@ export function captureClaudeConversation(options = {}) {
     if (['script', 'style', 'noscript', 'button', 'input', 'textarea', 'select', 'time', 'template'].includes(tag)) return true;
     if (node.hasAttribute('inert') || node.matches('.sr-only,[data-mind-place-capture]')) return true;
     if (node.matches('[data-testid*="timestamp" i],[data-testid*="relative-time" i],[data-testid*="message-time" i],[data-state="tooltip"],[role="tooltip"]')) return true;
-    if (node.matches('[data-testid*="thinking" i],[data-testid*="reasoning" i],[contenteditable="true"]')) return true;
+    if (node.matches('[data-testid*="thinking" i],[data-testid*="reasoning" i],[data-testid="TurnStatus" i],[contenteditable="true"]')) return true;
     const style = globalThis.getComputedStyle?.(node);
     return node.hidden || style?.display === 'none' || style?.visibility === 'hidden';
   };
@@ -378,7 +378,8 @@ export function captureClaudeConversation(options = {}) {
     const info = chipInfo(chip);
     return info.artifact ? `[Artifact: ${info.label.replace(/[[\]]/g, '')}]` : '';
   };
-  const excluded = '[data-testid*="thinking" i],[data-testid*="reasoning" i],[contenteditable="true"],[data-mind-place-capture]';
+  // TurnStatus is Claude's thinking and tool-activity row inside an answer.
+  const excluded = '[data-testid*="thinking" i],[data-testid*="reasoning" i],[data-testid="TurnStatus" i],[contenteditable="true"],[data-mind-place-capture]';
 
   // ---- Message discovery and identity ----------------------------------------
   const selector = '[data-testid="user-message"],[data-testid="assistant-message"],[data-message-author-role="user"],[data-message-author-role="assistant"]';
