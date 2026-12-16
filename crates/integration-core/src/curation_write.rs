@@ -31,7 +31,7 @@ use crate::curation_gate::{
 };
 use crate::{mcp, IntegrationCore, IntegrationError, ReadScope, Result, MAX_RESPONSE_BYTES};
 use mind_place_state::{
-    valid_cnf_slug, ClientCapability, CnfRecord, CurationProfile, EvidenceSpan, GenerationStatus,
+    valid_cnf_slug, ClientCapability, CnfRecord, CurationProfile, GenerationStatus,
     StageTopicPackage, StateStore, TopicCoverageSummary, TopicMemberRole, TopicPackageTarget,
     TopicSourceMember, MAX_CNF_RECORD_BYTES, MAX_PACKAGE_SOURCES, MAX_RECORDS_PER_APPEND,
     MAX_SHARDS_PER_GENERATION,
@@ -113,7 +113,7 @@ pub fn write_tool_catalog() -> Vec<WriteToolDefinition> {
         },
         WriteToolDefinition {
             name: WriteToolName::CurationSubmit,
-            description: "Stage curated-node records (CNF v1, one JSON object per entry) for ONE shard of a run returned by curation_plan. Records are evidence-checked against the archive and staged for owner review; nothing is published. Use shard_id \"reconcile\" for cross-shard merges and links. Returns accepted counts, rejected records with reasons, and base_rev conflicts.",
+            description: "Stage curated-node records (CNF v1, one JSON object per entry) for ONE shard of a run returned by curation_plan or topic_propose. Each evidence item is {src, msg, quote, occurrence?} with a verbatim quote of message msg (Mind Place computes the span and digest), or {src, msg, span, sha, quote?}. Example record: {\"op\":\"upsert\",\"key\":\"<topic_slug>/decision/<slug>\",\"kind\":\"decision\",\"title\":\"...\",\"summary\":\"...\",\"evidence\":[{\"src\":\"src:v1:...\",\"msg\":3,\"quote\":\"exact words\"}]}. Records are evidence-checked against the archive and staged for owner review; nothing is published. Use shard_id \"reconcile\" for cross-shard merges and links. Returns accepted counts, rejected records with reasons, and base_rev conflicts.",
             input_schema: json!({
                 "type": "object",
                 "required": ["run_id", "shard_id", "records"],
@@ -154,7 +154,7 @@ pub fn write_tool_catalog() -> Vec<WriteToolDefinition> {
                         "maxItems": 16,
                         "items": {
                             "type": "object",
-                            "required": ["src", "msg", "span", "sha"],
+                            "required": ["src", "msg"],
                             "additionalProperties": false,
                             "properties": {
                                 "src": {"type": "string"},
@@ -166,7 +166,8 @@ pub fn write_tool_catalog() -> Vec<WriteToolDefinition> {
                                     "maxItems": 2
                                 },
                                 "sha": {"type": "string"},
-                                "quote": {"type": "string"}
+                                "quote": {"type": "string"},
+                                "occurrence": {"type": "integer", "minimum": 1}
                             }
                         }
                     },
@@ -205,7 +206,8 @@ struct PatchArgs {
     clear_body: bool,
     #[serde(default)]
     aliases: Option<Vec<String>>,
-    evidence: Vec<EvidenceSpan>,
+    // Either evidence form; the gate validates each item.
+    evidence: Vec<Value>,
     #[serde(default)]
     confidence: Option<f64>,
     #[serde(default)]
@@ -307,10 +309,13 @@ fn normalize(tool: WriteToolName, arguments: &Value) -> Result<Normalized> {
                 clear_body: args.clear_body,
                 attrs: None,
                 aliases: args.aliases,
-                evidence: args.evidence,
+                evidence: Vec::new(),
                 confidence: args.confidence,
                 base_rev: args.base_rev,
             };
+            let mut record =
+                serde_json::to_value(&record).map_err(|_| IntegrationError::InvalidArguments)?;
+            record["evidence"] = Value::Array(args.evidence);
             let line =
                 serde_json::to_string(&record).map_err(|_| IntegrationError::InvalidArguments)?;
             Ok(Normalized {

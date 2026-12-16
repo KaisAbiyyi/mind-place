@@ -45,6 +45,14 @@ fn read_request(mut input: impl Read) -> Result<Request> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Operating-system errors can name files; only a plain sentence leaves the host.
+pub fn public_error(error: &ArchiveError) -> String {
+    match error {
+        ArchiveError::Io(_) => ipc::STORAGE_MESSAGE.into(),
+        other => other.to_string(),
+    }
+}
+
 pub fn serve_one(input: impl Read, output: impl Write, root: &Path, origin: &str) -> Result<()> {
     let result = (|| -> Result<Value> {
         if origin != format!("chrome-extension://{}/", extension_id()) {
@@ -82,9 +90,7 @@ pub fn serve_one(input: impl Read, output: impl Write, root: &Path, origin: &str
                     return ipc::forward_capture(root, origin, capture);
                 }
                 if !root.is_dir() {
-                    return Err(ArchiveError::Invalid(
-                        "MP_VAULT_IPC_REQUIRED:owner session is not initialized".into(),
-                    ));
+                    return Err(ArchiveError::Invalid(ipc::LOCKED_MESSAGE.into()));
                 }
                 let receipt = ArchiveStore::open(root)?.save(capture)?;
                 Ok(serde_json::to_value(receipt)?)
@@ -96,6 +102,6 @@ pub fn serve_one(input: impl Read, output: impl Write, root: &Path, origin: &str
     })();
     match result {
         Ok(value) => write_response(output, &value),
-        Err(error) => write_response(output, &json!({"ok":false,"error":error.to_string()})),
+        Err(error) => write_response(output, &json!({"ok":false,"error":public_error(&error)})),
     }
 }

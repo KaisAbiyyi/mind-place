@@ -1,4 +1,4 @@
-// Runs only after optional ChatGPT access and the explicit automatic-saving opt-in.
+// Runs only after optional ChatGPT access and the explicit per-provider ChatGPT opt-in.
 // This observer never scrolls, changes page styles, reads provider state, or opens a native port.
 function installAutomaticObserver({ quietMs = 1200, maxWaitMs = 5000, tickMs = 1000 } = {}) {
   if (globalThis.__mindPlaceAutoObserver) {
@@ -82,10 +82,12 @@ function installAutomaticObserver({ quietMs = 1200, maxWaitMs = 5000, tickMs = 1
     if (!globalThis.__mindPlaceManualScroll && wasManual) { wasManual = false; schedule(); }
     if (dirty && !quietTimer && !maxTimer && root && !globalThis.__mindPlaceManualScroll) schedule();
   };
-  const onMessage = message => { if (message?.type === 'auto-saving-disabled') stop(); };
+  const onMessage = message => {
+    if (message?.type === 'auto-saving-disabled' && (message.provider === undefined || message.provider === 'chatgpt')) stop();
+  };
   const onStorage = (changes, area) => {
-    if (area === 'local' && changes.automaticSavingEnabled?.newValue !== undefined
-      && changes.automaticSavingEnabled.newValue !== true) stop();
+    if (area === 'local' && changes.automaticSavingProviders
+      && changes.automaticSavingProviders.newValue?.chatgpt !== true) stop();
   };
   const controller = { stop, wake };
   globalThis.__mindPlaceAutoObserver = controller;

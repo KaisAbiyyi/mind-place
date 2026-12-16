@@ -30,3 +30,28 @@
     justify-content: flex-start;
   }
 }
+
+.ui2-conn-note {
+  margin: var(--s0);
+  font-size: var(--t-sm);
+  color: var(--fg-2);
+}
+
+.ui2-conn-note:empty {
+  display: none;
+}
+
+/* The skill text is a long block: it scrolls inside its own box. */
+.ui2-conn-skill {
+  margin: var(--s0);
+  max-height: 40vh;
+  overflow: auto;
+  padding: var(--s3);
+  background: var(--sunken);
+  border-radius: var(--r-sm);
+  font-family: var(--font-mono);
+  font-size: var(--t-xs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

@@ -394,7 +394,10 @@ pub fn validate_stored_capture(c: &Capture) -> Result<()> {
     }
     match c.provider.as_str() {
         "gemini" => {
-            if !matches!(c.capture_method.as_str(), "manual-dom" | "takeout-import") {
+            if !matches!(
+                c.capture_method.as_str(),
+                "manual-dom" | "automatic-dom" | "takeout-import"
+            ) {
                 return Err(invalid("Invalid Gemini stored capture method"));
             }
         }
@@ -412,7 +415,10 @@ pub fn validate_stored_capture(c: &Capture) -> Result<()> {
             }
         }
         "claude" => {
-            if !matches!(c.capture_method.as_str(), "manual-dom" | "export-import") {
+            if !matches!(
+                c.capture_method.as_str(),
+                "manual-dom" | "automatic-dom" | "export-import"
+            ) {
                 return Err(invalid("Invalid Claude stored capture method"));
             }
         }
@@ -441,9 +447,8 @@ pub fn validate_live_capture(c: &mut Capture) -> Result<()> {
     if c.schema_version != 1 || !matches!(c.provider.as_str(), "chatgpt" | "gemini" | "claude") {
         return Err(invalid("Unsupported archive schema or provider"));
     }
-    if matches!(c.provider.as_str(), "gemini" | "claude") && c.capture_method != "manual-dom" {
-        return Err(invalid("Gemini capture is explicit manual DOM only"));
-    }
+    // MP-ADR-019 D5: ChatGPT, Gemini and Claude share the same live browser
+    // methods. Automatic saving remains loaded-DOM only and always partial.
     if !matches!(c.capture_method.as_str(), "manual-dom" | "automatic-dom") {
         return Err(invalid("Unsupported capture method"));
     }
@@ -665,6 +670,9 @@ fn validate_content_bounds(c: &Capture) -> Result<()> {
                 || a.unavailable_reason
                     .as_ref()
                     .is_some_and(|s| s.len() > 2048)
+                || a.alt.as_ref().is_some_and(|s| s.len() > 2048)
+                || a.caption.as_ref().is_some_and(|s| s.len() > 2048)
+                || a.source_domain.as_ref().is_some_and(|s| s.len() > 253)
             {
                 return Err(invalid("Attachment metadata exceeds its size limit"));
             }
@@ -709,7 +717,10 @@ fn parsed_timestamp(time: &str) -> Option<time::OffsetDateTime> {
     crate::parse_rfc3339(time)
 }
 
-fn original_conversation_date(capture: &Capture) -> (Option<String>, Option<String>) {
+/// The date a chat itself carries (provider update time, else newest authored
+/// message, else provider creation time) with where it came from. Never the
+/// time Mind Place saved it, and never invented.
+pub fn original_conversation_date(capture: &Capture) -> (Option<String>, Option<String>) {
     if let Some(updated_at) = capture
         .conversation_updated_at
         .as_deref()
@@ -747,26 +758,17 @@ fn original_conversation_date(capture: &Capture) -> (Option<String>, Option<Stri
 fn summary_date_order(a: &ConversationSummary, b: &ConversationSummary) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
-    // Gemini does not reliably expose an authored/updated timestamp in its DOM.
-    // Sort undated Gemini captures by when Mind Place actually observed them,
-    // without inventing an original conversation date or provenance in metadata.
-    let effective_date = |item: &ConversationSummary| {
-        item.conversation_date
-            .as_deref()
-            .and_then(parsed_timestamp)
-            .or_else(|| {
-                (item.provider == "gemini" && item.conversation_date.is_none())
-                    .then(|| parsed_timestamp(&item.captured_at))
-                    .flatten()
-            })
-    };
-    let a_date = effective_date(a);
-    let b_date = effective_date(b);
-    let date_order = match (a_date, b_date) {
+    // Dated chats first, newest chat time first. A chat without its own date
+    // (common for Gemini) is never ranked by when it was saved, so an old chat
+    // saved today cannot jump above dated ones; undated chats follow, newest
+    // save first.
+    let chat_date =
+        |item: &ConversationSummary| item.conversation_date.as_deref().and_then(parsed_timestamp);
+    let date_order = match (chat_date(a), chat_date(b)) {
         (Some(a_date), Some(b_date)) => b_date.cmp(&a_date),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
+        (None, None) => parsed_timestamp(&b.captured_at).cmp(&parsed_timestamp(&a.captured_at)),
     };
     date_order
         .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
@@ -919,29 +921,17 @@ impl ArchiveStore {
         checked_dir(&dir.join("assets"))?;
         checked_dir(&dir.join("captures"))?;
         // Validate all supplied images before writing any; references are never fetched.
+        // Same per-capture total as VaultCaptureStore (MAX_INLINE_IMAGE_TOTAL_BYTES).
         let mut assets = Vec::new();
+        let mut inline_total = 0usize;
         for m in &mut capture.messages {
             for a in &mut m.attachments {
                 if let Some(data) = a.data_url.take() {
-                    if data.len() > MAX_IMAGE_BYTES * 4 / 3 + 128 {
-                        return Err(invalid("Inline image exceeds the 8 MiB limit"));
+                    let (name, bytes) = decode_inline_image(&data, &a.mime_type)?;
+                    inline_total = inline_total.saturating_add(bytes.len());
+                    if inline_total > MAX_INLINE_IMAGE_TOTAL_BYTES {
+                        return Err(invalid("Inline images exceed the 16 MiB capture limit"));
                     }
-                    let (prefix, encoded) = data
-                        .split_once(",")
-                        .ok_or_else(|| invalid("Invalid inline image"))?;
-                    let bytes = STANDARD
-                        .decode(encoded)
-                        .map_err(|_| invalid("Invalid inline image encoding"))?;
-                    let (mime, ext) = image_kind(&bytes).ok_or_else(|| {
-                        invalid("Only PNG, JPEG, GIF and WebP image data may be stored inline")
-                    })?;
-                    if prefix != format!("data:{mime};base64")
-                        || a.mime_type != mime
-                        || bytes.len() > MAX_IMAGE_BYTES
-                    {
-                        return Err(invalid("Invalid inline image type or size"));
-                    }
-                    let name = format!("{}.{}", digest(&bytes), ext);
                     a.asset_path = Some(name.clone());
                     assets.push((name, bytes));
                 } else if let Some(name) = &a.asset_path {
@@ -1001,9 +991,14 @@ impl ArchiveStore {
             (capture.clone(), snapshot_id.clone())
         };
         let (mut conversation_date, mut date_source) = original_conversation_date(&current);
-        // A smaller automatic DOM window must not discard an already evidenced source date.
-        // Raw revisions retain only the exact loaded window; selected revision dates stay local.
-        if current.capture_method == "automatic-dom" && dir.join("meta.json").exists() {
+        // A smaller loaded DOM window (manual or automatic) must not discard an already
+        // evidenced source date. Raw revisions retain only the exact loaded window; the
+        // selected date stays local.
+        if matches!(
+            current.capture_method.as_str(),
+            "manual-dom" | "automatic-dom"
+        ) && dir.join("meta.json").exists()
+        {
             let prior_meta: StoredMeta =
                 serde_json::from_slice(&bounded_read(&dir.join("meta.json"), 128 * 1024)?)?;
             let prior_date = prior_meta
@@ -1300,6 +1295,34 @@ impl ArchiveStore {
 
 /// Shared plaintext-in-memory validation for legacy and encrypted image reads.
 /// Never fetch a URL or trust a filename/MIME without byte and digest checks.
+/// Total decoded inline image bytes one live capture may carry (MP-ADR-019 D4).
+pub const MAX_INLINE_IMAGE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decode and verify one browser-supplied inline raster image. Returns the
+/// content-addressed archive asset name (`<sha256>.<ext>`) and the bytes. The
+/// declared data URL type and attachment MIME type must both match the magic
+/// bytes; only PNG, JPEG, GIF and WebP up to 8 MiB are accepted.
+pub fn decode_inline_image(data: &str, declared_mime: &str) -> Result<(String, Vec<u8>)> {
+    if data.len() > MAX_IMAGE_BYTES * 4 / 3 + 128 {
+        return Err(invalid("Inline image exceeds the 8 MiB limit"));
+    }
+    let (prefix, encoded) = data
+        .split_once(',')
+        .ok_or_else(|| invalid("Invalid inline image"))?;
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| invalid("Invalid inline image encoding"))?;
+    let (mime, ext) = image_kind(&bytes)
+        .ok_or_else(|| invalid("Only PNG, JPEG, GIF and WebP image data may be stored inline"))?;
+    if prefix != format!("data:{mime};base64")
+        || declared_mime != mime
+        || bytes.len() > MAX_IMAGE_BYTES
+    {
+        return Err(invalid("Invalid inline image type or size"));
+    }
+    Ok((format!("{}.{}", digest(&bytes), ext), bytes))
+}
+
 pub fn verified_image_asset(name: &str, bytes: &[u8]) -> Result<AssetResult> {
     if !asset_name(name) || bytes.len() > MAX_IMAGE_BYTES {
         return Err(invalid("Invalid archive asset path or size"));

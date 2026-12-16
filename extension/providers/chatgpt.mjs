@@ -199,8 +199,8 @@ export function captureConversation(options = {}) {
         attachment.unavailable_reason = 'This inline media type is not supported for safe local capture.';
       } else {
         const encoded = data[2];
-        const validBase64 = encoded.length % 4 === 0
-          && /^(?:[a-z0-9+/]{4})*(?:[a-z0-9+/]{2}==|[a-z0-9+/]{3}=)?$/i.test(encoded);
+        const validBase64 = encoded.length > 0 && encoded.length % 4 === 0
+          && /^[a-z0-9+/]*={0,2}$/i.test(encoded) /* linear: a grouped pattern overflows V8's stack above ~3 MiB */;
         const estimate = Math.max(0, Math.floor(encoded.length * 3 / 4) - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0));
         if (!validBase64) {
           attachment.unavailable_reason = 'The inline image data is malformed.';
@@ -466,6 +466,7 @@ export function captureConversation(options = {}) {
     // Overlapping viewport steps retain virtualized turns without a second sweep.
     let phase = 'bottom';
     let reason = 'The newest window and oldest scroll boundary stayed stable; unloaded history, branches, and original remote media are still not proven complete.';
+    const labels = options.labels ?? {};
     const publishProgress = (text) => {
       if (progress?.textContent === text) return;
       if (progress) progress.textContent = text;
@@ -491,7 +492,7 @@ export function captureConversation(options = {}) {
       // window. Observe it for settling, then seed chronology at the newest window;
       // mixing these disjoint starting windows would misorder the upward sweep.
       if (phase === 'bottom') {
-        publishProgress('Loading newest messages… Stop & save keeps the rendered window.');
+        publishProgress(labels.newest ?? 'Loading newest messages… Stop & save keeps the rendered window.');
         return incoming.map((message) => `${message.id}:${message.text.length}`).join('|');
       }
       let previous;
@@ -511,7 +512,8 @@ export function captureConversation(options = {}) {
       }
       if (messages.size > MAX_MESSAGES) throw new Error('More than 10,000 collected messages exceed the manual capture limit; nothing was saved.');
       if (totalBytes > MAX_CAPTURE_JSON_BYTES - 16_384) throw new Error('The collected history exceeds the 31 MiB capture limit; nothing was saved.');
-      publishProgress(`Loading ${phase === 'up' ? 'older' : 'newest'} messages… ${messages.size} collected. Stop & save keeps the collected history.`);
+      publishProgress(phase === 'up' && labels.older ? labels.older.replace('{count}', messages.size)
+        : `Loading ${phase === 'up' ? 'older' : 'newest'} messages… ${messages.size} collected. Stop & save keeps the collected history.`);
       return incoming.map((message) => `${message.id}:${message.text.length}`).join('|');
     };
     const position = () => `${Math.round(scroller.scrollTop)}:${scroller.scrollHeight}:${scroller.clientHeight}`;
@@ -567,21 +569,27 @@ export function captureConversation(options = {}) {
       panel = document.createElement('aside');
       panel.setAttribute('data-mind-place-capture', operationId);
       panel.setAttribute('aria-label', 'Mind Place manual capture');
-      panel.style.cssText = 'box-sizing:border-box;position:fixed;z-index:2147483647;right:16px;bottom:16px;max-width:min(360px,calc(100vw - 32px));padding:16px;border:1px solid #777;border-radius:12px;background:#202326;color:#f5f5f5;font:14px/1.5 system-ui;box-shadow:0 4px 24px #0006;';
+      const dark = Boolean(globalThis.matchMedia?.('(prefers-color-scheme: dark)').matches);
+      const tone = dark ? { surface: '#111113', fg: '#f4f4f5', line: '#27272a', strong: '#3f3f46', accent: '#f4f4f5', onAccent: '#09090b' }
+        : { surface: '#ffffff', fg: '#18181b', line: '#e4e4e7', strong: '#d4d4d8', accent: '#18181b', onAccent: '#fafafa' };
+      panel.style.cssText = `box-sizing:border-box;position:fixed;z-index:2147483647;right:16px;bottom:16px;max-width:min(360px,calc(100vw - 32px));padding:16px;border:1px solid ${tone.line};border-radius:10px;background:${tone.surface};color:${tone.fg};font:14px/1.45 Inter,system-ui,sans-serif;box-shadow:0 12px 40px rgba(9,9,11,0.14);`;
       const heading = document.createElement('strong');
-      heading.textContent = 'Mind Place · manual capture';
+      heading.textContent = labels.title ?? 'Mind Place · manual capture';
       progress = document.createElement('p');
       progress.setAttribute('role', 'status');
       progress.setAttribute('aria-live', 'polite');
       const stop = document.createElement('button');
       stop.setAttribute('data-mind-place-stop', '');
-      stop.textContent = 'Stop & save';
+      stop.textContent = labels.stop ?? 'Stop & save';
       stop.addEventListener('click', () => { state.stop = true; stop.disabled = true; });
       const cancel = document.createElement('button');
       cancel.setAttribute('data-mind-place-cancel', '');
-      cancel.textContent = 'Cancel';
+      cancel.textContent = labels.cancel ?? 'Cancel';
       cancel.addEventListener('click', () => { state.cancelled = true; cancel.disabled = true; });
-      for (const button of [stop, cancel]) button.style.cssText = 'margin:4px 8px 0 0;padding:8px 12px;border:1px solid #888;border-radius:6px;background:#30363b;color:white;font:inherit;cursor:pointer;';
+      for (const button of [stop, cancel]) button.style.cssText = `margin:4px 8px 0 0;padding:8px 12px;border:1px solid ${tone.strong};border-radius:7px;background:${tone.surface};color:${tone.fg};font:inherit;cursor:pointer;`;
+      stop.style.background = tone.accent;
+      stop.style.borderColor = tone.accent;
+      stop.style.color = tone.onAccent;
       panel.append(heading, progress, stop, cancel);
       document.body.append(panel);
 
@@ -590,7 +598,7 @@ export function captureConversation(options = {}) {
         checkPage();
         scroller = resolveScroller();
         if (!scroller) {
-          publishProgress('Waiting for the conversation and its scroll area to finish loading…');
+          publishProgress(labels.waiting ?? 'Waiting for the conversation and its scroll area to finish loading…');
           await sleep(pollMs);
         }
       }
@@ -600,7 +608,7 @@ export function captureConversation(options = {}) {
           const rendered = readSnapshot();
           if (!rendered.ok) throw new Error(rendered.error);
           addWarning('Loading was stopped before the scroll area was ready; only currently rendered messages are included.');
-          publishProgress(`Collected ${rendered.capture.messages.length} rendered messages. Saving locally…`);
+          publishProgress(labels.saving?.replace('{count}', rendered.capture.messages.length) ?? `Collected ${rendered.capture.messages.length} rendered messages. Saving locally…`);
           stop.disabled = true;
           cancel.disabled = true;
           return rendered;
@@ -661,7 +669,7 @@ export function captureConversation(options = {}) {
         }
       }
       if (byteLength(JSON.stringify(latestCapture)) > MAX_CAPTURE_JSON_BYTES) throw new Error('The collected history exceeds the 31 MiB capture limit; nothing was saved.');
-      publishProgress(`Collected ${messages.size} messages. Saving locally…`);
+      publishProgress(labels.saving?.replace('{count}', messages.size) ?? `Collected ${messages.size} messages. Saving locally…`);
       stop.disabled = true;
       cancel.disabled = true;
       return { ok: true, capture: latestCapture };
@@ -687,14 +695,17 @@ export function controlCapture(operationId, action) {
   return true;
 }
 
-export function finishCapture(operationId, text) {
+export function finishCapture(operationId, text, closeLabel) {
   const panel = [...document.querySelectorAll('[data-mind-place-capture]')]
     .find((element) => element.getAttribute('data-mind-place-capture') === operationId);
   if (!panel) return;
   panel.querySelector('[role="status"]').textContent = text;
+  // The close button keeps the secondary (not the primary) button look.
+  const style = panel.querySelector('[data-mind-place-cancel]')?.style.cssText;
   for (const button of panel.querySelectorAll('button')) button.remove();
   const close = document.createElement('button');
-  close.textContent = 'Close';
+  close.textContent = closeLabel ?? 'Close';
+  if (style) close.style.cssText = style;
   close.addEventListener('click', () => panel.remove());
   panel.append(close);
 }

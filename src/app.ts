@@ -1,11 +1,14 @@
 import type { ClipboardWriter, Invoke } from "./reader.js";
 import { mountSecurityGate, renderGateLockUnconfirmed, renderGateLocking, type SecurityStatus } from "./security.js";
+import type { ArchiveUpdates } from "./ui2/chats/page.js";
 import type { Ui2ShellHandle } from "./ui2/shell/shell.js";
 
 interface ApplicationOptions {
   root: HTMLElement;
   invoke: Invoke;
   clipboard?: ClipboardWriter;
+  /** Desktop signal that a browser capture was saved. */
+  archiveUpdates?: ArchiveUpdates;
   /**
    * Upper bound before the derived archive index refresh starts when no page
    * has listed conversations yet. Tests pass a short value.
@@ -24,6 +27,7 @@ export async function mountApplication({
   root,
   invoke,
   clipboard,
+  archiveUpdates,
   indexRefreshFallbackMs = INDEX_REFRESH_FALLBACK_MS,
 }: ApplicationOptions): Promise<void> {
   let ui2Shell: Ui2ShellHandle | undefined;
@@ -68,7 +72,11 @@ export async function mountApplication({
           };
           const pageClipboard = clipboard ?? root.ownerDocument.defaultView?.navigator.clipboard;
           ui2Shell = mountUi2Shell(root, {
-            pages: createUi2Pages({ invoke: pageInvoke, clipboard: pageClipboard }),
+            pages: createUi2Pages({
+              invoke: pageInvoke,
+              clipboard: pageClipboard,
+              ...(archiveUpdates ? { archiveUpdates } : {}),
+            }),
             watchSignIns: pageInvoke,
             search: pageInvoke,
             onLock: () => { indexRefresh.cancel(); void lock(); },

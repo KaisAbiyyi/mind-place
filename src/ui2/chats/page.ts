@@ -4,11 +4,19 @@ import type { Ui2PageContext, Ui2PageHandle } from "../shell/page.js";
 import { createUi2Button } from "../ui-kit/index.js";
 import { createArchiveList } from "./archive-list.js";
 import { createChatReader, type ChatReaderHandle } from "./chat-reader.js";
+import { displayTitle } from "./display-text.js";
 import { createImportDialog } from "./import-dialog.js";
+
+/**
+ * Calls the listener after a browser capture was saved, and returns how to stop.
+ * The signal carries no chat content; the page simply reads its list again.
+ */
+export type ArchiveUpdates = (listener: () => void) => () => void;
 
 export interface ArchivePageDeps extends Ui2PageContext {
   invoke: Invoke;
   clipboard?: ClipboardWriter;
+  archiveUpdates?: ArchiveUpdates;
 }
 
 /** Where the "set up saving" action goes when the archive is empty. */
@@ -44,6 +52,10 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
   });
   listView.append(head, list.element);
 
+  let listVersion = 0;
+  let loaded = false;
+  let refreshing = false;
+
   function paintHead(): void {
     lead.textContent = i18n.t("arch.lead");
     importButton = createUi2Button(doc, {
@@ -53,7 +65,14 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
       onClick: () => importDialog.open(importButton ?? null),
     });
     importButton.setAttribute("aria-haspopup", "dialog");
-    head.replaceChildren(lead, importButton);
+    const refresh = createUi2Button(doc, {
+      label: i18n.t("arch.refresh"),
+      onClick: () => { void refreshFromButton(refresh); },
+    });
+    const actions = doc.createElement("div");
+    actions.className = "ui2-row-flex";
+    actions.append(refresh, importButton);
+    head.replaceChildren(lead, actions);
   }
   let alive = true;
   const importDialog = createImportDialog({
@@ -61,26 +80,48 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
     host: root,
     i18n,
     invoke,
-    onImported: () => { if (alive) void loadList(); },
+    onImported: () => { if (alive) void reloadList(false); },
   });
   paintHead();
   root.append(listView);
 
-  let listVersion = 0;
   let reader: ChatReaderHandle | undefined;
   let openedId: string | null = null;
 
   async function loadList(): Promise<void> {
-    const version = ++listVersion;
+    loaded = false;
     list.setLoading();
+    await reloadList(true);
+  }
+
+  /**
+   * Read the list again without a skeleton. When `reportFailure` is false a
+   * failed read leaves the list that is already on screen.
+   */
+  async function reloadList(reportFailure: boolean): Promise<void> {
+    const version = ++listVersion;
     try {
       const result = await invoke<ConversationSummary[]>("list_conversations", {});
       if (!alive || version !== listVersion) return;
-      list.setSummaries(result);
+      list.setSummaries(result, loaded);
+      loaded = true;
     } catch {
       if (!alive || version !== listVersion) return;
-      list.setError();
+      if (reportFailure || !loaded) {
+        loaded = false;
+        list.setError();
+      }
     }
+  }
+
+  // The button keeps focus: it is marked busy, never disabled.
+  async function refreshFromButton(button: HTMLButtonElement): Promise<void> {
+    if (refreshing) return;
+    refreshing = true;
+    button.setAttribute("aria-busy", "true");
+    await reloadList(true);
+    refreshing = false;
+    button.removeAttribute("aria-busy");
   }
 
   function closeChat(): void {
@@ -101,10 +142,10 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
     reader = createChatReader({
       doc, i18n, invoke, clipboard, summary,
       onBack: closeChat,
-      onTitle: (title) => deps.setDetail?.({ title, onBack: closeChat }),
+      onTitle: (title) => deps.setDetail?.({ title: displayTitle(title, summary.provider), onBack: closeChat }),
     });
     root.append(reader.element);
-    deps.setDetail?.({ title: summary.title || i18n.t("arch.untitled"), onBack: closeChat });
+    deps.setDetail?.({ title: displayTitle(summary.title, summary.provider) || i18n.t("arch.untitled"), onBack: closeChat });
     reader.focusTitle();
   }
 
@@ -115,6 +156,8 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
     reader?.rebuild();
   });
 
+  const stopUpdates = deps.archiveUpdates?.(() => { if (alive) void reloadList(false); });
+
   void loadList();
 
   return {
@@ -123,6 +166,7 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
       alive = false;
       listVersion += 1;
       unsubscribe();
+      stopUpdates?.();
       importDialog.destroy();
       reader?.destroy();
       reader = undefined;

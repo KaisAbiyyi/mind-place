@@ -3,6 +3,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import type { Invoke } from "../src/reader.js";
 import { createConnectionsPage } from "../src/ui2/connections/page.js";
+import { createCurationSection } from "../src/ui2/connections/curation.js";
 import { createI18nController } from "../src/ui2/i18n/index.js";
 import { mountUi2Shell } from "../src/ui2/shell/shell.js";
 import { createUi2Pages } from "../src/ui2/shell/pages.js";
@@ -467,4 +468,28 @@ test("hosted start errors are plain, and a damaged helper gets repair guidance; 
   assert.match(generic.page.element.textContent ?? "", /Could not start\. Check the tunnel ID and key, then try again\./);
   generic.page.destroy();
   assert.equal(generic.page.element.childElementCount, 0);
+});
+
+test("the curation skill is copied per app, uses MCP tools only, and names where to save it", async () => {
+  const dom = new JSDOM('<!doctype html><body></body>', { pretendToBeVisual: true });
+  Object.assign(globalThis, { document: dom.window.document, window: dom.window });
+  const written: string[] = [];
+  const i18n = createI18nController({ initialLocale: "en", storage: { getItem: () => null, setItem: () => {} } });
+  const section = createCurationSection({
+    doc: dom.window.document, i18n, clipboard: { writeText: async (value: string) => { written.push(value); } },
+  });
+  dom.window.document.body.append(section.element);
+  const text = section.element.textContent ?? "";
+  assert.match(text, /~\/\.claude\/skills\/mind-place-curate\/SKILL\.md/);
+  assert.match(text, /~\/\.agents\/skills\/mind-place-curate\/SKILL\.md/);
+  section.element.querySelector<HTMLButtonElement>('[data-ui2-skill="antigravity"]')!.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(written.length, 1);
+  assert.match(written[0]!, /curation_submit/);
+  assert.doesNotMatch(written[0]!, /curation-kit/);
+  assert.equal(section.element.querySelector('[data-ui2-skill="antigravity"]')?.textContent, "Copied");
+  i18n.setLocale("id");
+  section.rebuild();
+  assert.match(section.element.textContent ?? "", /Salin skill/);
+  section.destroy();
 });

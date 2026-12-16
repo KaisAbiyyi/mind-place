@@ -605,7 +605,7 @@ impl ChatGptExportParser {
                                     unavailable_reason: Some(
                                         "External asset pointer preserved without fetching remote media"
                                             .into(),
-                                    ),
+                                    ), alt: None, caption: None, source_domain: None,
                                 });
                             } else if let Some(serde_json::Value::String(s)) = map.get("text") {
                                 gap.get_or_insert_with(|| {

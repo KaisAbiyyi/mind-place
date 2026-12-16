@@ -55,7 +55,7 @@ export function stageProduct(source,output,extension,notices,license,helper,opti
  }
  const manifest=JSON.parse(fs.readFileSync(path.join(output,'extension/manifest.json'),'utf8'));
  if(manifest.content_scripts?.length||manifest.host_permissions?.length)throw new Error('Capture package cannot contain unconditional page scripts or host access');
- if(JSON.stringify(manifest.optional_host_permissions)!==JSON.stringify(['https://chatgpt.com/*']))throw new Error('Only optional ChatGPT origin access may be packaged');
+ if(JSON.stringify(manifest.optional_host_permissions)!==JSON.stringify(['https://chatgpt.com/*','https://claude.ai/*','https://gemini.google.com/*']))throw new Error('Only optional ChatGPT, Claude and Gemini origin access may be packaged');
  if(manifest.background?.service_worker!=='worker.mjs'||manifest.background?.type!=='module'||Object.keys(manifest.background).length!==2)throw new Error('Only the explicit manual-capture worker can be packaged');
  if(JSON.stringify(manifest.permissions)!==JSON.stringify(['activeTab','scripting','nativeMessaging','storage']))throw new Error('Unexpected capture permissions');
  const files=[];

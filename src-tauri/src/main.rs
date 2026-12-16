@@ -42,7 +42,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -998,12 +998,51 @@ fn owner_session_present(
             .is_some()
 }
 
+/// MP-R1-WP09.5 Part E: a browser capture that committed a new revision is
+/// made searchable at once by an incremental encrypted index sync, serialized
+/// with every other archive-index writer. The lease is rechecked before every
+/// source, so Lock cancels it; a failure leaves the committed raw capture
+/// untouched (Rebuild search can always derive the index again) and is never
+/// reported with content, keys or paths.
+fn post_capture_index_sync(
+    writer: Arc<VaultCaptureStore>,
+    index_write_gate: Arc<Mutex<()>>,
+    security: SecurityGate,
+    lease: UnlockLease,
+) -> native_capture_ipc::AfterNewRevision {
+    Arc::new(move || {
+        // Lock order matches refresh/rebuild_archive_index and
+        // sync_index_after_import: disclosure (privacy reader) fence FIRST,
+        // archive index write gate SECOND. The reverse order can deadlock
+        // (AB-BA) against a queued redaction/forget.
+        let synced = writer.disclosure_fence().and_then(|_privacy| {
+            serialized_archive_index_writer(&index_write_gate, &security, lease, || {
+                let authority = writer.open_state_store()?;
+                let index = writer.open_index_store()?;
+                index.sync_vault_with_check(&writer, &authority, || {
+                    security
+                        .validate_lease(lease)
+                        .map_err(|_| IndexError::Revoked)
+                })?;
+                Ok(())
+            })
+        });
+        if let Err(error) = synced {
+            eprintln!(
+                "mind-place: post-capture index sync deferred ({})",
+                error.code()
+            );
+        }
+    })
+}
+
 fn publish_owner_capture_with_hook(
     archive_root: PathBuf,
     writer: Arc<VaultCaptureStore>,
     security: &SecurityGate,
     lease: UnlockLease,
     commit_gate: &Arc<Mutex<()>>,
+    index_write_gate: &Arc<Mutex<()>>,
     shutdown_requested: &AtomicBool,
     native_capture: &Arc<Mutex<Option<native_capture_ipc::NativeCaptureIpc>>>,
     vault: &Arc<Mutex<Option<Arc<VaultCaptureStore>>>>,
@@ -1026,12 +1065,18 @@ fn publish_owner_capture_with_hook(
     // This callback is a no-op in production; tests use it to force a
     // deterministic overlap while the real publication gate is held.
     before_start();
-    let receiver = native_capture_ipc::NativeCaptureIpc::start(
+    let receiver = native_capture_ipc::NativeCaptureIpc::start_with_index_sync(
         archive_root,
         writer.clone(),
         security.clone(),
         lease,
         commit_gate.clone(),
+        post_capture_index_sync(
+            writer.clone(),
+            index_write_gate.clone(),
+            security.clone(),
+            lease,
+        ),
     )?;
     if let Err(error) = security.validate_lease(lease) {
         // A live receiver's Drop joins a worker which may need commit_gate.
@@ -1054,6 +1099,7 @@ fn publish_owner_capture(
     security: &SecurityGate,
     lease: UnlockLease,
     commit_gate: &Arc<Mutex<()>>,
+    index_write_gate: &Arc<Mutex<()>>,
     shutdown_requested: &AtomicBool,
     native_capture: &Arc<Mutex<Option<native_capture_ipc::NativeCaptureIpc>>>,
     vault: &Arc<Mutex<Option<Arc<VaultCaptureStore>>>>,
@@ -1065,6 +1111,7 @@ fn publish_owner_capture(
         security,
         lease,
         commit_gate,
+        index_write_gate,
         shutdown_requested,
         native_capture,
         vault,
@@ -1089,6 +1136,7 @@ async fn unlock_security(
         let archive_root = state.archive_root.clone();
         let active_hosted_id = hosted_tunnel::active_client_id(&state);
         let commit_gate = state.document_authority_gate.clone();
+        let index_write_gate = state.archive_index_write_gate.clone();
         let shutdown_requested = state.shutdown_requested.clone();
         return tauri::async_runtime::spawn_blocking(move || {
             let _attempt = owner_unlock_gate
@@ -1158,6 +1206,7 @@ async fn unlock_security(
                 &security,
                 lease,
                 &commit_gate,
+                &index_write_gate,
                 &shutdown_requested,
                 &native_capture,
                 &vault,
@@ -1708,6 +1757,21 @@ fn configure_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
     builder.plugin(tauri_plugin_dialog::init())
 }
 
+/// The vault is the data directory's sibling, and its lock files live one level
+/// above that. A data directory directly under a drive root would let the vault be
+/// created and then fail every later read and write.
+fn require_nested_data_dir(root: &std::path::Path) -> Result<(), String> {
+    let vault_root = root.parent().unwrap_or(root).join("encrypted-vault-v1");
+    if vault_root
+        .parent()
+        .and_then(std::path::Path::parent)
+        .is_none()
+    {
+        return Err("MIND_PLACE_DATA_DIR must be at least two directories deep, for example D:\\mp-test\\profile\\archive-v1".into());
+    }
+    Ok(())
+}
+
 fn main() {
     if let Some(code) = hosted_tunnel::maybe_run_supervisor_from_args() {
         std::process::exit(code);
@@ -1715,6 +1779,7 @@ fn main() {
     configure_plugins(tauri::Builder::default())
         .setup(|app| {
             let root = mind_place_archive::data_root()?;
+            require_nested_data_dir(&root)?;
             let data_dir = root.parent().unwrap_or(&root);
             hosted_tunnel::sweep_orphaned_helpers_at_startup(data_dir);
             let security_path = data_dir.join("security-v1.json");
@@ -1755,6 +1820,11 @@ fn main() {
             } else {
                 app.path().resource_dir()?.join("extension")
             };
+            let window_events = app.handle().clone();
+            native_capture_ipc::on_archive_updated(move |notice| {
+                // A missed event only means the list is reloaded by hand.
+                let _ = window_events.emit(native_capture_ipc::ARCHIVE_UPDATED_EVENT, notice);
+            });
             app.manage(AppState {
                 store,
                 archive_root: root,
@@ -2090,6 +2160,7 @@ mod shutdown_race_regression_tests {
                 &self.state.security,
                 self.lease,
                 &self.state.document_authority_gate,
+                &self.state.archive_index_write_gate,
                 &self.state.shutdown_requested,
                 &self.state.native_capture,
                 &self.state.vault,
@@ -2168,6 +2239,7 @@ mod shutdown_race_regression_tests {
                 &publisher_state.security,
                 lease,
                 &publisher_state.document_authority_gate,
+                &publisher_state.archive_index_write_gate,
                 &publisher_state.shutdown_requested,
                 &publisher_state.native_capture,
                 &publisher_state.vault,
@@ -2230,6 +2302,7 @@ mod shutdown_race_regression_tests {
                 &state.security,
                 lease,
                 &state.document_authority_gate,
+                &state.archive_index_write_gate,
                 &state.shutdown_requested,
                 &state.native_capture,
                 &state.vault,
@@ -2354,6 +2427,7 @@ mod shutdown_race_regression_tests {
             &fixture.state.security,
             current,
             &fixture.state.document_authority_gate,
+            &fixture.state.archive_index_write_gate,
             &fixture.state.shutdown_requested,
             &fixture.state.native_capture,
             &fixture.state.vault,
@@ -2517,5 +2591,21 @@ mod shutdown_race_regression_tests {
                 "expected ACL denial for {cmd}, got: {rendered}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod data_dir_guardrail_tests {
+    use super::require_nested_data_dir;
+    use std::path::Path;
+
+    #[test]
+    fn a_data_directory_directly_under_a_drive_root_is_refused() {
+        let root = if cfg!(windows) { "D:\\" } else { "/" };
+        let shallow = Path::new(root).join("foo");
+        let nested = Path::new(root).join("mp-test").join("archive-v1");
+        let message = require_nested_data_dir(&shallow).unwrap_err();
+        assert!(message.contains("at least two directories deep"));
+        assert!(require_nested_data_dir(&nested).is_ok());
     }
 }

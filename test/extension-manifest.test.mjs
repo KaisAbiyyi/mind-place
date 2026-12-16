@@ -23,6 +23,6 @@ test('automatic capture origin access is optional and manual capture keeps its n
   assert.deepEqual(manifest.background, { service_worker: 'worker.mjs', type: 'module' });
   assert.ok(Number(manifest.minimum_chrome_version) >= 105);
   assert.equal(Object.hasOwn(manifest, 'host_permissions'), false);
-  assert.deepEqual(manifest.optional_host_permissions, ['https://chatgpt.com/*']);
+  assert.deepEqual(manifest.optional_host_permissions, ['https://chatgpt.com/*', 'https://claude.ai/*', 'https://gemini.google.com/*']);
   assert.equal(manifest.permissions.includes('debugger'), false);
 });

@@ -11,7 +11,7 @@ fn main() {
         ),
         Err(error) => mind_place_capture_host::write_response(
             std::io::stdout().lock(),
-            &serde_json::json!({"ok":false,"error":error.to_string()}),
+            &serde_json::json!({"ok":false,"error":mind_place_capture_host::public_error(&error)}),
         ),
     };
     if let Err(error) = result {

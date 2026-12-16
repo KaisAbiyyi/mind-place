@@ -86,7 +86,7 @@ Low-level Rust, compact binary derived formats, mmap, zero-copy parsing, SIMD/pa
 - Folder/project association never grants filesystem authority. All filesystem reads go through the approved-root permission boundary.
 - Mind Place starts locked when startup/unlock support exists. MCP, tunnel, folder scanning, archive disclosure, and privileged maintenance must remain unavailable until an authorized unlock epoch exists.
 - Never log, commit, expose in URLs, or pass via command line raw PINs/passwords, tunnel secrets, vault keys, or private corpus contents.
-- Automatic saving is opt-in and may inspect only the loaded ChatGPT DOM. It must never scroll, change scroll offsets, or load older history.
+- Automatic saving is opt-in **per provider** (ChatGPT, Claude, Gemini; each OFF by default, each requesting only its own optional origin; MP-ADR-019) and may inspect only the loaded conversation DOM of that provider. It must never scroll, change scroll offsets, or load older history.
 - Manual history scrolling is allowed only during an explicit Save job. Preserve bounded execution, progress, Stop & save, Cancel, identity/privacy checks, and partial-completeness reporting.
 - Keep extension permissions minimal. Required checks reject unconditional host access and content scripts.
 - Preserve unrelated working-tree changes and local user archives.

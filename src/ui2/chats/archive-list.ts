@@ -2,12 +2,41 @@ import type { ConversationSummary } from "../../contracts.js";
 import type { Ui2I18nController } from "../i18n/index.js";
 import {
   createUi2Button, createUi2ChipGroup, createUi2EmptyState, createUi2ListCard, createUi2ListRow,
-  createUi2LoadingSkeleton, type Ui2ChipGroupItem,
+  createUi2LoadingSkeleton, createUi2Segmented, type Ui2ChipGroupItem,
 } from "../ui-kit/index.js";
+import { displayTitle } from "./display-text.js";
 import { providerKey, providerName } from "./format.js";
 
 /** Rows drawn at once. A bigger archive is paged, never dumped. */
 export const ARCHIVE_PAGE_SIZE = 50;
+
+/**
+ * "chat": when the conversation happened. "saved": when Mind Place last saved it.
+ */
+export type ArchiveSort = "chat" | "saved";
+
+function timeOf(value: string | undefined): number | null {
+  const time = value ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(time) ? time : null;
+}
+
+/**
+ * Newest first. In "chat" order a chat without its own date is never ranked by
+ * the day it was saved: it follows every dated chat, newest save first.
+ */
+export function sortArchive(items: readonly ConversationSummary[], sort: ArchiveSort): ConversationSummary[] {
+  const saved = (item: ConversationSummary) => timeOf(item.captured_at) ?? 0;
+  return [...items].sort((a, b) => {
+    if (sort === "chat") {
+      const first = timeOf(a.conversation_date);
+      const second = timeOf(b.conversation_date);
+      if (first !== null && second !== null) return second - first;
+      if (first !== null) return -1;
+      if (second !== null) return 1;
+    }
+    return saved(b) - saved(a);
+  });
+}
 
 /** The providers the guide always shows as chips. Others found in the archive follow. */
 const DEFAULT_PROVIDERS = ["chatgpt", "claude", "gemini"] as const;
@@ -25,7 +54,8 @@ export interface ArchiveListHandle {
   readonly element: HTMLElement;
   setLoading(): void;
   setError(): void;
-  setSummaries(items: readonly ConversationSummary[]): void;
+  /** `keep` is for a reload: the filter, sort, page and focused row stay. */
+  setSummaries(items: readonly ConversationSummary[], keep?: boolean): void;
   /** Repaint (language change) keeping the filter and page. */
   rebuild(): void;
   /** Focus the row for a chat, if it is on the current page. */
@@ -43,6 +73,7 @@ export function createArchiveList(deps: ArchiveListDeps): ArchiveListHandle {
   let phase: Phase = "loading";
   let summaries: readonly ConversationSummary[] = [];
   let filter = "all";
+  let sort: ArchiveSort = "chat";
   let pageIndex = 0;
   // Row elements by chat id. Ids are never written to the DOM.
   let rows = new Map<string, HTMLElement>();
@@ -64,7 +95,17 @@ export function createArchiveList(deps: ArchiveListDeps): ArchiveListHandle {
   }
 
   function visible(): ConversationSummary[] {
-    return filter === "all" ? [...summaries] : summaries.filter((item) => providerKey(item.provider) === filter);
+    const matching = filter === "all" ? summaries : summaries.filter((item) => providerKey(item.provider) === filter);
+    return sortArchive(matching, sort);
+  }
+
+  function rowMeta(item: ConversationSummary): string {
+    const app = providerName(item.provider) || i18n.t("state.unknown");
+    const saved = i18n.formatDate(item.captured_at, "medium");
+    if (sort === "saved") return i18n.t("arch.rowMeta", { app, date: saved });
+    return item.conversation_date && timeOf(item.conversation_date) !== null
+      ? i18n.t("arch.rowMetaChat", { app, date: i18n.formatDate(item.conversation_date, "medium") })
+      : i18n.t("arch.rowMetaUndated", { app, date: saved });
   }
 
   function updatePager(total: number, from: number, to: number): void {
@@ -95,11 +136,8 @@ export function createArchiveList(deps: ArchiveListDeps): ArchiveListHandle {
     const slice = matching.slice(start, start + ARCHIVE_PAGE_SIZE);
     const listRows = slice.map((item) => {
       const row = createUi2ListRow(doc, {
-        title: item.title || i18n.t("arch.untitled"),
-        meta: i18n.t("arch.rowMeta", {
-          app: providerName(item.provider) || i18n.t("state.unknown"),
-          date: i18n.formatDate(item.captured_at, "medium"),
-        }),
+        title: displayTitle(item.title, item.provider) || i18n.t("arch.untitled"),
+        meta: rowMeta(item),
         ...(item.completeness === "partial" ? { tag: { label: i18n.t("arch.partial"), tone: "warn" as const } } : {}),
         onClick: () => deps.onOpen(item),
       });
@@ -163,7 +201,9 @@ export function createArchiveList(deps: ArchiveListDeps): ArchiveListHandle {
       ...providersInArchive().map((key) => ({ id: key, label: providerName(key) })),
     ];
     if (!items.some((item) => item.id === filter)) filter = "all";
-    element.append(
+    const controls = doc.createElement("div");
+    controls.className = "ui2-chats-controls";
+    controls.append(
       createUi2ChipGroup(doc, {
         ariaLabel: i18n.t("arch.filterLabel"),
         items,
@@ -174,8 +214,21 @@ export function createArchiveList(deps: ArchiveListDeps): ArchiveListHandle {
           renderResults();
         },
       }),
-      resultsHost,
+      createUi2Segmented<ArchiveSort>(doc, {
+        ariaLabel: i18n.t("arch.sortLabel"),
+        options: [
+          { value: "chat", label: i18n.t("arch.sortChat") },
+          { value: "saved", label: i18n.t("arch.sortSaved") },
+        ],
+        value: sort,
+        onChange: (value) => {
+          sort = value;
+          pageIndex = 0;
+          renderResults();
+        },
+      }),
     );
+    element.append(controls, resultsHost);
     renderResults();
   }
 
@@ -185,11 +238,13 @@ export function createArchiveList(deps: ArchiveListDeps): ArchiveListHandle {
     element,
     setLoading() { phase = "loading"; render(); },
     setError() { phase = "error"; render(); },
-    setSummaries(items) {
+    setSummaries(items, keep = false) {
+      const focused = keep ? [...rows].find(([, row]) => row === doc.activeElement)?.[0] : undefined;
       summaries = items;
       phase = "ready";
-      pageIndex = 0;
+      if (!keep) pageIndex = 0;
       render();
+      if (focused) rows.get(focused)?.focus();
     },
     rebuild: render,
     focusRow(id) {
