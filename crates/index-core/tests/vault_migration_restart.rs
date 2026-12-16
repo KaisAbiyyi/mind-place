@@ -92,6 +92,9 @@ fn fixture() -> Fixture {
         data_url: Some(PNG.into()),
         asset_path: None,
         unavailable_reason: None,
+        alt: None,
+        caption: None,
+        source_domain: None,
     });
     let mut captures = Vec::new();
     for revision in 0..2 {

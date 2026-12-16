@@ -546,6 +546,9 @@ fn inline_images_are_externalized_and_references_do_not_fetch_remote_media() {
         data_url: Some(data.into()),
         asset_path: None,
         unavailable_reason: None,
+        alt: None,
+        caption: None,
+        source_domain: None,
     });
     let receipt = store.save(c).unwrap();
     let read = store.read(&receipt.id, None).unwrap();
@@ -779,6 +782,9 @@ fn inline_images_over_the_16_mib_capture_total_are_rejected_without_writes() {
             data_url: Some(data),
             asset_path: None,
             unavailable_reason: None,
+            alt: None,
+            caption: None,
+            source_domain: None,
         });
     }
     let error = store.save(c).unwrap_err();

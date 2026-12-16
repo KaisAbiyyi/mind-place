@@ -1300,6 +1300,9 @@ fn asset_attachment(
         data_url: None,
         asset_path: None,
         unavailable_reason: None,
+        alt: None,
+        caption: None,
+        source_domain: None,
     };
     if !safe_id {
         attachment.unavailable_reason = Some("Legacy asset reference was not a safe local filename; original reference remains in the raw session.".to_owned());
@@ -1362,7 +1365,7 @@ fn upload_attachment(
         source_url: None,
         data_url: None,
         asset_path: None,
-        unavailable_reason: Some("Legacy upload metadata was recorded, but original file bytes were not retained locally.".to_owned()),
+        unavailable_reason: Some("Legacy upload metadata was recorded, but original file bytes were not retained locally.".to_owned()), alt: None, caption: None, source_domain: None,
     };
     if let Some(preview) = upload.preview.as_deref() {
         let estimated_bytes = base64_data_length(preview);

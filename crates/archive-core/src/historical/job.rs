@@ -2212,6 +2212,9 @@ mod tests {
             data_url: data_url.map(Into::into),
             asset_path: asset_path.map(Into::into),
             unavailable_reason: None,
+            alt: None,
+            caption: None,
+            source_domain: None,
         }
     }
 

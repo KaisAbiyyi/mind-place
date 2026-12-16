@@ -97,7 +97,10 @@ export function captureGeminiConversation(options = {}) {
     const tag = node.tagName.toLowerCase();
     if (['span', 'small'].includes(tag) && node !== root && relativeClock.test(node.textContent?.trim() ?? '')) return true;
     if (['script', 'style', 'noscript', 'button', 'input', 'textarea', 'select', 'time', 'template'].includes(tag)) return true;
-    if (node.hasAttribute('inert') || node.matches('.sr-only,[data-mind-place-capture]')) return true;
+    // Screen-reader-only speaker labels ("You said", "Gemini said") are not authored text.
+    if (node.hasAttribute('inert') || node.matches('.sr-only,.cdk-visually-hidden,.visually-hidden,[class*="visually-hidden" i],.screen-reader-only,[data-mind-place-capture]')) return true;
+    // The whole turn is read, so its toolbars, avatar, icons and footer are excluded here.
+    if (node.matches('message-actions,model-thoughts,bard-avatar,tts-control,mat-icon,.avatar-gutter,.response-container-footer,.action-button,.feedback-buttons,.mat-icon-button,hallucination-disclaimer,[class*="disclaimer" i],[data-test-id*="disclaimer" i],[data-test-id^="action" i],[data-test-id*="-action" i]')) return true;
     if (node.matches('[data-testid*="timestamp" i],[data-testid*="relative-time" i],[data-testid*="message-time" i],[data-state="tooltip"],[role="tooltip"]')) return true;
     if (['nav', 'aside'].includes(tag) || node.matches('.thoughts,.model-thoughts,[data-test-id*="thought" i],[aria-label*="thinking" i],[contenteditable="true"]')) return true;
     const style = globalThis.getComputedStyle?.(node);
@@ -112,7 +115,7 @@ export function captureGeminiConversation(options = {}) {
       const tag = node.tagName.toLowerCase();
       if (tag === 'br') return '\n';
       const children = [...node.childNodes].map(walk).join('');
-      return ['p', 'div', 'pre', 'li', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr'].includes(tag) ? children + '\n' : children;
+      return ['p', 'div', 'pre', 'li', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr', 'figure', 'figcaption'].includes(tag) || tag.includes('-') ? children + '\n' : children;
     };
     return walk(root).replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   };
@@ -196,6 +199,11 @@ export function captureGeminiConversation(options = {}) {
         const latex = (annotation.textContent ?? '').trim();
         if (latex) return element.matches('.katex-display') ? block(`$$\n${latex}\n$$`) : `$${latex}$`;
       }
+      if (tag === 'button' && !element.hidden && !element.hasAttribute('inert') && !element.closest(excluded)) {
+        const pictures = [...element.querySelectorAll('img')].filter(image => visible(image) && !decorative(image))
+          .map(image => walk(image, ctx)).join('');
+        return pictures && !ctx.table ? `\n${pictures}\n` : pictures;
+      }
       if (skipped(element, root)) return '';
       if (element.matches('.mermaid,[class*="mermaid" i],[data-mermaid],[id^="mermaid" i]') && !element.querySelector('pre,code')) {
         return block('[Diagram]');
@@ -260,7 +268,8 @@ export function captureGeminiConversation(options = {}) {
       if (tag === 'strong' || tag === 'b') return children.trim() ? `**${children.trim()}**` : '';
       if (tag === 'em' || tag === 'i') return children.trim() ? `*${children.trim()}*` : '';
       if (tag === 'del' || tag === 's' || tag === 'strike') return children.trim() ? `~~${children.trim()}~~` : '';
-      if (['div', 'section', 'article', 'details', 'summary', 'figure', 'figcaption', 'header', 'footer', 'dl', 'dt', 'dd'].includes(tag)) {
+      // Custom elements (response blocks, image cards) are block containers.
+      if (['div', 'section', 'article', 'details', 'summary', 'figure', 'figcaption', 'header', 'footer', 'dl', 'dt', 'dd'].includes(tag) || tag.includes('-')) {
         return ctx.table ? ` ${children} ` : `\n${children}\n`;
       }
       return children;
@@ -328,14 +337,36 @@ export function captureGeminiConversation(options = {}) {
       const url = new URL(rawSource, startingUrl);
       if (url.protocol === 'https:' || url.protocol === 'http:') {
         if (byteLength(url.href) > MAX_SOURCE_URL_BYTES) attachment.unavailable_reason = 'The media source reference exceeds the capture size limit.';
-        else attachment.source_url = url.href;
+        else {
+          attachment.source_url = url.href;
+          if (tag === 'img') attachment.source_domain = url.hostname.slice(0, 253);
+        }
       } else attachment.unavailable_reason = 'Media is available only through a transient browser reference.';
     } catch { attachment.unavailable_reason = 'The media source is not a valid web URL.'; }
     return { attachment, inlineBytes };
   };
-  const decorative = image => image.closest('button,header,nav,aside,[role="button"],[aria-hidden="true"],[role="presentation"]')
-    || image.getAttribute('role') === 'presentation' || image.getAttribute('aria-hidden') === 'true'
-    || ['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; });
+  // Only genuine UI chrome is dropped. A button around a picture is usually a
+  // lightbox, so a button alone never discards a content image (WP09.6).
+  const chromeSelector = 'header,nav,aside,[aria-hidden="true"],[role="presentation"],[class*="avatar" i],.action-button,.feedback-buttons,.mat-icon-button,message-actions,'
+    + '[data-testid^="action" i],[data-testid*="-action" i],[data-test-id^="action" i],[data-test-id*="-action" i]';
+  const tinyImage = image => {
+    if (['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; })) return true;
+    const box = image.getBoundingClientRect?.();
+    return Boolean(box && box.width > 0 && box.height > 0 && box.width <= 24 && box.height <= 24);
+  };
+  const decorative = image => Boolean(image.closest(chromeSelector)) || tinyImage(image)
+    || (Boolean(image.closest('button,[role="button"]'))
+      && /^\s*(?:avatar|icon|logo|profile(?: (?:picture|photo|image))?)\s*$/i.test(image.getAttribute('alt') ?? ''));
+  // A caption belongs to an image only when its nearest captioned block holds that one image.
+  const captionFor = (image, owner) => {
+    for (let block = image.parentElement; block && block !== owner; block = block.parentElement) {
+      if (block.querySelectorAll('img').length > 1) return '';
+      const caption = [...block.querySelectorAll('figcaption,[class*="caption" i],[data-test-id*="caption" i]')]
+        .find(item => visible(item) && !item.querySelector('img'));
+      if (caption) return (caption.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    }
+    return '';
+  };
   const decorativeInChip = (image, chip) => image.getAttribute('role') === 'presentation' || image.getAttribute('aria-hidden') === 'true'
     || ['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; })
     || (() => { const ancestor = image.parentElement?.closest('[aria-hidden="true"],[role="presentation"]'); return Boolean(ancestor) && ancestor !== chip && chip.contains(ancestor); })();
@@ -358,7 +389,7 @@ export function captureGeminiConversation(options = {}) {
     const info = chipInfo(chip);
     return info.artifact ? `[Artifact: ${info.label.replace(/[[\]]/g, '')}]` : '';
   };
-  const excluded = 'nav,aside,.thoughts,.model-thoughts,[data-test-id*="thought" i],[aria-label*="thinking" i],[contenteditable="true"],[data-mind-place-capture]';
+  const excluded = 'nav,aside,.thoughts,.model-thoughts,model-thoughts,message-actions,bard-avatar,.avatar-gutter,.response-container-footer,[data-test-id*="thought" i],[aria-label*="thinking" i],[contenteditable="true"],[data-mind-place-capture]';
 
   // ---- Message discovery and identity ----------------------------------------
   const surface = () => [...document.querySelectorAll('main,[role="main"],infinite-scroller,.conversation-container')]
@@ -422,14 +453,19 @@ export function captureGeminiConversation(options = {}) {
         } else {
           const result = makeAttachment(source.chip?.media ?? source.media, attachments.length, inlineBytes, source.chip?.label);
           inlineBytes = result.inlineBytes;
+          const image = source.chip?.media ?? source.media;
+          if (image.tagName.toLowerCase() === 'img') {
+            const alt = cleanName(image.getAttribute('alt')).slice(0, 500);
+            const caption = captionFor(image, element);
+            if (alt) result.attachment.alt = alt;
+            if (caption) result.attachment.caption = caption;
+          }
           attachments.push(result.attachment);
         }
         totalAttachments += 1;
       }
-      const contentRoot = element.querySelector(role === 'user'
-        ? '[data-test-id="query-text"],.query-text,.query-content,.user-query-content'
-        : '[data-test-id="response-text"],.markdown,.response-container-content,.response-content,.model-response-text') ?? element;
-      const text = role === 'user' ? plainText(contentRoot) : markdownText(contentRoot);
+      // The whole turn is walked: a reply can have several answer blocks and image cards.
+      const text = role === 'user' ? plainText(element) : markdownText(element);
       if (byteLength(text) > MAX_MESSAGE_TEXT_BYTES) return fail('A Gemini turn exceeds the 4 MiB message limit.');
       if (!text && !attachments.length) continue;
       const rawId = element.getAttribute('data-message-id') ?? element.getAttribute('data-response-id') ?? element.getAttribute('data-id');
@@ -451,19 +487,20 @@ export function captureGeminiConversation(options = {}) {
       }
       ids.add(id);
       const message = { id, role, text, format: role === 'user' ? 'plain' : 'markdown', attachments };
-      const authoredAt = originalTime(element.querySelector('time[datetime]')?.getAttribute('datetime'));
+      const stamped = element.querySelector('time[datetime],[data-timestamp],[data-created-at]') ?? element;
+      const authoredAt = originalTime(stamped.getAttribute('datetime') ?? stamped.getAttribute('data-timestamp') ?? stamped.getAttribute('data-created-at'));
       if (authoredAt) message.authored_at = authoredAt;
       const model = role === 'assistant' ? element.getAttribute('data-model') : null;
       if (model && byteLength(model) <= 256) message.model = model;
       messages.push(message);
     }
-    if (!messages.length) return fail('No readable Gemini turns were found; nothing was saved.');
+    if (!messages.length) return fail('No readable Gemini turns were found (Gemini page structure may have changed); nothing was saved.');
     if (turnDerived) addWarning('Some Gemini identities are derived from rendered turn containers; provider message IDs are not verified.');
     if (fallback) addWarning('Some Gemini turns had no stable DOM ID; their identities are content fingerprints, so repeated identical turns or their order cannot be verified.');
     if (messages.some(message => message.attachments.some(attachment => attachment.source_url))) addWarning('Remote media are stored as references only; Mind Place does not download them during capture.');
     if (messages.some(message => message.attachments.some(attachment => attachment.unavailable_reason))) addWarning('Some media could not be copied and are recorded with an unavailable reason.');
-    let title = (document.title ?? '').replace(/\s*[-–|]\s*Gemini\s*$/i, '').trim();
-    if (!title || /^Gemini$/i.test(title)) title = messages.find(m => m.role === 'user')?.text.slice(0, 120) ?? 'Gemini conversation';
+    let title = (document.title ?? '').replace(/\s*[-–|]\s*(?:Google\s+)?Gemini\s*$/i, '').trim();
+    if (!title || /^(?:Google\s+)?Gemini$/i.test(title)) title = messages.find(m => m.role === 'user')?.text.slice(0, 120) ?? 'Gemini conversation';
     title = title.slice(0, 500).trim() || 'Gemini conversation';
     const capture = { schema_version: 1, provider: 'gemini', conversation_id: conversationId, source_url: startingUrl,
       title, captured_at: new Date().toISOString(), capture_method: options.automatic ? 'automatic-dom' : 'manual-dom',
@@ -627,6 +664,9 @@ export function captureGeminiConversation(options = {}) {
           stop.disabled = true;
           cancel.disabled = true;
           return rendered;
+        }
+        if (!messageCandidates().length) {
+          throw new Error('No recognizable Gemini messages were found in this page (Gemini page structure may have changed); nothing was saved.');
         }
         throw new Error('The conversation scroll area is still loading; nothing was saved. Wait for the conversation to appear, then try again.');
       }

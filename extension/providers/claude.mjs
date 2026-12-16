@@ -190,6 +190,11 @@ export function captureClaudeConversation(options = {}) {
         const latex = (annotation.textContent ?? '').trim();
         if (latex) return element.matches('.katex-display') ? block(`$$\n${latex}\n$$`) : `$${latex}$`;
       }
+      if (tag === 'button' && !element.hidden && !element.hasAttribute('inert') && !element.closest(excluded)) {
+        const pictures = [...element.querySelectorAll('img')].filter(image => visible(image) && !decorative(image))
+          .map(image => walk(image, ctx)).join('');
+        return pictures && !ctx.table ? `\n${pictures}\n` : pictures;
+      }
       if (skipped(element, root)) return '';
       if (element.matches('.mermaid,[class*="mermaid" i],[data-mermaid],[id^="mermaid" i]') && !element.querySelector('pre,code')) {
         return block('[Diagram]');
@@ -322,14 +327,36 @@ export function captureClaudeConversation(options = {}) {
       const url = new URL(rawSource, startingUrl);
       if (url.protocol === 'https:' || url.protocol === 'http:') {
         if (byteLength(url.href) > MAX_SOURCE_URL_BYTES) attachment.unavailable_reason = 'The media source reference exceeds the capture size limit.';
-        else attachment.source_url = url.href;
+        else {
+          attachment.source_url = url.href;
+          if (tag === 'img') attachment.source_domain = url.hostname.slice(0, 253);
+        }
       } else attachment.unavailable_reason = 'Media is available only through a transient browser reference.';
     } catch { attachment.unavailable_reason = 'The media source is not a valid web URL.'; }
     return { attachment, inlineBytes };
   };
-  const decorative = image => image.closest('button,header,nav,aside,[role="button"],[aria-hidden="true"],[role="presentation"]')
-    || image.getAttribute('role') === 'presentation' || image.getAttribute('aria-hidden') === 'true'
-    || ['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; });
+  // Only genuine UI chrome is dropped. A button around a picture is usually a
+  // lightbox, so a button alone never discards a content image (WP09.6).
+  const chromeSelector = 'header,nav,aside,[aria-hidden="true"],[role="presentation"],[class*="avatar" i],.action-button,.feedback-buttons,.mat-icon-button,message-actions,'
+    + '[data-testid^="action" i],[data-testid*="-action" i],[data-test-id^="action" i],[data-test-id*="-action" i]';
+  const tinyImage = image => {
+    if (['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; })) return true;
+    const box = image.getBoundingClientRect?.();
+    return Boolean(box && box.width > 0 && box.height > 0 && box.width <= 24 && box.height <= 24);
+  };
+  const decorative = image => Boolean(image.closest(chromeSelector)) || tinyImage(image)
+    || (Boolean(image.closest('button,[role="button"]'))
+      && /^\s*(?:avatar|icon|logo|profile(?: (?:picture|photo|image))?)\s*$/i.test(image.getAttribute('alt') ?? ''));
+  // A caption belongs to an image only when its nearest captioned block holds that one image.
+  const captionFor = (image, owner) => {
+    for (let block = image.parentElement; block && block !== owner; block = block.parentElement) {
+      if (block.querySelectorAll('img').length > 1) return '';
+      const caption = [...block.querySelectorAll('figcaption,[class*="caption" i],[data-testid*="caption" i]')]
+        .find(item => visible(item) && !item.querySelector('img'));
+      if (caption) return (caption.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    }
+    return '';
+  };
   const decorativeInChip = (image, chip) => image.getAttribute('role') === 'presentation' || image.getAttribute('aria-hidden') === 'true'
     || ['width', 'height'].some(attribute => { const size = Number(image.getAttribute(attribute)); return size > 0 && size <= 24; })
     || (() => { const ancestor = image.parentElement?.closest('[aria-hidden="true"],[role="presentation"]'); return Boolean(ancestor) && ancestor !== chip && chip.contains(ancestor); })();
@@ -409,6 +436,13 @@ export function captureClaudeConversation(options = {}) {
         } else {
           const result = makeAttachment(source.chip?.media ?? source.media, attachments.length, inlineBytes, source.chip?.label);
           inlineBytes = result.inlineBytes;
+          const image = source.chip?.media ?? source.media;
+          if (image.tagName.toLowerCase() === 'img') {
+            const alt = cleanName(image.getAttribute('alt')).slice(0, 500);
+            const caption = captionFor(image, element);
+            if (alt) result.attachment.alt = alt;
+            if (caption) result.attachment.caption = caption;
+          }
           attachments.push(result.attachment);
         }
         totalAttachments += 1;
@@ -437,12 +471,13 @@ export function captureClaudeConversation(options = {}) {
       const message = { id, role, text, format: role === 'user' ? 'plain' : 'markdown', attachments };
       const model = safeToken(element, 'data-model');
       if (model && role === 'assistant') message.model = model;
-      const authoredAt = originalTime(element.querySelector('time[datetime]')?.getAttribute('datetime'));
+      const stamped = element.querySelector('time[datetime],[data-timestamp],[data-created-at]') ?? element;
+      const authoredAt = originalTime(stamped.getAttribute('datetime') ?? stamped.getAttribute('data-timestamp') ?? stamped.getAttribute('data-created-at'));
       if (authoredAt) message.authored_at = authoredAt;
       messages.push(message);
     }
     if (globalThis.location.href !== startingUrl || privateMode()) return fail('Claude identity or privacy mode changed during capture.');
-    if (!messages.length) return fail('No recognizable Claude messages were found; nothing saved.');
+    if (!messages.length) return fail('No recognizable Claude messages were found in this page (Claude page structure may have changed); nothing was saved.');
     if (fallback) addWarning('Some Claude turns lack provider message IDs; their identities are content fingerprints, so repeated identical turns or their order cannot be verified.');
     if (hasBranch) addWarning('Observed branch/regeneration tokens are encoded in message IDs; unseen versions are not inferred.');
     if (messages.some(message => message.attachments.some(attachment => attachment.source_url))) addWarning('Remote media are stored as references only; Mind Place does not download them during capture.');
@@ -606,6 +641,9 @@ export function captureClaudeConversation(options = {}) {
           stop.disabled = true;
           cancel.disabled = true;
           return rendered;
+        }
+        if (!messageCandidates().length) {
+          throw new Error('No recognizable Claude messages were found in this page (Claude page structure may have changed); nothing was saved.');
         }
         throw new Error('The conversation scroll area is still loading; nothing was saved. Wait for the conversation to appear, then try again.');
       }

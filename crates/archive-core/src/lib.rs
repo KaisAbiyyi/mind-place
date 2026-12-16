@@ -139,6 +139,13 @@ pub struct Attachment {
     pub asset_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
+    /// Image metadata observed in the page (MP-ADR-019 D4): text only, never fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_domain: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

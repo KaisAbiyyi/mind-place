@@ -209,6 +209,9 @@ fn claude_and_gemini_automatic_dom_store_safe_inline_png_and_refuse_unsafe_media
                 data_url: Some(format!("data:image/png;base64,{PNG_1X1}")),
                 asset_path: None,
                 unavailable_reason: None,
+                alt: None,
+                caption: None,
+                source_domain: None,
             }];
             capture
         };

@@ -670,6 +670,9 @@ fn validate_content_bounds(c: &Capture) -> Result<()> {
                 || a.unavailable_reason
                     .as_ref()
                     .is_some_and(|s| s.len() > 2048)
+                || a.alt.as_ref().is_some_and(|s| s.len() > 2048)
+                || a.caption.as_ref().is_some_and(|s| s.len() > 2048)
+                || a.source_domain.as_ref().is_some_and(|s| s.len() > 253)
             {
                 return Err(invalid("Attachment metadata exceeds its size limit"));
             }
