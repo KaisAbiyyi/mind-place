@@ -4,6 +4,7 @@ import type { Ui2PageContext, Ui2PageHandle } from "../shell/page.js";
 import { createUi2Button } from "../ui-kit/index.js";
 import { createArchiveList } from "./archive-list.js";
 import { createChatReader, type ChatReaderHandle } from "./chat-reader.js";
+import { displayTitle } from "./display-text.js";
 import { createImportDialog } from "./import-dialog.js";
 
 /**
@@ -141,10 +142,10 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
     reader = createChatReader({
       doc, i18n, invoke, clipboard, summary,
       onBack: closeChat,
-      onTitle: (title) => deps.setDetail?.({ title, onBack: closeChat }),
+      onTitle: (title) => deps.setDetail?.({ title: displayTitle(title, summary.provider), onBack: closeChat }),
     });
     root.append(reader.element);
-    deps.setDetail?.({ title: summary.title || i18n.t("arch.untitled"), onBack: closeChat });
+    deps.setDetail?.({ title: displayTitle(summary.title, summary.provider) || i18n.t("arch.untitled"), onBack: closeChat });
     reader.focusTitle();
   }
 

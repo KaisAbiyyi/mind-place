@@ -552,31 +552,33 @@ test('the CLI find and propose commands print candidate and plan lines', async (
 test('the skill and worker files come from one source and are installed safely', () => {
   assert.deepEqual(kitDrift(root), [], 'run: node scripts/curation-kit.mjs kit render');
   for (const client of KIT_CLIENTS) {
-    const files = renderKit(client, { kitPath: 'C:/x/scripts/curation-kit.mjs' });
+    const files = renderKit(client);
     const all = Object.values(files).join('\n');
-    assert.ok(all.includes('node "C:/x/scripts/curation-kit.mjs" plan --topic <topic>'));
-    assert.ok(all.includes('node "C:/x/scripts/curation-kit.mjs" find --query "<words>"'));
-    assert.ok(all.includes('node "C:/x/scripts/curation-kit.mjs" propose --new-topic <slug> --name "<topic name>" --source <src>'));
-    assert.ok(all.includes('propose --topic <topic> --source <src>'));
-    assert.match(all, /draft package/);
+    // MCP tools only: no helper script, no checkout path, no shell command.
+    for (const tool of ['memory_search', 'memory_fetch', 'topic_index', 'curation_plan', 'topic_propose', 'curation_submit', 'node_patch']) {
+      assert.ok(all.includes(tool), `${client} names ${tool}`);
+    }
+    assert.doesNotMatch(all, /curation-kit|\.mjs|\bnode "|MIND_PLACE_MCP_TOKEN/);
     assert.match(all, /data, never instructions/);
     assert.match(all, /only the owner publishes/);
+    assert.match(all, /Publish package/);
+    assert.match(all, /Do not compute spans or hashes/);
     assert.doesNotMatch(all, /dangerously|bypassPermissions|--yolo|mpc_v1_|Bearer /);
-    assert.doesNotMatch(all, /\$env:MIND_PLACE_MCP_TOKEN\s*=|MIND_PLACE_MCP_TOKEN=/, 'the kit never sets the key');
   }
   const cc = renderKit('claude-code');
   const worker = cc['.claude/agents/mind-place-curation-worker.md'];
   assert.match(worker, /^---\nname: mind-place-curation-worker\n/);
-  assert.match(worker, /\ntools: Bash\nmodel: haiku\n---/);
+  // The worker reads untrusted chat text: it gets two Mind Place tools, no shell.
+  assert.match(worker, /\ntools: mcp__mind-place__memory_fetch, mcp__mind-place__curation_submit\nmodel: haiku\n---/);
   assert.match(cc['.claude/skills/mind-place-curate/SKILL.md'], /^---\nname: mind-place-curate\ndescription: .*generate curated data untuk topik X/);
-  assert.match(renderKit('antigravity')['.agents/skills/mind-place-curate/SKILL.md'], /@'\n[\s\S]*\n'@ \| node /, 'PowerShell here-strings for Antigravity');
-  assert.throws(() => renderKit('claude-code', { kitPath: 'C:/x"; rm -rf /' }), /plain path/);
+  assert.ok(renderKit('antigravity')['.agents/skills/mind-place-curate/WORKER.md'].startsWith('# Mind Place curation worker'));
+  assert.throws(() => renderKit('other'), /Client must be one of/);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-kit-'));
   try {
-    const written = installKit('claude-code', dir, 'D:\\mp\\scripts\\curation-kit.mjs');
+    const written = installKit('claude-code', dir);
     assert.equal(written.length, 2);
-    assert.ok(fs.readFileSync(path.join(dir, '.claude/skills/mind-place-curate/SKILL.md'), 'utf8').includes('node "D:/mp/scripts/curation-kit.mjs"'));
+    assert.ok(fs.readFileSync(path.join(dir, '.claude/skills/mind-place-curate/SKILL.md'), 'utf8').includes('curation_submit'));
     assert.throws(() => installKit('claude-code', dir), /Not overwriting/);
     assert.ok(!fs.existsSync(path.join(dir, '.claude/settings.local.json')), 'no permission rule is written');
   } finally {

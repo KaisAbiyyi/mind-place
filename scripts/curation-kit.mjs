@@ -10,7 +10,7 @@
  *   node scripts/curation-kit.mjs refresh --topic <slug|id> --key <key> [--profile ...]
  *   node scripts/curation-kit.mjs audit                                < shard_summary lines
  *   node scripts/curation-kit.mjs score                                < plan_summary + shard_summary + audit_verdict lines
- *   node scripts/curation-kit.mjs kit render | kit check | kit install <claude-code|antigravity> --dir <project> [--kit <path>]
+ *   node scripts/curation-kit.mjs kit render | kit check | kit install <claude-code|antigravity> --dir <project>
  *
  * Talks to Mind Place on 127.0.0.1 only (`--url`, default http://127.0.0.1:43731/mcp). The key is read from the
  * environment variable named by `--token-env` (default MIND_PLACE_MCP_TOKEN) and is never printed. Nothing here
@@ -71,8 +71,8 @@ export function kitDrift(root = repoRoot) {
 }
 
 /** Writes the kit into a project; refuses (writing nothing) if any target exists. */
-export function installKit(client, dir, kitPath = selfPath) {
-  const files = renderKit(client, { kitPath: kitPath.replace(/\\/g, '/') });
+export function installKit(client, dir) {
+  const files = renderKit(client);
   const targets = Object.entries(files).map(([rel, body]) => [path.join(dir, rel), body]);
   const existing = targets.filter(([f]) => fs.existsSync(f)).map(([f]) => f);
   if (existing.length) throw new Error(`Not overwriting existing file(s): ${existing.join(', ')}`);
@@ -174,8 +174,8 @@ async function main(argv) {
         const o = options(more);
         if (!KIT_CLIENTS.includes(clientName)) throw new Error(`kit install needs a client: ${KIT_CLIENTS.join(' or ')}`);
         if (!o.dir) throw new Error('kit install needs --dir <project-folder>');
-        for (const f of installKit(clientName, path.resolve(o.dir), o.kit ? path.resolve(o.kit) : selfPath)) print(`wrote ${f}`);
-        print('Set MIND_PLACE_MCP_TOKEN in your shell (never in a file), then ask: "generate curated data untuk topik <topic>".');
+        for (const f of installKit(clientName, path.resolve(o.dir))) print(`wrote ${f}`);
+        print('Add the Mind Place MCP server to that app as "mind-place", then ask: "generate curated data untuk topik <topic>".');
       } else {
         throw new Error('kit render | kit check | kit install <client> --dir <folder>');
       }

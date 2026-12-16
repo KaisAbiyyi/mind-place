@@ -285,6 +285,11 @@
   overflow-wrap: anywhere;
 }
 
+.ui2-chats-ref-body a {
+  color: var(--fg-2);
+  text-underline-offset: 2px;
+}
+
 .ui2-chats-ref-note {
   font-size: var(--t-xs);
   color: var(--fg-3);
