@@ -590,14 +590,18 @@ export function captureClaudeConversation(options = {}) {
       return phase === 'up' ? first.top > top + Math.max(120, height * 0.25) : bottomMoved && last.bottom < top + height * 0.75;
     };
     const settle = async quietMs => {
+      // Quiet time runs between the moments the page was read, not when reading ended: a
+      // slow read must not finish the wait while a page update is still queued behind it.
+      let readAt = performance.now();
+      let stableSince = readAt;
       let signature = `${position()}|${collect()}`;
-      let stableSince = performance.now();
       const renderDeadline = performance.now() + 1500;
-      while (!state.stop && !timeUp() && (historyLoading() || performance.now() - stableSince < quietMs
+      while (!state.stop && !timeUp() && (historyLoading() || readAt - stableSince < quietMs
         || (windowPending() && performance.now() < renderDeadline))) {
         await sleep(Math.min(pollMs, Math.max(1, duration - (performance.now() - started))));
+        readAt = performance.now();
         const nextSignature = `${position()}|${collect()}`;
-        if (nextSignature !== signature) { signature = nextSignature; stableSince = performance.now(); }
+        if (nextSignature !== signature) { signature = nextSignature; stableSince = readAt; }
       }
       checkPage();
       if (windowPending()) addWarning('A rendered message window lagged behind scrolling; some virtualized history may be missing.');
