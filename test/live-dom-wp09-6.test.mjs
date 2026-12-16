@@ -80,7 +80,7 @@ test('claude and gemini: no recognizable turn is reported as such, not as a load
     const loading = await run(adapter, url, '<title>T</title><main><div class="new-layout">text</div></main>',
       '{loadHistory:true,maxDurationMs:200,pollIntervalMs:10}');
     assert.equal(loading.ok, false);
-    assert.match(loading.error, new RegExp(`No recognizable ${provider} messages were found`));
+    assert.ok(loading.error.includes(`No recognizable ${provider} messages were found`), loading.error);
     assert.match(loading.error, /page structure may have changed/);
     assert.doesNotMatch(loading.error, /scroll area/);
   }
