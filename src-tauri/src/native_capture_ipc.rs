@@ -368,6 +368,26 @@ fn reclaim_dead_owner_descriptor(archive_root: &std::path::Path, own_port: u16) 
 /// capture or its receipt, and it must stop on its own once the lease ends.
 pub(super) type AfterNewRevision = Arc<dyn Fn() + Send + Sync>;
 
+/// Tells the open window that a browser capture was committed, so the Archive
+/// list can reload. Metadata only: never a title, a message or a path.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ArchiveUpdated {
+    pub(super) provider: String,
+    pub(super) archive_id: String,
+    pub(super) unchanged: bool,
+}
+
+pub(super) const ARCHIVE_UPDATED_EVENT: &str = "mind-place://archive-updated";
+
+type ArchiveUpdatedHook = Box<dyn Fn(ArchiveUpdated) + Send + Sync>;
+static ARCHIVE_UPDATED_HOOK: std::sync::OnceLock<ArchiveUpdatedHook> = std::sync::OnceLock::new();
+
+/// Installed once by the desktop at startup; without it captures commit as before.
+pub(super) fn on_archive_updated(hook: impl Fn(ArchiveUpdated) + Send + Sync + 'static) {
+    let _ = ARCHIVE_UPDATED_HOOK.set(Box::new(hook));
+}
+
 impl NativeCaptureIpc {
     pub(super) fn start(
         archive_root: PathBuf,
@@ -541,6 +561,7 @@ impl NativeCaptureIpc {
                         }
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                         let mut new_revision = false;
+                        let mut committed = None;
                         let result = (|| -> Result<serde_json::Value, ()> {
                             security.validate_lease(lease).map_err(|_| ())?;
                             #[cfg(test)]
@@ -575,9 +596,15 @@ impl NativeCaptureIpc {
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner());
                             security.validate_lease(lease).map_err(|_| ())?;
+                            let provider = capture.provider.clone();
                             let receipt = writer.save(capture).map_err(|_| ())?;
                             security.validate_lease(lease).map_err(|_| ())?;
                             new_revision = !receipt.unchanged;
+                            committed = Some(ArchiveUpdated {
+                                provider,
+                                archive_id: receipt.id.clone(),
+                                unchanged: receipt.unchanged,
+                            });
                             serde_json::to_value(receipt).map_err(|_| ())
                         })();
                         // Never expose verification, key or filesystem details
@@ -636,6 +663,14 @@ impl NativeCaptureIpc {
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
                                 .active_cleared = Some(Instant::now());
+                        }
+                        if let (Some(notice), Some(hook)) = (committed, ARCHIVE_UPDATED_HOOK.get())
+                        {
+                            if !terminate.load(Ordering::Acquire)
+                                && security.validate_lease(lease).is_ok()
+                            {
+                                hook(notice);
+                            }
                         }
                         // The browser already has its receipt. Index sync runs
                         // outside the commit gate and never on a lock/teardown.
@@ -1591,6 +1626,12 @@ mod qualification {
             }
         };
         let origin = format!("chrome-extension://{}/", extension_id());
+        // The window signal is process-wide: keep every notice and pick ours.
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let seen = notices.clone();
+        crate::native_capture_ipc::on_archive_updated(move |notice| {
+            seen.lock().unwrap().push(notice);
+        });
         let first = mind_place_capture_host::ipc::forward_capture(
             &archive_root,
             &origin,
@@ -1600,6 +1641,23 @@ mod qualification {
         assert_eq!(first["ok"], true);
         assert_eq!(first["unchanged"], false);
         wait_for(1);
+        let notice = notices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|notice| first["id"] == notice.archive_id.as_str() && !notice.unchanged)
+            .map(|notice| serde_json::to_value(notice).unwrap())
+            .expect("a committed capture must signal the window");
+        // Metadata only: no title, message or path can travel with it.
+        assert_eq!(
+            notice
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["archiveId", "provider", "unchanged"].into_iter().collect()
+        );
         let index = writer.open_index_store().unwrap();
         let hits = index.search("synthetic", false, 5).unwrap();
         assert!(!hits.is_empty(), "a new capture must be searchable at once");

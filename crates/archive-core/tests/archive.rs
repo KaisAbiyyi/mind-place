@@ -275,7 +275,7 @@ fn original_dates_keep_recaptured_old_chats_below_newer_conversations() {
 }
 
 #[test]
-fn gemini_missing_original_date_uses_capture_time_for_list_order_only() {
+fn undated_chats_follow_dated_ones_newest_save_first() {
     let dir = tempdir().unwrap();
     let store = ArchiveStore::open(dir.path()).unwrap();
 
@@ -321,13 +321,13 @@ fn gemini_missing_original_date_uses_capture_time_for_list_order_only() {
             .map(|s| s.title.as_str())
             .collect::<Vec<_>>(),
         vec![
-            "Gemini fresh capture",
             "ChatGPT known date",
             "Gemini has original date",
-            "ChatGPT undated"
+            "ChatGPT undated",
+            "Gemini fresh capture"
         ]
     );
-    let gemini_summary = &summaries[0];
+    let gemini_summary = &summaries[3];
     assert_eq!(gemini_summary.conversation_date, None);
     assert_eq!(gemini_summary.date_source, None);
     assert_eq!(gemini_summary.captured_at, "2026-10-24T07:53:49Z");
@@ -335,17 +335,17 @@ fn gemini_missing_original_date_uses_capture_time_for_list_order_only() {
     assert_eq!(reloaded.summary.conversation_date, None);
     assert_eq!(reloaded.summary.date_source, None);
     assert_eq!(
-        summaries[2].date_source.as_deref(),
+        summaries[1].date_source.as_deref(),
         Some("message-authored")
     );
     assert_eq!(
-        summaries[2].conversation_date.as_deref(),
+        summaries[1].conversation_date.as_deref(),
         Some("2025-01-01T02:00:00Z")
     );
 }
 
 #[test]
-fn list_orders_parsed_instants_then_unknown_dates_by_title_and_id() {
+fn list_orders_parsed_instants_then_undated_chats_by_newest_save() {
     let dir = tempdir().unwrap();
     let store = ArchiveStore::open(dir.path()).unwrap();
     let mut offset_later = named_capture(
@@ -409,8 +409,8 @@ fn list_orders_parsed_instants_then_unknown_dates_by_title_and_id() {
             "UTC newer instant".to_owned(),
             "Offset later instant".to_owned(),
             "Created only".to_owned(),
-            "Alpha unknown".to_owned(),
             "Beta unknown".to_owned(),
+            "Alpha unknown".to_owned(),
         ]
     );
 }
@@ -640,7 +640,7 @@ fn exporting_a_historical_capture_keeps_its_text_and_offline_image_files() {
     let dir = tempdir().unwrap();
     let store = ArchiveStore::open(dir.path()).unwrap();
     let mut first = capture();
-    first.messages[0].attachments.push(Attachment{id:"img-export".into(),name:"offline.png".into(),mime_type:"image/png".into(),source_url:None,data_url:Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN3sAAAAASUVORK5CYII=".into()),asset_path:None,unavailable_reason:None});
+    first.messages[0].attachments.push(Attachment{id:"img-export".into(),name:"offline.png".into(),mime_type:"image/png".into(),alt:None,caption:None,source_domain:None,source_url:None,data_url:Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN3sAAAAASUVORK5CYII=".into()),asset_path:None,unavailable_reason:None});
     let receipt = store.save(first).unwrap();
     let mut second = capture();
     second.messages[1].text = "Newer answer".into();
@@ -790,4 +790,33 @@ fn inline_images_over_the_16_mib_capture_total_are_rejected_without_writes() {
     let error = store.save(c).unwrap_err();
     assert!(error.to_string().contains("16 MiB"), "{error}");
     assert!(store.list("").unwrap().is_empty());
+}
+
+#[test]
+fn a_later_partial_manual_capture_without_timestamps_keeps_the_known_chat_date() {
+    let dir = tempdir().unwrap();
+    let store = ArchiveStore::open(dir.path()).unwrap();
+    let mut first = named_capture(
+        "12345678-1234-4123-8123-123456789abc",
+        "Dated once",
+        "2026-10-15T08:00:00Z",
+    );
+    first.conversation_updated_at = Some("2026-10-01T07:00:00Z".into());
+    store.save(first).unwrap();
+
+    let mut later = named_capture(
+        "12345678-1234-4123-8123-123456789abc",
+        "Dated once",
+        "2026-10-20T08:00:00Z",
+    );
+    later.completeness = "partial".into();
+    later.messages[0].text = "only the loaded part".into();
+    store.save(later).unwrap();
+
+    let listed = store.list("").unwrap();
+    assert_eq!(
+        listed[0].conversation_date.as_deref(),
+        Some("2026-10-01T07:00:00Z")
+    );
+    assert_eq!(listed[0].captured_at, "2026-10-20T08:00:00Z");
 }

@@ -14,8 +14,8 @@ pub use importers::{
     RawEvidenceEnvelope, ReconciledItem, RecordSpan,
 };
 pub use store::{
-    conversation_id_from_url, decode_inline_image, markdown, validate_capture,
-    validate_historical_capture, validate_live_capture, validate_stored_capture,
+    conversation_id_from_url, decode_inline_image, markdown, original_conversation_date,
+    validate_capture, validate_historical_capture, validate_live_capture, validate_stored_capture,
     verified_image_asset, HistoricalImportAuthorization, MAX_CAPTURE_BYTES,
     MAX_INLINE_IMAGE_TOTAL_BYTES,
 };

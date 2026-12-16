@@ -717,7 +717,10 @@ fn parsed_timestamp(time: &str) -> Option<time::OffsetDateTime> {
     crate::parse_rfc3339(time)
 }
 
-fn original_conversation_date(capture: &Capture) -> (Option<String>, Option<String>) {
+/// The date a chat itself carries (provider update time, else newest authored
+/// message, else provider creation time) with where it came from. Never the
+/// time Mind Place saved it, and never invented.
+pub fn original_conversation_date(capture: &Capture) -> (Option<String>, Option<String>) {
     if let Some(updated_at) = capture
         .conversation_updated_at
         .as_deref()
@@ -755,26 +758,17 @@ fn original_conversation_date(capture: &Capture) -> (Option<String>, Option<Stri
 fn summary_date_order(a: &ConversationSummary, b: &ConversationSummary) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
-    // Gemini does not reliably expose an authored/updated timestamp in its DOM.
-    // Sort undated Gemini captures by when Mind Place actually observed them,
-    // without inventing an original conversation date or provenance in metadata.
-    let effective_date = |item: &ConversationSummary| {
-        item.conversation_date
-            .as_deref()
-            .and_then(parsed_timestamp)
-            .or_else(|| {
-                (item.provider == "gemini" && item.conversation_date.is_none())
-                    .then(|| parsed_timestamp(&item.captured_at))
-                    .flatten()
-            })
-    };
-    let a_date = effective_date(a);
-    let b_date = effective_date(b);
-    let date_order = match (a_date, b_date) {
+    // Dated chats first, newest chat time first. A chat without its own date
+    // (common for Gemini) is never ranked by when it was saved, so an old chat
+    // saved today cannot jump above dated ones; undated chats follow, newest
+    // save first.
+    let chat_date =
+        |item: &ConversationSummary| item.conversation_date.as_deref().and_then(parsed_timestamp);
+    let date_order = match (chat_date(a), chat_date(b)) {
         (Some(a_date), Some(b_date)) => b_date.cmp(&a_date),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
+        (None, None) => parsed_timestamp(&b.captured_at).cmp(&parsed_timestamp(&a.captured_at)),
     };
     date_order
         .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
@@ -997,9 +991,14 @@ impl ArchiveStore {
             (capture.clone(), snapshot_id.clone())
         };
         let (mut conversation_date, mut date_source) = original_conversation_date(&current);
-        // A smaller automatic DOM window must not discard an already evidenced source date.
-        // Raw revisions retain only the exact loaded window; selected revision dates stay local.
-        if current.capture_method == "automatic-dom" && dir.join("meta.json").exists() {
+        // A smaller loaded DOM window (manual or automatic) must not discard an already
+        // evidenced source date. Raw revisions retain only the exact loaded window; the
+        // selected date stays local.
+        if matches!(
+            current.capture_method.as_str(),
+            "manual-dom" | "automatic-dom"
+        ) && dir.join("meta.json").exists()
+        {
             let prior_meta: StoredMeta =
                 serde_json::from_slice(&bounded_read(&dir.join("meta.json"), 128 * 1024)?)?;
             let prior_date = prior_meta

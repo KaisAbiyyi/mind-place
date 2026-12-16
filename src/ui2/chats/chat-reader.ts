@@ -4,6 +4,7 @@ import type { Ui2I18nController } from "../i18n/index.js";
 import {
   createUi2Aside, createUi2Button, createUi2EmptyState, createUi2LoadingSkeleton, type Ui2AsideHandle,
 } from "../ui-kit/index.js";
+import { displayTitle } from "./display-text.js";
 import { createExportPanel, type ExportPanel } from "./export-panel.js";
 import { COPIES_PAGE, buildInfoBody, type InfoBody, type InfoState } from "./info.js";
 import { renderThreadMessage, transcriptPlainText, type ThreadDeps } from "./thread.js";
@@ -213,7 +214,7 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
   function partialBanner(capture: Capture, summaryNow: ConversationSummary): HTMLElement | null {
     if (capture.completeness !== "partial" && summaryNow.completeness !== "partial") return null;
     const banner = doc.createElement("div");
-    banner.className = "ui2-banner ui2-banner-warn";
+    banner.className = "ui2-banner ui2-banner-warn ui2-chats-partial";
     banner.setAttribute("role", "note");
     const text = doc.createElement("p");
     text.className = "ui2-banner-text";
@@ -240,8 +241,8 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
     titleEl = doc.createElement("h1");
     titleEl.className = "ui2-chats-title";
     titleEl.tabIndex = -1;
-    titleEl.textContent = title();
-    bar.append(back, titleEl);
+    titleEl.textContent = displayTitle(title(), summary.provider);
+    bar.append(back);
     statusLine = doc.createElement("p");
     statusLine.className = "ui2-chats-note ui2-chats-note-warn";
     statusLine.setAttribute("role", "status");
@@ -265,16 +266,19 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
       copyButton.addEventListener("click", () => { void copyTranscript(); });
       const exportButton = createUi2Button(doc, { label: i18n.t("arch.export"), size: "sm", icon: "download" });
       exportButton.addEventListener("click", () => exportPanel?.aside.open(exportButton));
-      bar.append(infoButton, copyButton, exportButton);
+      const actions = doc.createElement("div");
+      actions.className = "ui2-chats-actions";
+      actions.append(infoButton, copyButton, exportButton);
+      bar.append(actions);
 
-      root.append(bar, statusLine);
+      root.append(bar, titleEl, statusLine);
       renderInfo();
       const banner = partialBanner(conversation.capture, conversation.summary);
       if (banner) root.append(banner);
       renderThread();
       root.append(threadHost, infoAside.element, exportPanel.aside.element);
     } else if (phase === "error") {
-      root.append(bar, createUi2EmptyState(doc, {
+      root.append(bar, titleEl, createUi2EmptyState(doc, {
         icon: "info",
         title: i18n.t("arch.openErrorTitle"),
         body: i18n.t("arch.openErrorBody"),
@@ -282,7 +286,7 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
         onAction: deps.onBack,
       }));
     } else {
-      root.append(bar, createUi2LoadingSkeleton(doc, i18n.t("state.loading"), i18n));
+      root.append(bar, titleEl, createUi2LoadingSkeleton(doc, i18n.t("state.loading"), i18n));
     }
   }
 

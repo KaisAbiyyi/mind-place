@@ -42,7 +42,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -1820,6 +1820,11 @@ fn main() {
             } else {
                 app.path().resource_dir()?.join("extension")
             };
+            let window_events = app.handle().clone();
+            native_capture_ipc::on_archive_updated(move |notice| {
+                // A missed event only means the list is reloaded by hand.
+                let _ = window_events.emit(native_capture_ipc::ARCHIVE_UPDATED_EVENT, notice);
+            });
             app.manage(AppState {
                 store,
                 archive_root: root,

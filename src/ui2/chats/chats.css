@@ -63,9 +63,40 @@
   flex: 0 0 auto;
 }
 
-.ui2-chats-title {
-  flex: 1 1 200px;
+.ui2-chats-actions {
+  flex: 0 0 auto;
+  display: flex;
+  gap: var(--s2);
+  margin-left: auto;
+}
+
+.ui2-chats-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+}
+
+/* One compact line: the sentence and its "Why?". */
+.ui2-banner.ui2-chats-partial {
+  flex-wrap: nowrap;
+  align-items: center;
+  padding: var(--s2) var(--s3);
+}
+
+.ui2-chats-partial .ui2-banner-text {
+  margin: var(--s0);
   min-width: 0;
+}
+
+.ui2-chats-partial .ui2-btn {
+  flex: 0 0 auto;
+}
+
+.ui2-chats-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
   margin: var(--s0);
   font-size: var(--t-lg);
   font-weight: var(--w-semibold);
@@ -114,7 +145,6 @@
   flex: 0 0 auto;
   width: 28px;
   height: 28px;
-  margin-top: var(--s1);
   display: grid;
   place-items: center;
   border: var(--hairline) solid var(--line-strong);
@@ -159,6 +189,10 @@
 
 .ui2-chats-content p {
   margin: var(--s0);
+}
+
+.ui2-chats-content > :first-child {
+  margin-top: var(--s0);
 }
 
 .ui2-chats-content > * + * {
@@ -222,8 +256,38 @@
   display: block;
   max-width: 100%;
   height: auto;
-  border-radius: var(--r-sm);
+  border-radius: var(--r);
   border: var(--hairline) solid var(--line);
+}
+
+.ui2-chats-ref {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+  padding: var(--s3);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface);
+  font-size: var(--t-sm);
+  line-height: 1.5;
+}
+
+.ui2-chats-ref svg {
+  flex: 0 0 auto;
+  color: var(--fg-3);
+}
+
+.ui2-chats-ref-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ui2-chats-ref-note {
+  font-size: var(--t-xs);
+  color: var(--fg-3);
 }
 
 .ui2-chats-slot-note {
