@@ -383,7 +383,9 @@ export function captureClaudeConversation(options = {}) {
   // ---- Message discovery and identity ----------------------------------------
   const selector = '[data-testid="user-message"],[data-testid="assistant-message"],[data-message-author-role="user"],[data-message-author-role="assistant"]';
   const messageCandidates = () => {
-    const surface = [...document.querySelectorAll('main')].find(visible) ?? document;
+    // The app frame has its own <main>, ahead of the chat's and without a transcript.
+    const mains = [...document.querySelectorAll('main')].filter(visible);
+    const surface = mains.find(main => [...main.querySelectorAll(selector)].some(visible)) ?? mains[0] ?? document;
     const candidates = [];
     for (const element of surface.querySelectorAll(selector)) {
       if (!visible(element) || element.closest('[contenteditable="true"],[data-mind-place-capture]') || element.parentElement?.closest(selector)) continue;

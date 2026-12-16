@@ -67,7 +67,9 @@ function installAutomaticObserver({ quietMs = 1200, maxWaitMs = 5000, tickMs = 1
     if (!active || stopped) return;
     try { if (!chrome.runtime.id) { stop(); return; } } catch { stop(); return; }
     checkRoute();
-    const nextRoot = [...document.querySelectorAll('main')].find(visible);
+    // The app frame has its own <main>, ahead of the chat's and without a transcript.
+    const mains = [...document.querySelectorAll('main')].filter(visible);
+    const nextRoot = mains.find(main => [...main.querySelectorAll(selector)].some(visible)) ?? mains[0];
     if (nextRoot !== root) {
       observer?.disconnect(); root = nextRoot;
       if (root) {

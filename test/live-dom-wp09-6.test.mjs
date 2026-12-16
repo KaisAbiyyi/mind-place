@@ -2,6 +2,7 @@
 // All page content here is synthetic.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 import { claudeAdapter } from '../extension/providers/claude.mjs';
 import { geminiAdapter } from '../extension/providers/gemini.mjs';
@@ -73,6 +74,42 @@ test('claude: a lightbox image is kept; avatar and action-bar images are not', (
   const answer = result.capture.messages[1];
   assert.deepEqual(answer.attachments.map(item => item.name), ['Chart']);
   assert.equal(answer.attachments[0].source_domain, 'cdn.example.test');
+});
+
+// Shape of the Dec 2026 claude.ai page: the app frame's own <main> comes first and
+// holds no transcript; the chat sits in a second, sibling <main>.
+const claudeTwoMains = '<title>T - Claude</title>'
+  + '<div><main role="presentation" class="dframe-content"><div data-testid="primary-pane"><div class="contents"></div></div></main></div>'
+  + '<div><main data-testid="chat-column"><div style="overflow-y:auto"><div data-testid="transcript-list" role="feed">'
+  + '<div data-testid="transcript-row"><article><div data-turn-key="t1"><div data-testid="user-message">Question</div></div></article></div>'
+  + '<div data-testid="transcript-row"><article><div data-testid="assistant-message" data-turn-key="t2"><p>Answer</p></div></article></div>'
+  + '</div></div></main></div>';
+
+test('claude: the chat is read from the <main> that holds it, not the first one', () => {
+  const result = run(claudeAdapter, claudeUrl, claudeTwoMains);
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(result.capture.messages.map(item => [item.role, item.text]), [['user', 'Question'], ['assistant', 'Answer']]);
+});
+
+test('claude: automatic saving watches the <main> that holds the chat', async () => {
+  const observerSource = readFileSync(new URL('../extension/auto-observer-claude.js', import.meta.url), 'utf8');
+  const dom = new JSDOM(claudeTwoMains, { url: claudeUrl, runScripts: 'outside-only' });
+  const sent = [];
+  dom.window.chrome = {
+    runtime: {
+      id: 'synthetic',
+      sendMessage: message => { sent.push(message.type); return Promise.resolve({ enabled: true }); },
+      onMessage: { addListener() {}, removeListener() {} },
+    },
+    storage: { onChanged: { addListener() {}, removeListener() {} } },
+  };
+  try {
+    dom.window.eval(observerSource.replace('if (globalThis.chrome?.runtime) installAutomaticObserver();',
+      'installAutomaticObserver({ quietMs: 20, maxWaitMs: 60, tickMs: 10 });'));
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.ok(sent.includes('auto-capture'), sent.join(','));
+    dom.window.__mindPlaceAutoObserverClaude.stop();
+  } finally { dom.window.close(); }
 });
 
 test('claude and gemini: no recognizable turn is reported as such, not as a loading scroll area', async () => {
