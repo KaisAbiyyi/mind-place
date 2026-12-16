@@ -1757,6 +1757,21 @@ fn configure_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
     builder.plugin(tauri_plugin_dialog::init())
 }
 
+/// The vault is the data directory's sibling, and its lock files live one level
+/// above that. A data directory directly under a drive root would let the vault be
+/// created and then fail every later read and write.
+fn require_nested_data_dir(root: &std::path::Path) -> Result<(), String> {
+    let vault_root = root.parent().unwrap_or(root).join("encrypted-vault-v1");
+    if vault_root
+        .parent()
+        .and_then(std::path::Path::parent)
+        .is_none()
+    {
+        return Err("MIND_PLACE_DATA_DIR must be at least two directories deep, for example D:\\mp-test\\profile\\archive-v1".into());
+    }
+    Ok(())
+}
+
 fn main() {
     if let Some(code) = hosted_tunnel::maybe_run_supervisor_from_args() {
         std::process::exit(code);
@@ -1764,6 +1779,7 @@ fn main() {
     configure_plugins(tauri::Builder::default())
         .setup(|app| {
             let root = mind_place_archive::data_root()?;
+            require_nested_data_dir(&root)?;
             let data_dir = root.parent().unwrap_or(&root);
             hosted_tunnel::sweep_orphaned_helpers_at_startup(data_dir);
             let security_path = data_dir.join("security-v1.json");
@@ -2570,5 +2586,21 @@ mod shutdown_race_regression_tests {
                 "expected ACL denial for {cmd}, got: {rendered}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod data_dir_guardrail_tests {
+    use super::require_nested_data_dir;
+    use std::path::Path;
+
+    #[test]
+    fn a_data_directory_directly_under_a_drive_root_is_refused() {
+        let root = if cfg!(windows) { "D:\\" } else { "/" };
+        let shallow = Path::new(root).join("foo");
+        let nested = Path::new(root).join("mp-test").join("archive-v1");
+        let message = require_nested_data_dir(&shallow).unwrap_err();
+        assert!(message.contains("at least two directories deep"));
+        assert!(require_nested_data_dir(&nested).is_ok());
     }
 }

@@ -150,6 +150,12 @@ fn invalid(message: &str) -> ArchiveError {
     ArchiveError::Invalid(message.into())
 }
 
+/// Shown to the person as is: it carries no path, key or operating-system code.
+pub const LOCKED_MESSAGE: &str = "Mind Place is locked or closed. Unlock Mind Place to save chats.";
+pub const UNCONFIRMED_MESSAGE: &str =
+    "Mind Place did not confirm the save. Check the Archive before retrying.";
+pub const STORAGE_MESSAGE: &str = "Mind Place could not read or write its local storage.";
+
 fn sign(key: &[u8; 32], nonce: &[u8], origin: &str, capture: &Capture) -> Result<Vec<u8>> {
     let payload = serde_json::to_vec(&(VERSION, nonce, origin, capture))?;
     let mut mac = Hmac::<Sha256>::new_from_slice(key)
@@ -282,20 +288,11 @@ pub fn write_json(mut output: impl Write, value: &serde_json::Value) -> Result<(
     Ok(())
 }
 
-pub fn forward_capture(root: &Path, origin: &str, capture: Capture) -> Result<serde_json::Value> {
-    let descriptor = SessionDescriptor::read(root)?;
-    let key = descriptor.key()?;
-    let frame = SignedCapture::prepare(&key, origin, capture)?;
-    let payload = serde_json::to_vec(&frame)?;
-    if payload.len() > MAX_FRAME {
-        return Err(invalid("IPC payload exceeds capacity"));
-    }
-    let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, descriptor.port);
-    let mut socket = TcpStream::connect_timeout(&endpoint.into(), Duration::from_secs(2))?;
+fn exchange(socket: &mut TcpStream, payload: &[u8]) -> Result<Vec<u8>> {
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     socket.write_all(&(payload.len() as u32).to_le_bytes())?;
-    socket.write_all(&payload)?;
+    socket.write_all(payload)?;
     let mut header = [0u8; 4];
     socket.read_exact(&mut header)?;
     let size = u32::from_le_bytes(header) as usize;
@@ -304,6 +301,31 @@ pub fn forward_capture(root: &Path, origin: &str, capture: Capture) -> Result<se
     }
     let mut response = vec![0u8; size];
     socket.read_exact(&mut response)?;
+    Ok(response)
+}
+
+pub fn forward_capture(root: &Path, origin: &str, capture: Capture) -> Result<serde_json::Value> {
+    // The descriptor exists only while an unlocked desktop session is running.
+    let descriptor = SessionDescriptor::read(root).map_err(|error| match error {
+        ArchiveError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            invalid(LOCKED_MESSAGE)
+        }
+        other => other,
+    })?;
+    let key = descriptor.key()?;
+    let frame = SignedCapture::prepare(&key, origin, capture)?;
+    let payload = serde_json::to_vec(&frame)?;
+    if payload.len() > MAX_FRAME {
+        return Err(invalid("IPC payload exceeds capacity"));
+    }
+    let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, descriptor.port);
+    // No listener on the descriptor's port means a stale file from a closed app.
+    let mut socket = TcpStream::connect_timeout(&endpoint.into(), Duration::from_secs(2))
+        .map_err(|_| invalid(LOCKED_MESSAGE))?;
+    let response = exchange(&mut socket, &payload).map_err(|error| match error {
+        ArchiveError::Io(_) => invalid(UNCONFIRMED_MESSAGE),
+        other => other,
+    })?;
     let value: serde_json::Value = serde_json::from_slice(&response)?;
     if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Err(invalid("Encrypted capture writer denied the request"));
@@ -330,6 +352,41 @@ mod tests {
             "warnings":["synthetic"]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_locked_or_closed_app_is_reported_in_plain_words() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("archive-v1");
+        let origin = "chrome-extension://synthetic/";
+        // No descriptor: locked or closed.
+        let missing = forward_capture(&root, origin, fixture())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(missing, LOCKED_MESSAGE);
+        // Stale descriptor whose port has no listener.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let path = home.path().join("capture-ipc-v1.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&SessionDescriptor::new(port, &[3u8; 32])).unwrap(),
+        )
+        .unwrap();
+        #[cfg(windows)]
+        secure_descriptor(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let stale = forward_capture(&root, origin, fixture())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(stale, LOCKED_MESSAGE);
     }
 
     #[cfg(windows)]

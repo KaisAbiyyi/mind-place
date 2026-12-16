@@ -1,5 +1,5 @@
 import { resolveCaptureAdapter, captureMatchesIdentity } from './providers/index.mjs';
-import { NATIVE_HOST, validReceipt, withTimeout } from './native.mjs';
+import { NATIVE_HOST, validReceipt, withTimeout, LOCKED_MESSAGE, isLocked } from './native.mjs';
 import { initAutomaticSaving } from './automatic.mjs';
 
 // Manual jobs require a popup action. The separate automatic coordinator is dormant unless opted in.
@@ -75,7 +75,7 @@ export function createCaptureWorker(chromeApi, { saveTimeoutMs = 15_000, capture
       submitted = true;
       port.postMessage({ protocol: 1, operation: 'save', capture });
       const receipt = await withTimeout(response, saveTimeoutMs);
-      if (receipt?.ok === false) throw new Error(`Mind Place rejected the save. ${String(receipt.error ?? '').slice(0, 300)}`);
+      if (receipt?.ok === false) throw new Error(isLocked(receipt.error) ? LOCKED_MESSAGE : `Mind Place rejected the save. ${String(receipt.error ?? '').slice(0, 300)}`);
       if (!validReceipt(receipt, capture.completeness, capture.messages.length)) throw new Error('No valid save receipt was returned. Check the archive before retrying.');
       target.messageCount = receipt.message_count;
       target.warning = [...new Set([...(capture.warnings ?? []), ...receipt.warnings])].slice(0, 4).join(' ');

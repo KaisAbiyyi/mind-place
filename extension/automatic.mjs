@@ -1,5 +1,5 @@
 import { CAPTURE_ADAPTERS, captureAdapterForPage, resolveCaptureAdapter, captureMatchesIdentity } from './providers/index.mjs';
-import { NATIVE_HOST, validReceipt, withTimeout } from './native.mjs';
+import { NATIVE_HOST, validReceipt, withTimeout, LOCKED_MESSAGE, isLocked } from './native.mjs';
 
 // MP-ADR-019 D1: automatic saving is opted in per provider. Each provider owns one
 // optional origin and one dynamic observer; enabling or revoking one never touches another.
@@ -175,9 +175,10 @@ export function initAutomaticSaving(chromeApi, { saveTimeoutMs = 15_000, attachm
           if (result.error) await status(provider, { state: 'error', message: result.error });
         } catch (error) {
           const uncertain = error?.nativeSubmitted || error?.message === 'MIND_PLACE_TIMEOUT';
-          const text = uncertain ? 'Automatic native host acknowledgement is unavailable; it may have been saved. Check Mind Place and its capture setup before retrying.'
+          const locked = !uncertain && isLocked(error?.message);
+          const text = locked ? LOCKED_MESSAGE : uncertain ? 'Automatic native host acknowledgement is unavailable; it may have been saved. Check Mind Place and its capture setup before retrying.'
             : `Automatic save failed. Check Mind Place → Manual capture setup / native host registration. ${String(error?.message ?? '').slice(0, 300)}`;
-          await status(error?.provider ?? provider, { state: 'error', message: text });
+          await status(error?.provider ?? provider, { state: locked ? 'locked' : 'error', message: text });
           result = { ok: false, error: text };
         }
       }

@@ -1,5 +1,5 @@
 import { resolveCaptureAdapter, captureMatchesIdentity } from './providers/index.mjs';
-import { NATIVE_HOST, validReceipt, withTimeout } from './native.mjs';
+import { NATIVE_HOST, validReceipt, withTimeout, LOCKED_MESSAGE, isLocked } from './native.mjs';
 import { AUTO_PROVIDERS, AUTO_PROVIDER_ORIGINS } from './automatic.mjs';
 const PROVIDER_NAMES = Object.freeze({ chatgpt: 'ChatGPT', claude: 'Claude', gemini: 'Gemini' });
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -243,6 +243,7 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
       return;
     }
     if (receipt?.ok === false) {
+      if (isLocked(receipt.error)) { showFailure(LOCKED_MESSAGE); return; }
       const detail = typeof receipt.error === 'string' ? ` ${receipt.error.slice(0, 300)}` : '';
       showFailure(`Mind Place rejected the save.${detail}`);
       return;
