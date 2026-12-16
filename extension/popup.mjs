@@ -1,6 +1,7 @@
 import { resolveCaptureAdapter, captureMatchesIdentity } from './providers/index.mjs';
-import { NATIVE_HOST, validReceipt, withTimeout, LOCKED_MESSAGE, isLocked } from './native.mjs';
+import { NATIVE_HOST, validReceipt, withTimeout, isLocked } from './native.mjs';
 import { AUTO_PROVIDERS, AUTO_PROVIDER_ORIGINS } from './automatic.mjs';
+import { createTranslator, uiLanguage } from './i18n.mjs';
 const PROVIDER_NAMES = Object.freeze({ chatgpt: 'ChatGPT', claude: 'Claude', gemini: 'Gemini' });
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -13,10 +14,15 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
   const cancel = documentRef?.querySelector('#cancel');
   const autoToggles = Object.fromEntries(AUTO_PROVIDERS.map(provider => [provider, {
     box: documentRef?.querySelector(`#auto-save-${provider}`),
-    status: documentRef?.querySelector(`#auto-status-${provider}`),
+    tag: documentRef?.querySelector(`#auto-status-${provider}`),
+    detail: documentRef?.querySelector(`#auto-detail-${provider}`),
     flight: null,
   }]).filter(([, toggle]) => toggle.box));
   if (!button || !status) return { whenIdle: () => Promise.resolve(), destroy() {} };
+  const t = createTranslator(chromeApi);
+  const warningBox = documentRef?.querySelector('#warning-box');
+  if (documentRef?.documentElement) documentRef.documentElement.lang = uiLanguage(chromeApi);
+  for (const node of documentRef?.querySelectorAll?.('[data-i18n]') ?? []) node.textContent = t(node.dataset.i18n);
 
   let inFlight = null;
   let workerJob = null;
@@ -28,6 +34,7 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
     if (!warning) return;
     warning.textContent = message;
     warning.hidden = !message;
+    if (warningBox) warningBox.hidden = !message;
   };
   const showFailure = (message) => {
     showWarning('');
@@ -40,7 +47,7 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
     if (stop) stop.hidden = true;
     if (cancel) cancel.hidden = true;
     clearTimeout(pollTimer);
-    showFailure('Capture status was interrupted. Check the page controls and the archive in Mind Place before retrying.');
+    showFailure(t('lostWorker'));
   };
   const renderWorkerJob = (job) => {
     if (destroyed || !job) return;
@@ -67,16 +74,16 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
   };
   const runScrollingSave = async () => {
     showWarning('');
-    showStatus('Starting manual history loading…');
+    showStatus(t('startingHistory'));
     const result = await withTimeout(chromeApi.runtime.sendMessage({ type: 'start-capture', loadHistory: true }), 5000);
-    if (!result?.job) throw new Error('The manual capture worker could not start.');
+    if (!result?.job) throw new Error(t('workerNotStarted'));
     renderWorkerJob(result.job);
   };
   const onControl = (action) => {
     if (!workerJob?.active) return;
     void withTimeout(chromeApi.runtime.sendMessage({ type: 'capture-control', operationId: workerJob.operationId, action }), 5000)
       .then((response) => renderWorkerJob(response?.job))
-      .catch(() => showStatus('Use the Stop & save or Cancel controls on the conversation page.'));
+      .catch(() => showStatus(t('useControls')));
   };
   const onStop = () => onControl('stop');
   const onCancel = () => onControl('cancel');
@@ -87,12 +94,23 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
     initializing = false;
     if (!workerJob?.active && !inFlight) button.disabled = false;
   });
-  const setAutoStatus = (provider, text) => { const node = autoToggles[provider]?.status; if (node) node.textContent = text; };
+  const setRow = (provider, label, tone = '', detail = '') => {
+    const toggle = autoToggles[provider];
+    if (!toggle) return;
+    if (toggle.tag) { toggle.tag.textContent = label; toggle.tag.dataset.tone = tone; }
+    if (toggle.detail) { toggle.detail.textContent = detail; toggle.detail.hidden = !detail; }
+  };
   const renderProvider = (provider, enabled, statusValue, error) => {
     const toggle = autoToggles[provider];
     if (destroyed || !toggle) return;
     toggle.box.checked = enabled === true;
-    setAutoStatus(provider, error || (enabled ? statusValue?.message || 'ON. Saves loaded messages after changes; never scrolls.' : 'OFF'));
+    if (error) setRow(provider, enabled ? t('tag.error') : t('tag.off'), 'warn', error);
+    else if (!enabled) setRow(provider, t('tag.off'));
+    else if (statusValue?.state === 'locked') setRow(provider, t('tag.locked'), 'warn', t('locked'));
+    else if (statusValue?.state === 'error') setRow(provider, t('tag.error'), 'warn', statusValue.message);
+    else if (statusValue?.state === 'saved' && Number.isInteger(statusValue.messageCount)) {
+      setRow(provider, t('tag.saved', { count: statusValue.messageCount }), 'ok');
+    } else setRow(provider, t('tag.on'), 'ok');
   };
   const renderAutomatic = response => {
     for (const provider of Object.keys(autoToggles)) {
@@ -103,7 +121,7 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
   const automaticInitialization = anyToggle && chromeApi?.runtime?.sendMessage
     ? withTimeout(chromeApi.runtime.sendMessage({ type: 'auto-saving-state' }), 5000)
       .then(renderAutomatic, error => {
-        for (const provider of Object.keys(autoToggles)) setAutoStatus(provider, `Status unavailable: ${String(error?.message ?? error).slice(0, 300)}`);
+        for (const provider of Object.keys(autoToggles)) setRow(provider, t('tag.error'), 'warn', t('statusUnavailable', { detail: String(error?.message ?? error).slice(0, 300) }));
       })
       .finally(() => { if (!destroyed) for (const toggle of Object.values(autoToggles)) toggle.box.disabled = false; })
     : Promise.resolve();
@@ -114,7 +132,8 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
     if (!toggle || toggle.flight) return;
     const requested = toggle.box.checked;
     const name = PROVIDER_NAMES[provider] ?? provider;
-    let activationStage = requested ? `requesting ${name} permission` : 'updating automatic saving';
+    let requesting = requested;
+    let activationStage = requested ? t('stageRequest', { name }) : t('stageUpdate');
     toggle.box.disabled = true;
     // Request in the checkbox gesture, before any await, as required by Chromium.
     // Only this provider's own origin is requested.
@@ -122,16 +141,17 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
     try { permission = requested ? chromeApi.permissions.request({ origins: [...AUTO_PROVIDER_ORIGINS[provider]] }) : Promise.resolve(true); }
     catch (error) { permission = Promise.reject(error); }
     toggle.flight = Promise.resolve(permission).then(async granted => {
-      if (!granted) { renderProvider(provider, false, undefined, `OFF. ${name} access was not granted.`); return; }
-      activationStage = 'updating automatic saving';
+      if (!granted) { renderProvider(provider, false, undefined, t('notGranted', { name })); return; }
+      requesting = false;
+      activationStage = t('stageUpdate');
       const response = await withTimeout(chromeApi.runtime.sendMessage({ type: 'set-auto-saving', provider, enabled: requested }), 10_000);
-      if (typeof response?.enabled !== 'boolean') throw new Error('The capture worker returned no setting acknowledgement. Reload the extension.');
+      if (typeof response?.enabled !== 'boolean') throw new Error(t('noAcknowledgement'));
       renderProvider(provider, response.enabled, undefined, response.error);
     }).catch(async error => {
-      if (activationStage.startsWith('requesting')) toggle.box.checked = false;
-      const detail = error?.message === 'MIND_PLACE_TIMEOUT' ? 'The setting acknowledgement timed out.' : String(error?.message ?? error).slice(0, 300);
-      setAutoStatus(provider, `Could not change automatic saving (${activationStage}): ${detail}`);
-      if (!activationStage.startsWith('requesting')) {
+      if (requesting) toggle.box.checked = false;
+      const detail = error?.message === 'MIND_PLACE_TIMEOUT' ? t('settingTimeout') : String(error?.message ?? error).slice(0, 300);
+      setRow(provider, t('tag.error'), 'warn', t('changeFailed', { stage: activationStage, detail }));
+      if (!requesting) {
         try {
           const current = await withTimeout(chromeApi.runtime.sendMessage({ type: 'auto-saving-state' }), 3000);
           if (!destroyed && typeof current?.providers?.[provider] === 'boolean') toggle.box.checked = current.providers[provider];
@@ -143,20 +163,20 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
   const onAutoStorage = (changes, area) => {
     if (destroyed || area !== 'local') return;
     if (changes.automaticSavingProviders) {
-      for (const provider of Object.keys(autoToggles)) autoToggles[provider].box.checked = changes.automaticSavingProviders.newValue?.[provider] === true;
-    }
-    const statusByProvider = changes.automaticSavingStatusByProvider?.newValue;
-    if (statusByProvider) {
-      for (const [provider, value] of Object.entries(statusByProvider)) {
-        if (autoToggles[provider]?.box.checked) setAutoStatus(provider, value?.message || 'ON. Loaded messages only; never scrolls.');
+      for (const provider of Object.keys(autoToggles)) {
+        const enabled = changes.automaticSavingProviders.newValue?.[provider] === true;
+        if (autoToggles[provider].box.checked !== enabled) renderProvider(provider, enabled);
       }
+    }
+    for (const [provider, value] of Object.entries(changes.automaticSavingStatusByProvider?.newValue ?? {})) {
+      if (autoToggles[provider]?.box.checked) renderProvider(provider, true, value);
     }
   };
   chromeApi.storage?.onChanged?.addListener(onAutoStorage);
 
   const runSave = async () => {
     if (!chromeApi?.tabs || !chromeApi?.scripting || !chromeApi?.runtime) {
-      showFailure('Mind Place capture APIs are unavailable. Reopen the extension popup and try again.');
+      showFailure(t('apisUnavailable'));
       return;
     }
     const deadline = Date.now() + saveTimeoutMs;
@@ -170,32 +190,32 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
       }
     };
     showWarning('');
-    showStatus('Checking the active tab…');
+    showStatus(t('checkingTab'));
 
     let tab;
     try {
       const activeTabs = await bounded(() => chromeApi.tabs.query({ active: true, currentWindow: true }));
       tab = activeTabs?.[0];
     } catch {
-      showFailure('Capture timed out or could not read the active browser tab. Nothing was sent to Mind Place. Open a supported conversation and try again.');
+      showFailure(t('tabReadFailed'));
       return;
     }
     if (!tab || !Number.isInteger(tab.id) || typeof tab.url !== 'string') {
-      showFailure('No active web tab is available to capture.');
+      showFailure(t('noTab'));
       return;
     }
     if (tab.incognito === true) {
-      showFailure('Private browsing is excluded. Open this conversation in a regular browser window to save it.');
+      showFailure(t('privateTab'));
       return;
     }
     const selected = resolveCaptureAdapter(tab.url);
     if (!selected || !selected.adapter.capabilities.manualDom) {
-      showFailure('Open a supported saved conversation before saving.');
+      showFailure(t('unsupported'));
       return;
     }
     const { adapter, identity } = selected;
 
-    showStatus('Reading the currently rendered conversation…');
+    showStatus(t('reading'));
     let frames;
     try {
       frames = await bounded(() => chromeApi.scripting.executeScript({
@@ -203,17 +223,17 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
         func: adapter.capture,
       }));
     } catch {
-      showFailure('Capture timed out or could not read this page. Nothing was sent to Mind Place. Make sure the conversation is open, then try again.');
+      showFailure(t('pageReadFailed'));
       return;
     }
     const result = frames?.find(frame => frame.frameId === 0)?.result;
     if (!result?.ok || !result.capture) {
-      showFailure(result?.error || 'The conversation could not be read from this page.');
+      showFailure(result?.error || t('notReadable'));
       return;
     }
     const capture = result.capture;
     if (!captureMatchesIdentity(adapter, identity, capture, false)) {
-      showFailure('The page identity or capture contract changed during capture. Nothing was sent to Mind Place.');
+      showFailure(t('contractChanged'));
       return;
     }
 
@@ -221,41 +241,39 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
     try {
       currentTab = await bounded(() => chromeApi.tabs.get(tab.id));
     } catch {
-      showFailure('Capture timed out or the browser tab closed while it was being read. Nothing was sent to Mind Place.');
+      showFailure(t('tabClosed'));
       return;
     }
     if (!currentTab || currentTab.incognito === true || currentTab.url !== identity.sourceUrl) {
-      showFailure('The browser tab navigated or changed while the conversation was being read. Nothing was sent to Mind Place.');
+      showFailure(t('tabNavigated'));
       return;
     }
 
-    showStatus('Saving locally and waiting for Mind Place to confirm…');
+    showStatus(t('saving'));
     let receipt;
     try {
       const request = { protocol: 1, operation: 'save', capture };
       receipt = await bounded(() => chromeApi.runtime.sendNativeMessage(NATIVE_HOST, request));
     } catch (error) {
       if (error?.message === 'MIND_PLACE_TIMEOUT') {
-        showFailure('The save acknowledgement timed out. The conversation may have been saved; check Mind Place before retrying.');
+        showFailure(t('saveTimeout'));
       } else {
-        showFailure('Mind Place native host is unavailable. Open Mind Place → Settings → Manual capture setup and register this extension.');
+        showFailure(t('hostUnavailable'));
       }
       return;
     }
     if (receipt?.ok === false) {
-      if (isLocked(receipt.error)) { showFailure(LOCKED_MESSAGE); return; }
+      if (isLocked(receipt.error)) { showFailure(t('locked')); return; }
       const detail = typeof receipt.error === 'string' ? ` ${receipt.error.slice(0, 300)}` : '';
-      showFailure(`Mind Place rejected the save.${detail}`);
+      showFailure(t('rejected', { detail }));
       return;
     }
     if (!validReceipt(receipt, capture.completeness, capture.messages.length)) {
-      showFailure('Mind Place did not return a valid save receipt. Check the archive in Mind Place before retrying.');
+      showFailure(t('noReceipt'));
       return;
     }
 
-    const completeness = receipt.completeness === 'partial' ? 'partial capture' : 'capture';
-    const resultPrefix = receipt.unchanged ? 'Already saved locally.' : 'Saved locally.';
-    showStatus(`${resultPrefix} ${receipt.message_count} messages; ${completeness}.`);
+    showStatus(t(receipt.unchanged ? 'unchangedResult' : 'savedResult', { count: receipt.message_count }));
     const receiptWarnings = [...new Set([...(capture.warnings ?? []), ...receipt.warnings])].slice(0, 4);
     showWarning(receiptWarnings.join(' '));
   };
@@ -276,7 +294,7 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
           Math.min(saveTimeoutMs, 5000),
         );
       } catch {
-        showFailure('Capture timed out while checking the active tab. Nothing was sent to Mind Place.');
+        showFailure(t('checkTimeout'));
         return;
       }
       const selected = resolveCaptureAdapter(tabs?.[0]?.url ?? '');
@@ -285,7 +303,7 @@ export function initPopup({ chromeApi = globalThis.chrome, documentRef = globalT
       return runSave();
     };
     inFlight = providerSave().catch(() => {
-      showFailure('The save could not be completed. Check Mind Place and try again.');
+      showFailure(t('timedOutSave'));
     }).finally(() => {
       button.disabled = Boolean(workerJob?.active);
       inFlight = null;

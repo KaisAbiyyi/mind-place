@@ -1,5 +1,6 @@
 import { CAPTURE_ADAPTERS, captureAdapterForPage, resolveCaptureAdapter, captureMatchesIdentity } from './providers/index.mjs';
-import { NATIVE_HOST, validReceipt, withTimeout, LOCKED_MESSAGE, isLocked } from './native.mjs';
+import { NATIVE_HOST, validReceipt, withTimeout, isLocked } from './native.mjs';
+import { createTranslator } from './i18n.mjs';
 
 // MP-ADR-019 D1: automatic saving is opted in per provider. Each provider owns one
 // optional origin and one dynamic observer; enabling or revoking one never touches another.
@@ -14,6 +15,7 @@ const STATUS_KEY = 'automaticSavingStatusByProvider';
 const LEGACY_KEY = 'automaticSavingEnabled';
 
 export function initAutomaticSaving(chromeApi, { saveTimeoutMs = 15_000, attachmentTimeoutMs = 5000 } = {}) {
+  const t = createTranslator(chromeApi);
   const generation = new Map(AUTO_PROVIDERS.map(id => [id, 0]));
   const pending = new Map();
   const lastSaved = new Map();
@@ -100,13 +102,13 @@ export function initAutomaticSaving(chromeApi, { saveTimeoutMs = 15_000, attachm
   };
   const setProviderEnabled = async (provider, requested) => {
     const adapter = adapterFor(provider);
-    if (!adapter) return { provider, enabled: false, error: 'This provider does not support automatic saving.' };
+    if (!adapter) return { provider, enabled: false, error: t('autoUnsupported') };
     generation.set(provider, generation.get(provider) + 1);
     for (const [tabId, saved] of lastSaved) if (saved.provider === provider) lastSaved.delete(tabId);
     if (requested && !await permitted(adapter)) {
       await updateProvider(provider, false);
       const host = adapter.automatic.origins[0].replace(/^https:\/\//, '').replace(/\/\*$/, '');
-      return { provider, enabled: false, error: `Allow access to ${host} to enable automatic saving for ${PROVIDER_NAMES[provider] ?? provider}.` };
+      return { provider, enabled: false, error: t('autoAllow', { host, name: PROVIDER_NAMES[provider] ?? provider }) };
     }
     await updateProvider(provider, requested);
     if (!requested) {
@@ -156,7 +158,7 @@ export function initAutomaticSaving(chromeApi, { saveTimeoutMs = 15_000, attachm
     if (receipt?.ok === false) throw Object.assign(new Error(String(receipt.error ?? 'Native host rejected the save.').slice(0, 300)), { provider });
     if (!validReceipt(receipt, 'partial', capture.messages.length)) throw Object.assign(new Error('No valid save receipt.'), { nativeSubmitted: true, provider });
     if (token === generation.get(provider)) lastSaved.set(tab.id, { provider, signature });
-    await status(provider, { state: 'saved', message: `${receipt.unchanged ? 'Already saved' : 'Saved'} automatically: ${receipt.message_count} loaded messages; partial capture.`, messageCount: receipt.message_count });
+    await status(provider, { state: 'saved', message: t(receipt.unchanged ? 'autoUnchanged' : 'autoSaved', { count: receipt.message_count }), messageCount: receipt.message_count });
     return { ok: true, unchanged: receipt.unchanged };
   };
   const queueWindow = (message, sender) => {
@@ -176,8 +178,8 @@ export function initAutomaticSaving(chromeApi, { saveTimeoutMs = 15_000, attachm
         } catch (error) {
           const uncertain = error?.nativeSubmitted || error?.message === 'MIND_PLACE_TIMEOUT';
           const locked = !uncertain && isLocked(error?.message);
-          const text = locked ? LOCKED_MESSAGE : uncertain ? 'Automatic native host acknowledgement is unavailable; it may have been saved. Check Mind Place and its capture setup before retrying.'
-            : `Automatic save failed. Check Mind Place → Manual capture setup / native host registration. ${String(error?.message ?? '').slice(0, 300)}`;
+          const text = locked ? t('locked') : uncertain ? t('autoUncertain')
+            : t('autoFailed', { detail: String(error?.message ?? '').slice(0, 300) });
           await status(error?.provider ?? provider, { state: locked ? 'locked' : 'error', message: text });
           result = { ok: false, error: text };
         }

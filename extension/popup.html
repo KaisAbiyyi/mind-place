@@ -3,48 +3,61 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Mind Place capture</title>
-    <style>
-      :root { color-scheme: light dark; font: 14px/1.45 system-ui, sans-serif; }
-      body { box-sizing: border-box; margin: 0; min-width: 300px; max-width: 380px; padding: 16px; color: CanvasText; background: Canvas; }
-      h1 { margin: 0 0 8px; font-size: 17px; }
-      p { margin: 8px 0; }
-      #save { width: 100%; margin: 8px 0; padding: 10px 12px; border: 0; border-radius: 8px; color: white; background: #2355b6; font: inherit; font-weight: 650; cursor: pointer; }
-      #save:disabled { cursor: wait; opacity: .65; }
-      label { display: flex; align-items: start; gap: 8px; margin: 12px 0 4px; }
-      label input { margin-top: 4px; }
-      .controls { display: flex; gap: 8px; }
-      .controls button { padding: 8px 12px; border: 1px solid GrayText; border-radius: 6px; background: Canvas; color: CanvasText; font: inherit; cursor: pointer; }
-      [hidden] { display: none !important; }
-      #warning { padding: 8px; border-radius: 6px; background: color-mix(in srgb, #b97900 18%, Canvas); font-size: 12px; }
-      fieldset { margin: 8px 0; padding: 4px 10px 8px; border: 1px solid color-mix(in srgb, CanvasText 25%, Canvas); border-radius: 8px; }
-      legend { padding: 0 4px; font-weight: 600; }
-      fieldset label { margin: 6px 0 0; }
-      fieldset .hint { margin: 0 0 0 24px; }
-      .hint { color: color-mix(in srgb, CanvasText 72%, Canvas); font-size: 12px; }
-    </style>
+    <title data-i18n="title">Mind Place capture</title>
+    <link rel="stylesheet" href="popup.css">
   </head>
   <body>
-    <h1>Mind Place</h1>
-    <p class="hint">Save an open ChatGPT, Gemini or Claude conversation to your local archive.</p>
-    <fieldset id="auto-save-group">
-      <legend>Automatic saving (loaded messages only; never scrolls)</legend>
-      <label><input id="auto-save-chatgpt" data-provider="chatgpt" type="checkbox">ChatGPT</label>
-      <p id="auto-status-chatgpt" class="hint" role="status" aria-live="polite">OFF</p>
-      <label><input id="auto-save-claude" data-provider="claude" type="checkbox">Claude</label>
-      <p id="auto-status-claude" class="hint" role="status" aria-live="polite">OFF</p>
-      <label><input id="auto-save-gemini" data-provider="gemini" type="checkbox">Gemini</label>
-      <p id="auto-status-gemini" class="hint" role="status" aria-live="polite">OFF</p>
-      <p class="hint">Each switch is OFF by default and asks for access to that site only.</p>
-    </fieldset>
-    <hr>
-    <label><input id="load-history" type="checkbox" checked>Manual Save: load older messages by scrolling</label>
-    <p class="hint">Runs only after Save, for up to 3 minutes. You can close this popup; progress and controls also appear on the conversation page.</p>
-    <button id="save" type="button">Save this conversation</button>
-    <div class="controls"><button id="stop" type="button" hidden>Stop &amp; save</button><button id="cancel" type="button" hidden>Cancel</button></div>
-    <p id="status" role="status" aria-live="polite">Ready for manual Save.</p>
-    <p id="warning" role="alert" hidden></p>
-    <p class="hint">Extension 1.4.0</p>
+    <header class="head">
+      <span class="mark" aria-hidden="true">m</span>
+      <h1>Mind Place</h1>
+      <span class="version">1.4.1</span>
+    </header>
+    <main>
+      <section class="card">
+        <button id="save" class="button primary" type="button" data-i18n="save">Save this conversation</button>
+        <div class="controls">
+          <button id="stop" class="button" type="button" data-i18n="stop" hidden>Stop &amp; save</button>
+          <button id="cancel" class="button" type="button" data-i18n="cancel" hidden>Cancel</button>
+        </div>
+        <label class="option">
+          <input id="load-history" type="checkbox" checked>
+          <span>
+            <span data-i18n="loadHistory">Load older messages by scrolling</span>
+            <small data-i18n="loadHistoryHint">Runs up to 3 min; stop anytime.</small>
+          </span>
+        </label>
+        <p id="status" class="status" role="status" aria-live="polite" data-i18n="ready">Ready to save.</p>
+        <details id="warning-box" class="notes" hidden>
+          <summary data-i18n="notes">Notes about this copy</summary>
+          <p id="warning" role="alert" hidden></p>
+        </details>
+      </section>
+      <section class="card" id="auto-save-group" aria-labelledby="auto-title">
+        <div class="card-head">
+          <h2 id="auto-title" data-i18n="autoTitle">Automatic saving</h2>
+          <p data-i18n="autoHint">Loaded messages only; never scrolls.</p>
+        </div>
+        <div class="row">
+          <label for="auto-save-chatgpt">ChatGPT</label>
+          <span id="auto-status-chatgpt" class="tag" role="status" aria-live="polite">Off</span>
+          <input id="auto-save-chatgpt" class="switch" data-provider="chatgpt" type="checkbox" role="switch">
+          <p id="auto-detail-chatgpt" class="detail" hidden></p>
+        </div>
+        <div class="row">
+          <label for="auto-save-claude">Claude</label>
+          <span id="auto-status-claude" class="tag" role="status" aria-live="polite">Off</span>
+          <input id="auto-save-claude" class="switch" data-provider="claude" type="checkbox" role="switch">
+          <p id="auto-detail-claude" class="detail" hidden></p>
+        </div>
+        <div class="row">
+          <label for="auto-save-gemini">Gemini</label>
+          <span id="auto-status-gemini" class="tag" role="status" aria-live="polite">Off</span>
+          <input id="auto-save-gemini" class="switch" data-provider="gemini" type="checkbox" role="switch">
+          <p id="auto-detail-gemini" class="detail" hidden></p>
+        </div>
+        <p class="foot" data-i18n="autoFooter">Off by default. Each switch asks for that site only.</p>
+      </section>
+    </main>
     <script type="module" src="popup.mjs"></script>
   </body>
 </html>
