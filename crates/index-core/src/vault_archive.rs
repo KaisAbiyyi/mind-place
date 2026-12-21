@@ -183,10 +183,11 @@ CREATE TABLE catalog_counters(
 const FULLER_COPY_LOOKBACK: i64 = 8;
 
 /// Whether `fuller` holds every message of `part`: same identity, role and
-/// words, and no fewer attachments. Only letters are compared, because the same
-/// answer can be saved with different Markdown marks or list numbers.
+/// normalized content, and no fewer attachments. Only Markdown formatting drift
+/// (block prefixes, list markers, table rules/pipes, emphasis/code wrappers,
+/// link URLs, backslash escapes, and whitespace) is normalized away; digits,
+/// letters, and non-Markdown operators/symbols stay significant.
 fn holds_every_message(fuller: &Capture, part: &Capture) -> bool {
-    let words = |text: &str| -> String { text.chars().filter(|c| c.is_alphabetic()).collect() };
     let known: std::collections::HashMap<&str, &mind_place_archive::Message> = fuller
         .messages
         .iter()
@@ -196,9 +197,224 @@ fn holds_every_message(fuller: &Capture, part: &Capture) -> bool {
         known.get(message.id.as_str()).is_some_and(|stored| {
             stored.role == message.role
                 && stored.attachments.len() >= message.attachments.len()
-                && (stored.text == message.text || words(&stored.text) == words(&message.text))
+                && (stored.text == message.text
+                    || normalize_markdown_for_equivalence(&stored.text)
+                        == normalize_markdown_for_equivalence(&message.text))
         })
     })
+}
+
+fn is_markdown_rule_or_table_divider(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() >= 3 {
+        let mut chars = compact.chars();
+        if let Some(first) = chars.next() {
+            if matches!(first, '-' | '*' | '_') && chars.all(|c| c == first) {
+                return true;
+            }
+        }
+    }
+    compact.contains('|')
+        && compact.contains('-')
+        && compact.chars().all(|c| matches!(c, '|' | '-' | ':'))
+}
+
+fn strip_markdown_block_prefixes(mut line: &str) -> &str {
+    loop {
+        line = line.trim_start();
+        if let Some(fence_char) = line.chars().next().filter(|&c| c == '`' || c == '~') {
+            let count = line.chars().take_while(|&c| c == fence_char).count();
+            if count >= 3 {
+                line = &line[count..];
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest;
+            continue;
+        }
+        let hashes = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &line[hashes..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                line = rest;
+                continue;
+            }
+        }
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+            .or_else(|| line.strip_prefix("-\t"))
+            .or_else(|| line.strip_prefix("*\t"))
+            .or_else(|| line.strip_prefix("+\t"))
+        {
+            line = rest;
+            continue;
+        }
+        let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits) {
+            let rest = &line[digits..];
+            if let Some(after_dot) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+                if after_dot.starts_with(' ') || after_dot.starts_with('\t') {
+                    line = after_dot;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    line.trim()
+}
+
+fn is_markdown_escapable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\\' | '`'
+            | '*'
+            | '_'
+            | '['
+            | ']'
+            | '<'
+            | '>'
+            | '~'
+            | '|'
+            | '#'
+            | '+'
+            | '-'
+            | '.'
+            | '!'
+            | '('
+            | ')'
+            | '&'
+    )
+}
+
+fn find_markdown_link(chars: &[char], start: usize) -> Option<(usize, usize, usize)> {
+    // Expects chars[start] == '['. Returns (label_end, url_start, close_paren_index).
+    let mut i = start + 1;
+    let mut label_end = None;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '[' {
+            return None;
+        }
+        if chars[i] == ']' {
+            label_end = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let label_end = label_end?;
+    if label_end + 1 >= chars.len() || chars[label_end + 1] != '(' {
+        return None;
+    }
+    let url_start = label_end + 2;
+    let mut j = url_start;
+    while j < chars.len() {
+        if chars[j].is_whitespace() {
+            return None;
+        }
+        if chars[j] == ')' {
+            return (j > url_start).then_some((label_end, url_start, j));
+        }
+        j += 1;
+    }
+    None
+}
+
+fn strip_markdown_inline_formatting(line: &str, is_table_row: bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() && is_markdown_escapable(chars[i + 1]) {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '[' {
+            if let Some((label_end, url_start, close_paren)) = find_markdown_link(&chars, i) {
+                let label: String = chars[i + 1..label_end].iter().collect();
+                let normalized_label = strip_markdown_inline_formatting(&label, is_table_row);
+                if normalized_label.trim().is_empty() {
+                    out.extend(&chars[url_start..close_paren]);
+                } else {
+                    out.push_str(&normalized_label);
+                }
+                i = close_paren + 1;
+                continue;
+            }
+        }
+        if ch == '`' {
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len()
+            && ((ch == '*' && chars[i + 1] == '*')
+                || (ch == '_' && chars[i + 1] == '_')
+                || (ch == '~' && chars[i + 1] == '~'))
+        {
+            i += 2;
+            continue;
+        }
+        if ch == '*' || ch == '_' {
+            let prev = i.checked_sub(1).map(|idx| chars[idx]);
+            let next = chars.get(i + 1).copied();
+            let between_alnum =
+                prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric);
+            let between_space =
+                prev.is_none_or(char::is_whitespace) && next.is_none_or(char::is_whitespace);
+            if !between_alnum && !between_space {
+                i += 1;
+                continue;
+            }
+        }
+        if is_table_row && ch == '|' {
+            let prev = i.checked_sub(1).map(|idx| chars[idx]);
+            let next = chars.get(i + 1).copied();
+            if prev != Some('|') && next != Some('|') {
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_markdown_for_equivalence(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || is_markdown_rule_or_table_divider(line) {
+            continue;
+        }
+        line = strip_markdown_block_prefixes(line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(stripped) = line.strip_suffix('\\') {
+            if !stripped.ends_with('\\') {
+                line = stripped.trim_end();
+            }
+        }
+        let is_table_row = line.starts_with('|') && line.ends_with('|');
+        let normalized_line = strip_markdown_inline_formatting(line, is_table_row);
+        for word in normalized_line.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// Where an archived snapshot came from (design §4.3, §6). `Unknown` (an
@@ -2797,6 +3013,43 @@ mod privacy_capture_race_tests {
         assert!(shown(&first.id).capture.messages[0].text.starts_with("## "));
         // Nothing was thrown away.
         assert_eq!(shown(&first.id).summary.snapshot_count, 7);
+    }
+
+    #[test]
+    fn holds_every_message_keeps_digits_and_operators_significant_while_ignoring_markdown_drift() {
+        let make = |text: &str| {
+            let mut capture = synthetic_capture("Numeric check");
+            capture.messages[0].text = text.to_owned();
+            capture
+        };
+        // Numeric, version, operator, and number-only edits are never treated as identical.
+        for (older, newer) in [
+            ("15g / 240ml @ 93C", "18g / 300ml @ 96C"),
+            ("v1", "v2"),
+            ("x == y", "x != y"),
+            ("42", "99"),
+            ("2 * 3", "2 / 3"),
+            ("foo_bar", "foobar"),
+            ("1. v1", "1. v2"),
+        ] {
+            assert!(
+                !holds_every_message(&make(older), &make(newer)),
+                "expected {older:?} vs {newer:?} to differ"
+            );
+        }
+        // Pure Markdown formatting drift of the same content still matches.
+        assert!(holds_every_message(
+            &make("Title\nFirst item\nSecond item\nSee docs"),
+            &make("## Title\n- **First** item\n- *Second* `item`\nSee [docs](https://example.com)"),
+        ));
+        assert!(holds_every_message(
+            &make("Col A Col B\n15g 240ml"),
+            &make("| Col A | Col B |\n| --- | --- |\n| 15g | 240ml |"),
+        ));
+        assert!(holds_every_message(
+            &make("Step one\nStep two"),
+            &make("1. Step one\n2. Step two"),
+        ));
     }
 
     #[test]

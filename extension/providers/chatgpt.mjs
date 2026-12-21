@@ -103,28 +103,47 @@ export function captureConversation(options = {}) {
   const longestTicks = (source) => Math.max(0, ...[...source.matchAll(/`+/g)].map((match) => match[0].length));
   const markdownText = (root) => {
     // Finished blocks are opaque tokens, so whitespace cleanup never edits code.
-    // Lists and quotes restore their inner tokens before indenting or prefixing.
+    // Every container restores its inner tokens before pushing its own block,
+    // so restoration is always a single non-recursive pass with a collision-free sentinel.
+    const sentinelSources = [root.textContent ?? '', root.innerHTML ?? ''];
+    for (const element of root.querySelectorAll('[alt],[href]')) {
+      sentinelSources.push(element.getAttribute('alt') ?? '', element.getAttribute('href') ?? '');
+    }
+    const sentinelHaystack = sentinelSources.join('\n');
+    let sentinel = '\u0000MPB';
+    while (sentinelHaystack.includes(sentinel)) sentinel += '_';
+    const tokenPattern = new RegExp(`${sentinel}:(\\d+)${sentinel}`, 'g');
+    const nestedListPattern = new RegExp(`\\n{2,}(${sentinel}:(\\d+)${sentinel})`, 'g');
     const blocks = [];
     const lists = new Set();
-    const block = (text) => { blocks.push(text); return `\n\n\u0000B${blocks.length - 1}\u0000\n\n`; };
-    const restore = (text) => {
-      let value = text;
-      for (let depth = 0; depth < 64 && /\u0000B\d+\u0000/.test(value); depth += 1) {
-        value = value.replace(/\u0000B(\d+)\u0000/g, (_, index) => blocks[Number(index)]);
-      }
-      return value;
-    };
+    const block = (text) => { blocks.push(text); return `\n\n${sentinel}:${blocks.length - 1}${sentinel}\n\n`; };
+    const restore = (text) => text.replace(tokenPattern, (whole, index) => {
+      const slot = Number(index);
+      return slot < blocks.length ? blocks[slot] : whole;
+    });
+    const escapeUnescapedPipes = (text) => text.replace(/(\\*)(\|)/g, (_, slashes, pipe) => (slashes.length % 2 === 1 ? `${slashes}${pipe}` : `${slashes}\\${pipe}`));
     const tidy = (text) => text.replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
     const listItems = (list, ordered, ctx) => {
       let number = Number.parseInt(list.getAttribute('start') ?? '1', 10);
       if (!Number.isFinite(number) || number < 0 || number > 999_999_999) number = 1;
+      if (ctx.table) {
+        const inlineItems = [];
+        for (const item of list.children) {
+          if (item.tagName.toLowerCase() !== 'li') continue;
+          const prefix = ordered ? `${number}. ` : '';
+          number += 1;
+          const body = restore([...item.childNodes].map((child) => render(child, ctx)).join('')).replace(/\s+/g, ' ').trim();
+          if (body) inlineItems.push(prefix + body);
+        }
+        return inlineItems.join('; ');
+      }
       const items = [];
       for (const item of list.children) {
         if (item.tagName.toLowerCase() !== 'li') continue;
         const marker = ordered ? `${number}. ` : '- ';
         number += 1;
         const body = restore(tidy([...item.childNodes].map((child) => render(child, ctx)).join(''))
-          .replace(/\n{2,}(\u0000B(\d+)\u0000)/g, (whole, token, index) => (lists.has(Number(index)) ? `\n${token}` : whole)));
+          .replace(nestedListPattern, (whole, token, index) => (lists.has(Number(index)) ? `\n${token}` : whole)));
         items.push(marker + body.split('\n').map((line, index) => (index === 0 || !line ? line : ' '.repeat(marker.length) + line)).join('\n'));
       }
       if (!items.length) return '';
@@ -135,9 +154,16 @@ export function captureConversation(options = {}) {
     const table = (element, ctx) => {
       const rows = [...element.querySelectorAll('tr')].filter((row) => row.closest('table') === element)
         .map((row) => [...row.children].filter((cell) => /^(td|th)$/i.test(cell.tagName))
-          .map((cell) => [...cell.childNodes].map((child) => render(child, { ...ctx, table: true })).join('').replace(/\s*\n\s*/g, ' ').trim()));
+          .map((cell) => escapeUnescapedPipes(
+            restore([...cell.childNodes].map((child) => render(child, { ...ctx, table: true })).join(''))
+              .replace(/\s+/g, ' ')
+              .trim(),
+          )));
       const width = Math.max(0, ...rows.map((row) => row.length));
       if (!width) return '';
+      if (ctx.table) {
+        return rows.map((row) => row.filter(Boolean).join(', ')).filter(Boolean).join('; ');
+      }
       const line = (row) => `| ${Array.from({ length: width }, (_, index) => row[index] ?? '').join(' | ')} |`;
       return block([line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n'));
     };
@@ -159,7 +185,7 @@ export function captureConversation(options = {}) {
         if (latex) return element.matches('.katex-display') && !ctx.table ? block(`$$\n${latex}\n$$`) : `$${latex}$`;
       }
       if (tag === 'br') return ctx.table ? ' ' : '\\\n';
-      if (tag === 'hr') return block('---');
+      if (tag === 'hr') return ctx.table ? ' ' : block('---');
       if (tag === 'img') {
         const alt = (element.getAttribute('alt') ?? '').replace(/[[\]\n]/g, ' ').trim();
         return alt ? `[Image: ${escapeInline(alt)}]` : '[Image]';
@@ -185,11 +211,18 @@ export function captureConversation(options = {}) {
 
       const inner = element.matches('.whitespace-pre-wrap') ? { ...ctx, lines: true } : ctx;
       const children = [...element.childNodes].map((child) => render(child, inner)).join('');
-      if (/^h[1-6]$/.test(tag)) return children.trim() ? `\n\n${'#'.repeat(Number(tag[1]))} ${children.trim()}\n\n` : '';
-      if (tag === 'p') return children.trim() ? `\n\n${children.trim()}\n\n` : '';
+      if (/^h[1-6]$/.test(tag)) {
+        if (!children.trim()) return '';
+        return ctx.table ? ` ${children.trim()} ` : `\n\n${'#'.repeat(Number(tag[1]))} ${children.trim()}\n\n`;
+      }
+      if (tag === 'p') {
+        if (!children.trim()) return '';
+        return ctx.table ? ` ${children.trim()} ` : `\n\n${children.trim()}\n\n`;
+      }
       if (tag === 'blockquote') {
         const quoted = restore(tidy(children));
-        return quoted ? block(quoted.split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n')) : '';
+        if (!quoted) return '';
+        return ctx.table ? ` ${quoted.replace(/\s+/g, ' ').trim()} ` : block(quoted.split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n'));
       }
       if (tag === 'a') {
         const href = safeLink(element.getAttribute('href') ?? '');
@@ -632,6 +665,7 @@ export function captureConversation(options = {}) {
     const settleAtTop = async reached => {
       const from = performance.now();
       while (!state.stop && !timeUp()) {
+        checkPage();
         const waited = performance.now() - from;
         if (!historyLoading() && waited >= topPatienceMs && (waited >= topPatienceMs * 10 || !looksLoading())) break;
         await sleep(Math.min(pollMs, Math.max(1, duration - (performance.now() - started))));

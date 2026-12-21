@@ -103,6 +103,7 @@ interface RigOptions {
   removeMember?: (args: Record<string, unknown>) => unknown | Promise<unknown>;
   failNode?: boolean;
   goneNode?: boolean;
+  nodeDetail?: unknown;
   decision?: "ok" | "fail" | "slug_conflict";
   locale?: "en" | "id";
   /** MP-UI2-05: answer for resolve_curated_node_chats (an Error is thrown). */
@@ -126,6 +127,7 @@ function rig(options: RigOptions = {}) {
       case "read_constellation_node":
         if (options.failNode) throw new Error("MP_X");
         if (options.goneNode) return null as T;
+        if (options.nodeDetail !== undefined) return options.nodeDetail as T;
         return detailFixture(String(args.key)) as T;
       case "list_staged_generations":
         if (options.staged === "fail") throw new Error("MP_X");
@@ -1117,4 +1119,29 @@ test("MP-R1-WP05A Part B (finding 3): failed remove_package_member still reports
   assert.equal(r.button("Publish package")!.disabled, false);
   const afterRow = r.page.element.querySelector<HTMLElement>(".ui2-review-member")!;
   assert.ok(afterRow.querySelector(".ui2-inline-confirm > button"), "chat remains removable when removal itself failed");
+});
+
+test("malformed node detail shows honest error instead of throwing, and non-scalar attrs are skipped", async () => {
+  const malformed = rig({ nodeDetail: { key: "sibambo/decision/rust-port", title: "Port to Rust" } });
+  await malformed.settle();
+  malformed.nodeButton("Port to Rust")!.dispatchEvent(new malformed.dom.window.MouseEvent("click", { bubbles: true }));
+  await malformed.settle();
+  const errAside = malformed.page.element.querySelector<HTMLElement>(".ui2-constellation-aside")!;
+  assert.match(errAside.textContent ?? "", /Could not load this view/);
+  malformed.page.destroy();
+
+  const withObjects = rig({
+    nodeDetail: {
+      ...detailFixture("sibambo/decision/rust-port"),
+      attrs: { runtime_target: "Windows x64", nested: { a: 1 }, list: [1, 2], verified: true },
+    },
+  });
+  await withObjects.settle();
+  withObjects.nodeButton("Port to Rust")!.dispatchEvent(new withObjects.dom.window.MouseEvent("click", { bubbles: true }));
+  await withObjects.settle();
+  const okAside = withObjects.page.element.querySelector<HTMLElement>(".ui2-constellation-aside")!;
+  assert.match(okAside.textContent ?? "", /Windows x64/);
+  assert.doesNotMatch(okAside.textContent ?? "", /\[object Object\]/);
+  assert.doesNotMatch(okAside.textContent ?? "", /Nested|List/);
+  withObjects.page.destroy();
 });

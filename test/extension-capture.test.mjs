@@ -231,3 +231,63 @@ test('fails clearly when complete rendered text exceeds the whole-capture JSON c
   assert.match(result.error, /31 MiB .* limit/i);
   assert.match(result.error, /nothing was saved/i);
 });
+
+test('block elements inside ChatGPT table cells stay on a single valid GFM table row', () => {
+  const { result } = runCapture(`
+    <title>Table blocks - ChatGPT</title>
+    <main>
+      <div data-message-author-role="assistant" data-message-id="table-blocks-1"><div class="markdown">
+        <table>
+          <thead><tr><th>Item</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><ul><li>Alpha</li><li>Beta</li></ul></td>
+              <td><blockquote><p>Quoted A</p><p>Quoted B</p></blockquote><hr><ol start="2"><li>Step two</li><li>Step three</li></ol></td>
+            </tr>
+            <tr>
+              <td><table><tr><td>Inner 1</td><td>Inner 2</td></tr><tr><td>Inner 3</td><td>a | b</td></tr></table></td>
+              <td><h3>Subhead</h3><p>Final cell</p></td>
+            </tr>
+          </tbody>
+        </table>
+      </div></div>
+    </main>`);
+
+  assert.equal(result.ok, true, result.error);
+  const lines = result.capture.messages[0].text.split('\n');
+  assert.equal(lines.length, 4, `expected 4 GFM table lines, got:\n${result.capture.messages[0].text}`);
+  for (const line of lines) {
+    assert.match(line, /^\| .* \|$/);
+    // Unescaped pipes must equal exactly 3 (2 columns: leading, middle, trailing).
+    const unescapedPipes = line.replace(/\\\|/g, '').match(/\|/g) ?? [];
+    assert.equal(unescapedPipes.length, 3, `broken column count in row: ${line}`);
+  }
+  assert.match(lines[2], /Alpha; Beta/);
+  assert.match(lines[2], /Quoted A Quoted B/);
+  assert.match(lines[2], /2\. Step two; 3\. Step three/);
+  assert.match(lines[3], /Inner 1, Inner 2; Inner 3, a \\\| b/);
+  assert.match(lines[3], /Subhead Final cell/);
+});
+
+test('literal sentinel-like control sequences in prose and code are preserved verbatim without corruption or blowup', () => {
+  // Set NUL characters through DOM textContent (HTML5 parsing strips literal U+0000 in markup).
+  const dom = new JSDOM(`
+    <title>Sentinels - ChatGPT</title>
+    <main>
+      <div data-message-author-role="assistant" data-message-id="sentinel-1"><div class="markdown">
+        <p id="prose"></p>
+        <pre><code id="code"></code></pre>
+      </div></div>
+    </main>`, { url: directUrl, runScripts: 'outside-only' });
+  dom.window.TextEncoder = TextEncoder;
+  dom.window.document.getElementById('prose').textContent = 'First \u0000B0\u0000\u0000B0\u0000 and \u0000B9999\u0000 and \u0000MPB:0\u0000MPB.';
+  dom.window.document.getElementById('code').textContent = '\u0000B0\u0000\u0000B0\u0000 \u0000MPB:0\u0000MPB';
+  const result = dom.window.eval(`(${captureConversation.toString()})()`);
+
+  assert.equal(result.ok, true, result.error);
+  const text = result.capture.messages[0].text;
+  assert.doesNotMatch(text, /undefined/);
+  assert.ok(text.includes('\u0000B0\u0000\u0000B0\u0000'));
+  assert.ok(text.includes('\u0000B9999\u0000'));
+  assert.ok(text.includes('\u0000MPB:0\u0000MPB'));
+});

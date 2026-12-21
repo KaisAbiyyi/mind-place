@@ -266,6 +266,7 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
       const infoButton = createUi2Button(doc, { label: i18n.t("arch.info"), size: "sm", icon: "info" });
       let closedByOutsideClick = false;
       const NodeCtor = doc.defaultView?.Node;
+      const ElementCtor = doc.defaultView?.Element;
       const onOutsideClick = (event: MouseEvent) => {
         closedByOutsideClick = false;
         if (!infoAside?.isOpen()) return;
@@ -273,8 +274,13 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
         if (NodeCtor && target instanceof NodeCtor && infoAside.element.contains(target)) return;
         if (NodeCtor && target instanceof NodeCtor && infoButton.contains(target)) {
           closedByOutsideClick = true;
+          infoAside.close();
+          return;
         }
-        infoAside.close();
+        const clickedInteractive = ElementCtor && target instanceof ElementCtor
+          ? target.closest('button, a[href], input, select, textarea, summary, [tabindex]:not([tabindex="-1"])')
+          : null;
+        infoAside.close({ restoreFocus: !clickedInteractive });
       };
       doc.addEventListener("click", onOutsideClick, true);
       infoOutsideCleanup = () => doc.removeEventListener("click", onOutsideClick, true);

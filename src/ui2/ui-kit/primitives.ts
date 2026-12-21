@@ -840,7 +840,7 @@ export interface Ui2AsideHandle {
   element: HTMLElement;
   body: HTMLDivElement;
   open(opener?: HTMLElement | null): void;
-  close(): void;
+  close(options?: { restoreFocus?: boolean }): void;
   isOpen(): boolean;
 }
 
@@ -895,12 +895,12 @@ export function createUi2Aside(doc: Document, options: Ui2AsideOptions): Ui2Asid
     (focusable[0] ?? closeBtn).focus();
   };
 
-  const close = () => {
+  const close = (closeOptions?: { restoreFocus?: boolean }) => {
     if (!opened) return;
     opened = false;
     aside.hidden = true;
     options.onClose?.();
-    if (lastOpener && lastOpener.isConnected) {
+    if (closeOptions?.restoreFocus !== false && lastOpener && lastOpener.isConnected) {
       lastOpener.focus();
     }
     lastOpener = null;

@@ -10,7 +10,7 @@ import {
 import { renderEvidenceChats } from "../memory/evidence-chats.js";
 import type { EvidenceChat } from "../memory/types.js";
 import { authorLabel, kindLabel, relLabel, revisionLabel, statusLabel } from "./labels.js";
-import type { CuratedAttrValue, NodeDetail, NodeLink, NodeRelation } from "./types.js";
+import { isScalarAttrValue, type CuratedAttrValue, type NodeDetail, type NodeLink, type NodeRelation } from "./types.js";
 
 export interface CuratedDetailRenderDeps {
   doc: Document;
@@ -39,7 +39,7 @@ function formatAttrValue(i18n: Ui2I18nController, value: CuratedAttrValue): stri
     return i18n.t(value ? "constellation.aside.bool.yes" : "constellation.aside.bool.no");
   }
   if (typeof value === "number") return i18n.formatNumber(value);
-  return String(value);
+  return typeof value === "string" ? value : "";
 }
 
 function note(doc: Document, text: string, className = "ui2-field-hint"): HTMLParagraphElement {
@@ -133,7 +133,9 @@ export function renderCuratedDetailSections(deps: CuratedDetailRenderDeps): Node
   }
   children.push(facts);
 
-  const attrEntries = detail.attrs ? Object.entries(detail.attrs) : [];
+  const attrEntries = detail.attrs
+    ? Object.entries(detail.attrs).filter((entry): entry is [string, CuratedAttrValue] => isScalarAttrValue(entry[1]))
+    : [];
   if (attrEntries.length > 0) {
     const attrsSection = doc.createElement("section");
     attrsSection.className = "ui2-stack-sm";

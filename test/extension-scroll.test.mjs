@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { captureConversation } from '../extension/capture.mjs';
+import { claudeAdapter } from '../extension/providers/claude.mjs';
+import { geminiAdapter } from '../extension/providers/gemini.mjs';
 
 const url = 'https://chatgpt.com/c/123e4567-e89b-12d3-a456-426614174000';
 const options = { loadHistory: true, operationId: 'scroll-test', pollIntervalMs: 10, settleMs: 60, maxDurationMs: 3000 };
@@ -399,3 +401,87 @@ test('unidentifiable repeated virtualized turns keep an explicit identity and or
     assert.match(result.capture.warnings.join(' '), /lack stable.*repeated identical turns.*order cannot be verified/i);
   } finally { page.dom.window.close(); }
 });
+
+test('aborts immediately when SPA navigation happens during top-of-thread spinner wait', async () => {
+  const dom = new JSDOM('<title>Nav abort - ChatGPT</title><main><section id="scroller" style="overflow-y:auto"><div id="turns"></div></section></main>', { url, runScripts: 'outside-only' });
+  dom.window.TextEncoder = TextEncoder;
+  const scroller = dom.window.document.querySelector('#scroller');
+  const turns = dom.window.document.querySelector('#turns');
+  turns.innerHTML = Array.from({ length: 6 }, (_, index) =>
+    `<article data-testid="conversation-turn-${index}"><div data-message-author-role="${index % 2 ? 'assistant' : 'user'}" data-message-id="message-${index}">Turn ${index}</div></article>`).join('');
+  let position = 300;
+  let navigated = false;
+  Object.defineProperties(scroller, {
+    clientHeight: { get: () => 300 },
+    scrollHeight: { get: () => turns.children.length * 100 },
+    scrollTop: { get: () => position, set: (value) => {
+      position = Math.max(0, Math.min(turns.children.length * 100 - 300, value));
+      if (position > 1 || navigated) return;
+      navigated = true;
+      turns.insertAdjacentHTML('beforebegin', '<div class="animate-spin"></div>');
+      dom.window.document.querySelector('.animate-spin').getClientRects = () => [{}];
+      dom.window.setTimeout(() => {
+        dom.window.history.pushState({}, '', '/c/223e4567-e89b-12d3-a456-426614174000');
+      }, 60);
+    } },
+  });
+  scroller.scrollTo = ({ top }) => { scroller.scrollTop = top; };
+  const started = performance.now();
+  try {
+    const result = await dom.window.eval(`(${captureConversation.toString()})(${JSON.stringify({ ...options, pollIntervalMs: 20, settleMs: 100, maxDurationMs: 15000 })})`);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /changed|navigated/i);
+    assert.ok(performance.now() - started < 2000, 'navigation aborted without waiting out the spinner timeout');
+  } finally { dom.window.close(); }
+});
+
+for (const spec of [
+  {
+    name: 'Claude',
+    adapter: claudeAdapter,
+    url: 'https://claude.ai/chat/123e4567-e89b-12d3-a456-426614174000',
+    html: '<title>Late history - Claude</title><main><section id="scroller" style="overflow-y:auto"><div id="turns"></div></section></main>',
+    turn: (index) => (index % 2
+      ? `<div data-testid="assistant-message" data-message-id="claude-a-${index}">Turn ${index}</div>`
+      : `<div data-testid="user-message" data-message-id="claude-u-${index}">Turn ${index}</div>`),
+  },
+  {
+    name: 'Gemini',
+    adapter: geminiAdapter,
+    url: 'https://gemini.google.com/app/abcdef1234567890',
+    html: '<title>Late history - Gemini</title><main><infinite-scroller id="scroller" style="overflow-y:auto"><div id="turns"></div></infinite-scroller></main>',
+    turn: (index) => (index % 2
+      ? `<model-response data-response-id="gem-a-${index}"><div class="markdown">Turn ${index}</div></model-response>`
+      : `<user-query data-message-id="gem-u-${index}"><div class="query-text">Turn ${index}</div></user-query>`),
+  },
+]) {
+  test(`${spec.name} waits for late older history at the top without a loading mark`, async () => {
+    const dom = new JSDOM(spec.html, { url: spec.url, runScripts: 'outside-only' });
+    dom.window.TextEncoder = TextEncoder;
+    const range = (from, to) => Array.from({ length: to - from }, (_, offset) => spec.turn(from + offset)).join('');
+    const scroller = dom.window.document.querySelector('#scroller');
+    const turns = dom.window.document.querySelector('#turns');
+    turns.innerHTML = range(4, 8);
+    let position = 200;
+    let requested = false;
+    Object.defineProperties(scroller, {
+      clientHeight: { get: () => 200 },
+      scrollHeight: { get: () => turns.children.length * 100 },
+      scrollTop: { get: () => position, set: (value) => {
+        position = Math.max(0, Math.min(turns.children.length * 100 - 200, value));
+        if (position > 1 || requested) return;
+        requested = true;
+        dom.window.setTimeout(() => {
+          turns.insertAdjacentHTML('afterbegin', range(0, 4));
+          position += 400;
+        }, 120);
+      } },
+    });
+    scroller.scrollTo = ({ top }) => { scroller.scrollTop = top; };
+    try {
+      const result = await dom.window.eval(`(${spec.adapter.capture.toString()})(${JSON.stringify({ loadHistory: true, operationId: `top-${spec.name}`, pollIntervalMs: 15, settleMs: 70, maxDurationMs: 5000 })})`);
+      assert.equal(result.ok, true, result.error);
+      assert.deepEqual(Array.from(result.capture.messages, (message) => message.text), Array.from({ length: 8 }, (_, index) => `Turn ${index}`));
+    } finally { dom.window.close(); }
+  });
+}

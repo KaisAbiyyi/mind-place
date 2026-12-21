@@ -56,7 +56,7 @@ export function asRecentChats(value: unknown, limit: number): RecentChat[] | nul
 export function asMemories(value: unknown): LatestMemoriesSummary | null {
   const obj = record(value);
   if (!obj || !Array.isArray(obj.items) || !isCount(obj.total)) return null;
-  const out: LatestMemory[] = [];
+  const out: Array<LatestMemory & { active: boolean }> = [];
   for (const item of obj.items) {
     const row = record(item);
     if (!row || typeof row.title !== "string" || !Number.isFinite(row.updated_at_ms)) continue;
@@ -65,11 +65,13 @@ export function asMemories(value: unknown): LatestMemoriesSummary | null {
       statement: row.title.trim(),
       recordedAt: row.updated_at_ms as number,
       ...(topicName ? { topicName } : {}),
+      active: row.status === undefined || row.status === "active",
     });
   }
+  out.sort((a, b) => Number(b.active) - Number(a.active) || b.recordedAt - a.recordedAt);
   return {
     total: obj.total,
-    items: out.sort((a, b) => b.recordedAt - a.recordedAt),
+    items: out.map(({ active: _active, ...memory }) => memory),
   };
 }
 

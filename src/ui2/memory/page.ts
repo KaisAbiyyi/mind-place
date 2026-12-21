@@ -28,7 +28,7 @@ export interface MemoryPageDeps extends Ui2PageContext {
   findDelayMs?: number;
 }
 
-const ARCHIVE_PATH = "/archive";
+const CONNECTIONS_PATH = "/connections";
 const MAX_FIND_CHARS = 128;
 const MAX_TOPIC_CHIPS = 8;
 const MAX_SUMMARY_CHARS = 140;
@@ -169,7 +169,7 @@ export function createMemoryPage(deps: MemoryPageDeps): Ui2PageHandle {
     if (listData.store_empty) {
       results.replaceChildren(createUi2EmptyState(doc, {
         icon: "memory", title: i18n.t("mem.empty"), body: i18n.t("mem.emptySub"),
-        ...(deps.navigate ? { actionLabel: i18n.t("mem.emptyGo"), onAction: () => deps.navigate?.(ARCHIVE_PATH) } : {}),
+        ...(deps.navigate ? { actionLabel: i18n.t("mem.emptyGo"), onAction: () => deps.navigate?.(CONNECTIONS_PATH) } : {}),
       }));
       return;
     }

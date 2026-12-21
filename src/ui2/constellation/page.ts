@@ -15,7 +15,7 @@ import { loadEvidenceChats } from "../memory/evidence-chats.js";
 import type { EvidenceChat } from "../memory/types.js";
 import { createNodeAside, type NodeAside } from "./node-aside.js";
 import { createReviewView, type ReviewView } from "./review.js";
-import { asGraph, type ConstellationGraph, type GraphNode, type NodeDetail, type StagedSummary } from "./types.js";
+import { asGraph, asNodeDetail, type ConstellationGraph, type GraphNode, type NodeDetail, type StagedSummary } from "./types.js";
 
 export interface ConstellationPageDeps extends Ui2PageContext {
   invoke: Invoke;
@@ -25,13 +25,6 @@ export interface ConstellationPageDeps extends Ui2PageContext {
 
 type ViewMode = "map" | "list";
 const MAX_TOPIC_CHIPS = 8;
-
-function asNodeDetail(value: unknown): NodeDetail | null {
-  const candidate = value as Partial<NodeDetail> | null | undefined;
-  return candidate && typeof candidate.key === "string" && typeof candidate.title === "string"
-    ? (candidate as NodeDetail)
-    : null;
-}
 
 function asStaged(value: unknown): StagedSummary[] {
   return Array.isArray(value)
@@ -134,8 +127,17 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
     try {
       const value = await invoke<unknown>("read_constellation_node", { key });
       if (!alive || token !== nodeToken) return;
-      detail = asNodeDetail(value);
-      detailState = detail ? "idle" : "gone";
+      const parsed = asNodeDetail(value, key);
+      if (parsed === "gone") {
+        detail = null;
+        detailState = "gone";
+      } else if (parsed === null) {
+        detail = null;
+        detailState = "error";
+      } else {
+        detail = parsed;
+        detailState = "idle";
+      }
     } catch {
       if (!alive || token !== nodeToken) return;
       detailState = "error";

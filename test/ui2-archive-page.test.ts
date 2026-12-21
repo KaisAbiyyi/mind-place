@@ -824,6 +824,15 @@ test("saved copies are switched inside Info; a failed switch changes nothing", a
   assert.equal(aside.hidden, true, "clicking outside closes chat Info");
   assert.equal(r.doc.activeElement, infoBtn, "focus returns to the Info button");
 
+  // Clicking another interactive control closes Info without stealing focus back to Info.
+  infoBtn.click();
+  assert.equal(aside.hidden, false);
+  const copyBtn = r.button("Copy")!;
+  copyBtn.focus();
+  copyBtn.click();
+  assert.equal(aside.hidden, true, "clicking another button closes chat Info");
+  assert.notEqual(r.doc.activeElement, infoBtn, "focus is not stolen back to the Info button");
+
   infoBtn.click();
   assert.equal(aside.hidden, false, "Info re-opens cleanly");
   infoBtn.click();

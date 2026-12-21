@@ -5,7 +5,7 @@ import { JSDOM } from "jsdom";
 import type { Invoke } from "../src/reader.js";
 import { createI18nController } from "../src/ui2/i18n/index.js";
 import { createHomePage } from "../src/ui2/home/page.js";
-import { asRecentChats, providerKey } from "../src/ui2/home/types.js";
+import { asMemories, asRecentChats, providerKey } from "../src/ui2/home/types.js";
 import { chatRows, clip, fileName, fileRows, mapRows, memoryRows } from "../src/ui2/search/types.js";
 import { fenceUi2EpochInvoke, mountUi2Shell } from "../src/ui2/shell/shell.js";
 import { createUi2Pages } from "../src/ui2/shell/pages.js";
@@ -427,4 +427,24 @@ test("Search: Indonesian copy, and Home is mounted at /home by the shell", async
   doc.querySelector<HTMLButtonElement>('[data-ui2-control="quick-connect"]')!.click();
   assert.equal(shell.getRoute().path, "/connections", "Home's shortcuts use the shell's navigate");
   shell.destroy();
+});
+
+test("Home asMemories keeps active memories ahead of newer superseded ones, and Search caps memory queries at 128 chars", async () => {
+  const parsed = asMemories(CURATED_LIST([
+    { ...CURATED(1, "Older active", 1_700_000_000_000), status: "active" },
+    { ...CURATED(2, "Newer superseded", 1_790_000_000_000), status: "superseded" },
+    { ...CURATED(3, "Newest active", 1_750_000_000_000), status: "active" },
+  ]));
+  assert.deepEqual(parsed?.items.map((item) => item.statement), ["Newest active", "Older active", "Newer superseded"]);
+
+  const r = searchRig();
+  r.ctrlK();
+  const longQuery = "a".repeat(200);
+  r.type(longQuery);
+  await r.settle();
+  const memCall = r.calls.find((c) => c.command === "list_curated_memories");
+  const mapCall = r.calls.find((c) => c.command === "read_constellation");
+  assert.equal((memCall?.args.query as string | undefined)?.length, 128);
+  assert.equal((mapCall?.args.find as string | undefined)?.length, 64);
+  r.shell.destroy();
 });

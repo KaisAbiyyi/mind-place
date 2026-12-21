@@ -128,6 +128,7 @@ interface RigOptions {
   failList?: boolean;
   chats?: unknown;
   gone?: boolean;
+  nodeDetail?: unknown;
   withHooks?: boolean;
   locale?: "en" | "id";
   invokeWrap?: (invoke: Invoke) => Invoke;
@@ -155,6 +156,7 @@ function rig(options: RigOptions = {}) {
       }
       case "read_constellation_node":
         if (options.gone) return null as T;
+        if (options.nodeDetail !== undefined) return options.nodeDetail as T;
         return detailOf(String(args.key)) as T;
       case "resolve_curated_node_chats":
         if (options.chats instanceof Error) throw options.chats;
@@ -226,18 +228,18 @@ test("Find narrows the list through the curated store, and says so plainly when 
   r.page.destroy();
 });
 
-test("empty and failed lists are honest; the empty state offers the Archive only when the shell can navigate", async () => {
+test("empty and failed lists are honest; the empty state offers Connections only when the shell can navigate", async () => {
   const emptyList: CuratedMemoryList = { topics: [], topics_truncated: false, items: [], total: 0, truncated: false, store_empty: true };
   const empty = rig({ list: emptyList });
   await empty.settle();
   assert.match(empty.page.element.textContent ?? "", /No memories yet/);
-  empty.button("Go to Archive")!.click();
-  assert.deepEqual(empty.navigated, ["/archive"]);
+  empty.button("Go to Connections")!.click();
+  assert.deepEqual(empty.navigated, ["/connections"]);
   empty.page.destroy();
 
   const noHooks = rig({ list: emptyList, withHooks: false });
   await noHooks.settle();
-  assert.equal(noHooks.button("Go to Archive"), undefined);
+  assert.equal(noHooks.button("Go to Connections"), undefined);
   noHooks.page.destroy();
 
   const failed = rig({ failList: true });
@@ -423,4 +425,28 @@ test("Memory speaks Indonesian and the shell mounts it at /memory", async () => 
   assert.match(doc.body.textContent ?? "", /No memories yet/);
   assert.deepEqual(seen, ["list_curated_memories"]);
   shell.destroy();
+});
+
+test("malformed node detail fails honestly in Memory detail and skips non-scalar attrs", async () => {
+  const malformed = rig({ nodeDetail: { key: KEY_A, title: "Partial only" } });
+  await malformed.settle();
+  malformed.rows()[0]!.click();
+  await malformed.settle();
+  assert.match(malformed.page.element.textContent ?? "", /Could not load this view/);
+  malformed.page.destroy();
+
+  const withBadAttrs = rig({
+    nodeDetail: {
+      ...detailOf(KEY_A)!,
+      attrs: { language: "Rust", nested: { bad: true }, tags: ["x"] },
+    },
+  });
+  await withBadAttrs.settle();
+  withBadAttrs.rows()[0]!.click();
+  await withBadAttrs.settle();
+  const text = withBadAttrs.visibleText();
+  assert.match(text, /Language.*Rust/s);
+  assert.doesNotMatch(text, /\[object Object\]/);
+  assert.doesNotMatch(text, /Nested|Tags/);
+  withBadAttrs.page.destroy();
 });

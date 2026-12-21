@@ -603,6 +603,7 @@ export function captureClaudeConversation(options = {}) {
     const settleAtTop = async reached => {
       const from = performance.now();
       while (!state.stop && !timeUp()) {
+        checkPage();
         const waited = performance.now() - from;
         if (!historyLoading() && waited >= topPatienceMs && (waited >= topPatienceMs * 10 || !looksLoading())) break;
         await sleep(Math.min(pollMs, Math.max(1, duration - (performance.now() - started))));
