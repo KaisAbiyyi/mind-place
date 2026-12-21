@@ -41,9 +41,20 @@ fn browser_adapter_fixture_preserves_v1_identity_dedup_and_immutable_revisions()
     assert_eq!(first["completeness"], "partial");
     // Historical V1 digest framing and normalized field order must not drift.
     let id = "ef9e5c9d3760f7fb4396e7fca0d86df9bdbd057e7dbb91d6e55d592b512d6aae";
-    let snapshot = "7a8983e284ddb1baf9763a9db50a8d192fc757461026642c16dd5856b5c0439a";
+    let snapshot = "672efbe0dd6a4ad2d6f692f4a177c79e6bebff5b8d2b478ebb64d31f3fc376ed";
     assert_eq!(first["id"], id);
     assert_eq!(first["snapshot_id"], snapshot);
+    // Verify the pre-WP09.7 single-newline text still hashes to the exact historical V1 snapshot digest.
+    let mut legacy_text = original.clone();
+    legacy_text.messages[1].text = legacy_text.messages[1]
+        .text
+        .replace("\n\n[Image: diagram]", "\n[Image: diagram]");
+    let legacy_dir = tempdir().unwrap();
+    let legacy = submit(&legacy_text, legacy_dir.path());
+    assert_eq!(
+        legacy["snapshot_id"],
+        "7a8983e284ddb1baf9763a9db50a8d192fc757461026642c16dd5856b5c0439a"
+    );
     let raw_path = dir
         .path()
         .join("conversations")

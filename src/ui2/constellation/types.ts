@@ -27,6 +27,13 @@ export type CuratedRel =
 
 export type CuratedStatus = "active" | "superseded" | "retired";
 export type Assertion = "user" | "model" | "import" | "deterministic";
+export type CuratedAttrValue = string | number | boolean;
+
+export interface NodeEvidenceSummary {
+  source_count: number;
+  passage_count: number;
+  quotes: string[];
+}
 
 export interface GraphTopic {
   slug: string;
@@ -71,6 +78,28 @@ export interface NodeRelation {
   rel: CuratedRel;
   outgoing: boolean;
   other: NodeLink;
+  evidence?: NodeEvidenceSummary;
+}
+
+export interface CuratedMemoryItem {
+  key: string;
+  topic_slug: string;
+  topic_name: string;
+  kind: CuratedKind;
+  title: string;
+  summary: string;
+  status: CuratedStatus;
+  confidence?: number | null;
+  updated_at_ms: number;
+}
+
+export interface CuratedMemoryList {
+  topics: GraphTopic[];
+  topics_truncated: boolean;
+  items: CuratedMemoryItem[];
+  total: number;
+  truncated: boolean;
+  store_empty: boolean;
 }
 
 export interface NodeRevision {
@@ -90,15 +119,17 @@ export interface NodeDetail {
   title: string;
   summary: string;
   body: string | null;
+  attrs?: Record<string, CuratedAttrValue>;
   aliases: string[];
   status: CuratedStatus;
+  confidence?: number | null;
   asserted_by: Assertion;
   supersedes: NodeLink | null;
   superseded_by: NodeLink | null;
   relations: NodeRelation[];
   relations_truncated: boolean;
   revisions: NodeRevision[];
-  evidence: { source_count: number; passage_count: number; quotes: string[] };
+  evidence: NodeEvidenceSummary;
   updated_at_ms: number;
   current_rev: number;
   model_id: string | null;
@@ -204,6 +235,55 @@ export function asGraph(value: unknown): ConstellationGraph | null {
     topics_truncated: candidate.topics_truncated === true,
     nodes,
     edges,
+    truncated: candidate.truncated === true,
+    store_empty: candidate.store_empty,
+  };
+}
+
+export function asNodeDetail(value: unknown, expectedKey?: string): NodeDetail | null | "gone" {
+  if (value === null) return "gone";
+  const candidate = value as Partial<NodeDetail> | undefined;
+  if (
+    !candidate ||
+    typeof candidate.key !== "string" ||
+    typeof candidate.title !== "string" ||
+    (expectedKey !== undefined && candidate.key !== expectedKey)
+  ) {
+    return null;
+  }
+  return candidate as NodeDetail;
+}
+
+export function asCuratedMemoryList(value: unknown): CuratedMemoryList | null {
+  const candidate = value as Partial<CuratedMemoryList> | null | undefined;
+  if (
+    !candidate ||
+    !Array.isArray(candidate.items) ||
+    !Array.isArray(candidate.topics) ||
+    typeof candidate.store_empty !== "boolean" ||
+    typeof candidate.total !== "number" ||
+    !Number.isFinite(candidate.total)
+  ) {
+    return null;
+  }
+  const items = candidate.items.filter(
+    (item): item is CuratedMemoryItem =>
+      !!item &&
+      typeof item.key === "string" &&
+      typeof item.title === "string" &&
+      typeof item.summary === "string" &&
+      typeof item.topic_slug === "string" &&
+      typeof item.topic_name === "string" &&
+      typeof item.updated_at_ms === "number" &&
+      Number.isFinite(item.updated_at_ms) &&
+      isKind(item.kind) &&
+      isStatus(item.status),
+  );
+  return {
+    topics: candidate.topics.filter((t) => !!t && typeof t.slug === "string" && typeof t.name === "string"),
+    topics_truncated: candidate.topics_truncated === true,
+    items,
+    total: Math.max(0, Math.floor(candidate.total)),
     truncated: candidate.truncated === true,
     store_empty: candidate.store_empty,
   };

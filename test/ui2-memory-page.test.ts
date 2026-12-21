@@ -3,55 +3,124 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import type { Invoke } from "../src/reader.js";
+import type { CuratedMemoryList, NodeDetail } from "../src/ui2/constellation/types.js";
 import { createI18nController } from "../src/ui2/i18n/index.js";
 import { createMemoryPage, type MemoryPageDetail } from "../src/ui2/memory/page.js";
 import { fenceUi2EpochInvoke, mountUi2Shell } from "../src/ui2/shell/shell.js";
 import { createUi2Pages } from "../src/ui2/shell/pages.js";
 
-const SRC = (n: number) => `src:v1:${n.toString(16).padStart(64, "0")}`;
 const ARCHIVE_ID = `archive:v1:${"d".repeat(64)}`;
-const CLAIM_A = "claim:host-rust";
-const CLAIM_B = "claim:eeg-order";
-const CLAIM_C = "claim:hidden-related";
+const KEY_A = "mind-place/decision/host-rust";
+const KEY_B = "research/fact/eeg-order";
+const KEY_C = "mind-place/decision/host-go";
 
-function claim(id: string, statement: string, over: Record<string, unknown> = {}) {
-  return {
-    id, statement, asserted_by: "model", epistemic_origin: "summarized", scope_id: null,
-    revision: 2, status: "active", recorded_at_ms: Date.UTC(2026, 10, 9, 10), evidence: [{ source_ref: SRC(1), evidence_kind: "support" }],
-    ...over,
-  };
-}
+const LIST: CuratedMemoryList = {
+  topics: [
+    { slug: "mind-place", name: "Mind Place", is_project: true, node_count: 2 },
+    { slug: "research", name: "EEG Study", is_project: false, node_count: 1 },
+  ],
+  topics_truncated: false,
+  items: [
+    {
+      key: KEY_A,
+      topic_slug: "mind-place",
+      topic_name: "Mind Place",
+      kind: "decision",
+      title: "Keep the capture host in Rust",
+      summary: "Memory safety and low overhead.",
+      status: "active",
+      confidence: 0.9,
+      updated_at_ms: Date.UTC(2026, 10, 9, 10),
+    },
+    {
+      key: KEY_B,
+      topic_slug: "research",
+      topic_name: "EEG Study",
+      kind: "fact",
+      title: "EEG cleaning order",
+      summary: "Bad channels, filter, re-reference, then ICA.",
+      status: "superseded",
+      confidence: 0.6,
+      updated_at_ms: Date.UTC(2026, 10, 8, 10),
+    },
+  ],
+  total: 2,
+  truncated: false,
+  store_empty: false,
+};
 
-function ranked(id: string, statement: string, disposition = "current_candidate", over: Record<string, unknown> = {}) {
-  return { claim: claim(id, statement, over), score: 10, disposition, related_claim_ids: [] };
-}
-
-const LIST = [
-  ranked(CLAIM_A, "Keep the capture host in Rust for memory safety."),
-  ranked(CLAIM_B, "Clean EEG data: bad channels, filter, re-reference, then ICA.", "contested"),
-];
-
-function detailOf(id: string) {
-  if (id === CLAIM_A) {
+function detailOf(key: string): NodeDetail | null {
+  if (key === KEY_A) {
     return {
-      ranked: LIST[0],
-      history: [
-        { revision: 1, recorded_at_ms: Date.UTC(2026, 9, 1, 10), event_type: "created", status: "uncertain", reason: null, superseded_by: null, evidence: [{ source_ref: SRC(1), evidence_kind: "support" }] },
-        { revision: 2, recorded_at_ms: Date.UTC(2026, 10, 9, 10), event_type: "transition", status: "active", reason: "Confirmed in a later chat", superseded_by: null, evidence: [] },
-      ],
+      key: KEY_A,
+      topic_slug: "mind-place",
+      topic_name: "Mind Place",
+      kind: "decision",
+      title: "Keep the capture host in Rust",
+      summary: "Memory safety and low overhead.",
+      body: "Avoids GC pauses during native messaging.",
+      attrs: { language: "Rust", local_only: true },
+      aliases: ["Rust host"],
+      status: "active",
+      confidence: 0.9,
+      asserted_by: "model",
+      supersedes: { key: KEY_C, title: "Go capture host", status: "superseded" },
+      superseded_by: null,
       relations: [
-        { other_claim_id: CLAIM_B, direction: "outgoing", relation: "supports", source_ref: SRC(2), reason: "r", recorded_at_ms: 1, resolved_at_ms: null },
-        { other_claim_id: CLAIM_C, direction: "incoming", relation: "contradicts", source_ref: SRC(3), reason: "r", recorded_at_ms: 1, resolved_at_ms: null },
+        {
+          rel: "supports",
+          outgoing: true,
+          other: { key: KEY_B, title: "EEG cleaning order", status: "superseded" },
+          evidence: { source_count: 1, passage_count: 1, quotes: ["Rust keeps capture responsive during long runs"] },
+        },
+        {
+          rel: "contradicts",
+          outgoing: false,
+          other: { key: KEY_C, title: "Go capture host", status: "superseded" },
+          evidence: { source_count: 0, passage_count: 0, quotes: [] },
+        },
       ],
+      relations_truncated: false,
+      revisions: [
+        { rev: 2, op: "patch", summary: "Confirmed in a later chat.", recorded_at_ms: Date.UTC(2026, 10, 9, 10), asserted_by: "model", is_current: true },
+        { rev: 1, op: "upsert", summary: "Initial note.", recorded_at_ms: Date.UTC(2026, 9, 1, 10), asserted_by: "model", is_current: false },
+      ],
+      evidence: { source_count: 1, passage_count: 2, quotes: ["we should keep the capture host in Rust"] },
+      updated_at_ms: Date.UTC(2026, 10, 9, 10),
+      current_rev: 2,
+      model_id: "claude-haiku-5.5",
     };
   }
-  if (id === CLAIM_B) return { ranked: LIST[1], history: [], relations: [] };
-  if (id === CLAIM_C) return { ranked: ranked(CLAIM_C, "Go would be simpler to build.", "superseded"), history: [], relations: [] };
+  if (key === KEY_B) {
+    return {
+      key: KEY_B,
+      topic_slug: "research",
+      topic_name: "EEG Study",
+      kind: "fact",
+      title: "EEG cleaning order",
+      summary: "Bad channels, filter, re-reference, then ICA.",
+      body: null,
+      attrs: {},
+      aliases: [],
+      status: "superseded",
+      confidence: 0.6,
+      asserted_by: "model",
+      supersedes: null,
+      superseded_by: null,
+      relations: [],
+      relations_truncated: false,
+      revisions: [{ rev: 1, op: "upsert", summary: "Initial.", recorded_at_ms: Date.UTC(2026, 10, 8, 10), asserted_by: "model", is_current: true }],
+      evidence: { source_count: 1, passage_count: 1, quotes: [] },
+      updated_at_ms: Date.UTC(2026, 10, 8, 10),
+      current_rev: 1,
+      model_id: "claude-haiku-5.5",
+    };
+  }
   return null;
 }
 
 const CHATS = [
-  { id: ARCHIVE_ID, provider: "chatgpt", title: "Capture host: Rust or Go?", captured_at: "2026-11-09T10:00:00Z", message_count: 12, evidence_kind: "support" },
+  { id: ARCHIVE_ID, provider: "chatgpt", title: "Capture host: Rust or Go?", captured_at: "2026-11-09T10:00:00Z", message_count: 12, evidence_kind: "cited" },
 ];
 
 interface RigOptions {
@@ -72,16 +141,22 @@ function rig(options: RigOptions = {}) {
   const raw: Invoke = async <T>(command: string, args: Record<string, unknown> = {}) => {
     calls.push({ command, args });
     switch (command) {
-      case "list_memory_inspection": {
+      case "list_curated_memories": {
         if (options.failList) throw new Error("MP_X");
+        if (options.list !== undefined) return options.list as T;
         const q = String(args.query ?? "").toLowerCase();
-        const list = (options.list ?? LIST) as typeof LIST;
-        return (Array.isArray(list) ? list.filter((r) => r.claim.statement.toLowerCase().includes(q)) : list) as T;
+        const topic = typeof args.topic === "string" ? args.topic : null;
+        const filtered = LIST.items.filter(
+          (item) =>
+            (!topic || item.topic_slug === topic) &&
+            (!q || item.title.toLowerCase().includes(q) || item.summary.toLowerCase().includes(q) || item.topic_name.toLowerCase().includes(q)),
+        );
+        return { ...LIST, items: filtered, total: filtered.length } as T;
       }
-      case "get_memory_inspection":
+      case "read_constellation_node":
         if (options.gone) return null as T;
-        return detailOf(String(args.claimId)) as T;
-      case "resolve_memory_evidence_chats":
+        return detailOf(String(args.key)) as T;
+      case "resolve_curated_node_chats":
         if (options.chats instanceof Error) throw options.chats;
         return (options.chats ?? CHATS) as T;
       default:
@@ -105,7 +180,6 @@ function rig(options: RigOptions = {}) {
   };
   const rows = () => [...page.element.querySelectorAll<HTMLButtonElement>("button.ui2-mem-row")];
   const button = (label: string) => [...page.element.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label);
-  /** Text a person sees by default: collapsed disclosures and Technical details are excluded. */
   const visibleText = () => {
     const clone = page.element.cloneNode(true) as HTMLElement;
     clone.querySelectorAll("details:not([open]) > :not(summary), [data-ui2-technical-details]").forEach((n) => n.remove());
@@ -114,23 +188,28 @@ function rig(options: RigOptions = {}) {
   return { dom, doc, page, calls, i18n, settle, rows, button, visibleText, details, navigated };
 }
 
-const RAW_ID = /src:v1:|archive:v1:|claim:|[0-9a-f]{32,}|summarized|current_candidate|contested/;
+const RAW_ID = /src:v1:|archive:v1:|mind-place\/decision|research\/fact|[0-9a-f]{32,}|claude-haiku/;
 
-test("lists visible memories in plain words, with a tag only when a memory is not current, and no identifiers", async () => {
+test("lists curated memories in plain words, with topic chips and no raw identifiers", async () => {
   const r = rig();
   await r.settle();
   assert.match(r.page.element.textContent ?? "", /What Mind Place has learned from your chats, in plain words/);
   assert.equal(r.rows().length, 2);
-  assert.match(r.rows()[0]!.textContent ?? "", /Keep the capture host in Rust.*Updated /s);
-  assert.equal(r.rows()[0]!.querySelector(".ui2-tag"), null, "a current memory carries no tag");
-  assert.match(r.rows()[1]!.querySelector(".ui2-tag")!.textContent ?? "", /Needs review/);
+  assert.match(r.rows()[0]!.textContent ?? "", /Keep the capture host in Rust.*Decision · Mind Place · Memory safety/s);
+  assert.equal(r.rows()[0]!.querySelector(".ui2-tag"), null, "an active memory carries no status tag");
+  assert.match(r.rows()[1]!.querySelector(".ui2-tag")!.textContent ?? "", /Replaced/);
   assert.match(r.page.element.textContent ?? "", /2 memories/);
   assert.doesNotMatch(r.doc.body.innerHTML, RAW_ID);
-  assert.deepEqual(r.calls[0], { command: "list_memory_inspection", args: { query: "" } });
+  assert.deepEqual(r.calls[0], { command: "list_curated_memories", args: { topic: null, query: null } });
+
+  r.page.element.querySelector<HTMLButtonElement>('[data-ui2-chip="research"]')!.click();
+  await r.settle();
+  assert.deepEqual(r.calls.at(-1), { command: "list_curated_memories", args: { topic: "research", query: null } });
+  assert.equal(r.rows().length, 1);
   r.page.destroy();
 });
 
-test("Find narrows the list through the backend, and says so plainly when nothing matches", async () => {
+test("Find narrows the list through the curated store, and says so plainly when nothing matches", async () => {
   const r = rig();
   await r.settle();
   const input = r.page.element.querySelector<HTMLInputElement>('[data-ui2-control="memory-find"]')!;
@@ -138,7 +217,7 @@ test("Find narrows the list through the backend, and says so plainly when nothin
   input.value = "eeg";
   input.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
   await r.settle();
-  assert.deepEqual(r.calls.at(-1), { command: "list_memory_inspection", args: { query: "eeg" } });
+  assert.deepEqual(r.calls.at(-1), { command: "list_curated_memories", args: { topic: null, query: "eeg" } });
   assert.equal(r.rows().length, 1);
   input.value = "nothing like this";
   input.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
@@ -148,14 +227,15 @@ test("Find narrows the list through the backend, and says so plainly when nothin
 });
 
 test("empty and failed lists are honest; the empty state offers the Archive only when the shell can navigate", async () => {
-  const empty = rig({ list: [] });
+  const emptyList: CuratedMemoryList = { topics: [], topics_truncated: false, items: [], total: 0, truncated: false, store_empty: true };
+  const empty = rig({ list: emptyList });
   await empty.settle();
   assert.match(empty.page.element.textContent ?? "", /No memories yet/);
   empty.button("Go to Archive")!.click();
   assert.deepEqual(empty.navigated, ["/archive"]);
   empty.page.destroy();
 
-  const noHooks = rig({ list: [], withHooks: false });
+  const noHooks = rig({ list: emptyList, withHooks: false });
   await noHooks.settle();
   assert.equal(noHooks.button("Go to Archive"), undefined);
   noHooks.page.destroy();
@@ -172,7 +252,7 @@ test("empty and failed lists are honest; the empty state offers the Archive only
   malformed.page.destroy();
 });
 
-test("a memory opens in full: chats behind it, related memories, who wrote it, and no identifier in the default view", async () => {
+test("a memory opens in full from the same curated node: chats behind it, details, link evidence, and no raw identifiers in default view", async () => {
   const r = rig();
   await r.settle();
   r.rows()[0]!.click();
@@ -180,55 +260,32 @@ test("a memory opens in full: chats behind it, related memories, who wrote it, a
   const detail = r.page.element.querySelector<HTMLElement>(".ui2-mem-detail")!;
   assert.ok(detail);
   const title = detail.querySelector<HTMLElement>('[data-ui2-control="memory-title"]')!;
-  assert.equal(title.textContent, "Keep the capture host in Rust for memory safety.");
+  assert.equal(title.textContent, "Keep the capture host in Rust");
   assert.equal(r.doc.activeElement, title, "focus moves to the memory");
   const text = r.visibleText();
-  assert.match(text, /Current/);
-  assert.match(text, /Based on your saved chats/);
-  // Chats behind this (G2).
-  assert.deepEqual(r.calls.find((c) => c.command === "resolve_memory_evidence_chats")!.args, { claimId: CLAIM_A });
+  assert.match(text, /Decision/);
+  assert.match(text, /High confidence/);
+  assert.match(text, /Memory safety and low overhead\./);
+  assert.match(text, /Also known as: Rust host/);
+  assert.match(text, /Details/);
+  assert.match(text, /Language.*Rust/s);
+  assert.match(text, /Local only.*Yes/s);
+  assert.deepEqual(r.calls.find((c) => c.command === "resolve_curated_node_chats")!.args, { nodeKey: KEY_A });
   const chats = detail.querySelector<HTMLElement>('[data-ui2-evidence="chats"]')!;
   assert.match(chats.textContent ?? "", /Chats behind this.*1 chat.*Capture host: Rust or Go\?.*ChatGPT · saved .*12 messages/s);
-  // Related: B is on the list; C is fetched once.
   const related = detail.querySelector<HTMLElement>('[data-ui2-section="related"]')!;
-  assert.match(related.textContent ?? "", /Clean EEG data.*Supports/s);
-  assert.match(related.textContent ?? "", /Go would be simpler to build\..*Disputed by/s);
-  assert.equal(r.calls.filter((c) => c.command === "get_memory_inspection" && c.args.claimId === CLAIM_C).length, 1);
-  assert.equal(r.calls.filter((c) => c.command === "get_memory_inspection" && c.args.claimId === CLAIM_B).length, 0, "known statements need no call");
-  assert.match(text, /Written by.*Summarised by AI from the chats above/s);
+  assert.match(related.textContent ?? "", /EEG cleaning order.*Outgoing · Supports/s);
+  assert.match(related.textContent ?? "", /Rust keeps capture responsive during long runs/);
+  assert.match(related.textContent ?? "", /Go capture host.*Incoming · Disagrees with/s);
+  assert.match(related.textContent ?? "", /No supporting evidence was recorded for this link\./);
+  assert.match(text, /we should keep the capture host in Rust/);
   assert.equal(r.button("Suggest a correction (coming later)")!.disabled, true);
-  // History is collapsed, IDs live only in Technical details.
-  const advanced = detail.querySelector<HTMLDetailsElement>('[data-ui2-control="memory-advanced"]')!;
-  assert.equal(advanced.open, false);
   const tech = detail.querySelector<HTMLDetailsElement>("[data-ui2-technical-details]")!;
   assert.equal(tech.open, false);
-  assert.match(tech.textContent ?? "", /claim:host-rust/);
+  assert.match(tech.textContent ?? "", /mind-place\/decision\/host-rust/);
   assert.doesNotMatch(text, RAW_ID);
   assert.doesNotMatch(r.doc.body.innerHTML.replace(tech.outerHTML, ""), RAW_ID);
-  // Breadcrumb hook (when the shell offers it) gets the statement.
-  assert.equal(r.details.at(-1)?.title, "Keep the capture host in Rust for memory safety.");
-  r.page.destroy();
-});
-
-test("history and as-of state sit inside the collapsed Advanced section", async () => {
-  const r = rig();
-  await r.settle();
-  r.rows()[0]!.click();
-  await r.settle();
-  const advanced = () => r.page.element.querySelector<HTMLDetailsElement>('[data-ui2-control="memory-advanced"]')!;
-  assert.match(advanced().textContent ?? "", /History.*Marked current.*Remembered as uncertain/s, "newest first");
-  assert.match(advanced().textContent ?? "", /Choose a point in the history/);
-  const oldest = advanced().querySelector<HTMLButtonElement>('[data-ui2-revision="1"]')!;
-  oldest.click();
-  await r.settle();
-  assert.equal(advanced().open, true);
-  const asOf = r.page.element.querySelector<HTMLElement>('[data-ui2-control="memory-as-of"]')!;
-  assert.match(asOf.textContent ?? "", /As of .*At that point this memory was uncertain\./s);
-  assert.match(asOf.textContent ?? "", /not the words as they were then/);
-  assert.equal(advanced().querySelector('[data-ui2-revision="1"]')!.getAttribute("aria-pressed"), "true");
-  advanced().querySelector<HTMLButtonElement>('[data-ui2-revision="2"]')!.click();
-  await r.settle();
-  assert.match(r.page.element.querySelector('[data-ui2-control="memory-as-of"]')!.textContent ?? "", /Reason given: Confirmed in a later chat/);
+  assert.equal(r.details.at(-1)?.title, "Keep the capture host in Rust");
   r.page.destroy();
 });
 
@@ -252,10 +309,10 @@ test("a related memory opens in place; Back returns to the list with focus on th
   r.rows()[0]!.click();
   await r.settle();
   const related = r.page.element.querySelector<HTMLElement>('[data-ui2-section="related"]')!;
-  [...related.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Clean EEG data"))!.click();
+  [...related.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("EEG cleaning order"))!.click();
   await r.settle();
-  assert.equal(r.page.element.querySelector('[data-ui2-control="memory-title"]')!.textContent, "Clean EEG data: bad channels, filter, re-reference, then ICA.");
-  assert.match(r.visibleText(), /Needs review.*Something in your chats disagrees/s);
+  assert.equal(r.page.element.querySelector('[data-ui2-control="memory-title"]')!.textContent, "EEG cleaning order");
+  assert.match(r.visibleText(), /Replaced/);
   r.button("Back to Memory")!.click();
   await r.settle();
   assert.equal(r.page.element.querySelector(".ui2-mem-detail"), null);
@@ -275,14 +332,14 @@ test("a forgotten memory says so; a mismatched answer is refused", async () => {
 
   const mismatch = rig({
     invokeWrap: (invoke) => async <T>(command: string, args?: Record<string, unknown>) =>
-      command === "get_memory_inspection" ? detailOf(CLAIM_B) as T : invoke<T>(command, args),
+      command === "read_constellation_node" ? detailOf(KEY_B) as T : invoke<T>(command, args),
   });
   await mismatch.settle();
   mismatch.rows()[0]!.click();
   await mismatch.settle();
   const shown = mismatch.page.element.querySelector<HTMLElement>(".ui2-mem-detail")!;
   assert.match(shown.textContent ?? "", /Could not load this view/);
-  assert.doesNotMatch(shown.textContent ?? "", /Clean EEG data: bad channels/, "another memory is never shown in its place");
+  assert.doesNotMatch(shown.textContent ?? "", /EEG cleaning order/, "another memory is never shown in its place");
   mismatch.page.destroy();
 });
 
@@ -291,7 +348,7 @@ test("every call goes through the injected, epoch-fenced invoke; a lock stops la
   const r = rig({ invokeWrap: (invoke) => fenceUi2EpochInvoke(invoke, () => current) });
   await r.settle();
   assert.equal(r.rows().length, 2);
-  current = false; // the owner locks
+  current = false;
   const before = r.calls.length;
   r.rows()[0]!.click();
   await r.settle();
@@ -309,7 +366,7 @@ test("destroy() clears the page, cancels a pending search and ignores late answe
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const r = rig({
     invokeWrap: (invoke) => async <T>(command: string, args?: Record<string, unknown>) => {
-      if (command === "get_memory_inspection") await gate;
+      if (command === "read_constellation_node") await gate;
       return invoke<T>(command, args);
     },
   });
@@ -322,7 +379,7 @@ test("destroy() clears the page, cancels a pending search and ignores late answe
   assert.equal(r.page.element.childElementCount, 0);
   assert.equal(r.page.element.isConnected, false);
   assert.equal(listHidden, true, "the list is hidden while a memory is open");
-  // A pending debounced search never fires after destroy.
+
   const s = rig({ invokeWrap: (invoke) => invoke });
   await s.settle();
   const find = s.page.element.querySelector<HTMLInputElement>('[data-ui2-control="memory-find"]')!;
@@ -332,8 +389,7 @@ test("destroy() clears the page, cancels a pending search and ignores late answe
   s.page.destroy();
   await s.settle();
   assert.equal(s.calls.length, calls, "no search after destroy");
-  assert.equal(s.i18n.getLocale(), "en");
-  s.i18n.setLocale("id"); // no listener left to repaint a destroyed page
+  s.i18n.setLocale("id");
   assert.equal(s.page.element.childElementCount, 0);
 });
 
@@ -341,13 +397,15 @@ test("Memory speaks Indonesian and the shell mounts it at /memory", async () => 
   const r = rig({ locale: "id" });
   await r.settle();
   assert.match(r.page.element.textContent ?? "", /Yang dipelajari Mind Place dari chatmu/);
-  assert.match(r.rows()[1]!.textContent ?? "", /Perlu ditinjau/);
+  assert.match(r.rows()[1]!.textContent ?? "", /Sudah diganti/);
   r.rows()[0]!.click();
   await r.settle();
   const text = r.visibleText();
+  assert.match(text, /Keyakinan tinggi/);
   assert.match(text, /Chat di baliknya.*1 obrolan/s);
-  assert.match(text, /Ditulis oleh/);
-  assert.match(text, /Lanjutan/);
+  assert.match(text, /Juga dikenal sebagai: Rust host/);
+  assert.match(text, /Keluar · Mendukung/);
+  assert.match(text, /Tidak ada bukti yang dicatat untuk tautan ini\./);
   r.page.destroy();
 
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { pretendToBeVisual: true });
@@ -356,10 +414,13 @@ test("Memory speaks Indonesian and the shell mounts it at /memory", async () => 
   dom.window.location.hash = "#ui2=" + encodeURIComponent("/memory");
   const i18n = createI18nController({ initialLocale: "en", storage: { getItem: () => null, setItem: () => {} } });
   const seen: string[] = [];
-  const invoke: Invoke = async <T>(command: string) => { seen.push(command); return [] as T; };
+  const invoke: Invoke = async <T>(command: string) => {
+    seen.push(command);
+    return { topics: [], topics_truncated: false, items: [], total: 0, truncated: false, store_empty: true } as T;
+  };
   const shell = mountUi2Shell(doc.getElementById("root")!, { onLock: () => {}, i18n, pages: createUi2Pages({ invoke }) });
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.match(doc.body.textContent ?? "", /No memories yet/);
-  assert.deepEqual(seen, ["list_memory_inspection"]);
+  assert.deepEqual(seen, ["list_curated_memories"]);
   shell.destroy();
 });

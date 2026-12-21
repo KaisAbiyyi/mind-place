@@ -21,6 +21,7 @@ export function renderMessageContent(document: Document, message: Pick<Message, 
 
   if (message.format === "plain") {
     const paragraph = document.createElement("p");
+    paragraph.className = "message-plain";
     paragraph.textContent = message.text;
     content.append(paragraph);
     return content;

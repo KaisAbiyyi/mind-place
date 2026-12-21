@@ -12,10 +12,24 @@ import { createUi2Pages } from "../src/ui2/shell/pages.js";
 
 // Synthetic only: no real archive content or folder appears in this file.
 const HEX = (n: number) => n.toString(16).padStart(64, "0");
-const CLAIM = (n: number, statement: string, at: number) => ({
-  claim: { id: `claim:${HEX(n)}`, statement, asserted_by: "model", epistemic_origin: "x", revision: 3, status: "active", recorded_at_ms: at, evidence: [{ source_ref: `src:v1:${HEX(n)}`, evidence_kind: "message" }] },
-  disposition: "current",
-  related_claim_ids: [],
+const CURATED = (n: number, title: string, at: number, topic = "Mind Place", summary = "") => ({
+  key: `mind-place/decision/n-${HEX(n)}`,
+  topic_slug: "mind-place",
+  topic_name: topic,
+  kind: "decision",
+  title,
+  summary,
+  status: "active",
+  confidence: 0.912,
+  updated_at_ms: at,
+});
+const CURATED_LIST = (items: Array<ReturnType<typeof CURATED>>, total = items.length) => ({
+  topics: [],
+  topics_truncated: false,
+  items,
+  total,
+  truncated: false,
+  store_empty: items.length === 0,
 });
 const CHAT = (n: number, title: string, provider: string, captured_at: string, completeness = "complete") => ({
   id: `archive:${HEX(n)}`, conversation_id: `conv-${HEX(n)}`, provider, title, source_url: `https://example.invalid/c/${HEX(n)}`,
@@ -46,14 +60,14 @@ function homeInvoke(options: HomeOptions, calls: string[]): Invoke {
     switch (command) {
       case "get_archive_index_stats":
         return { sources: options.empty ? 0 : 128, revisions: 9999, chunks: 88888, generation: 31, inserted_revisions: 0 } as T;
-      case "list_memory_inspection":
-        return (options.empty ? [] : [
-          CLAIM(1, "Mind Place stays local-first", 1_700_000_000_000),
-          CLAIM(2, "Use Rust for the capture host", 1_760_000_000_000),
-          CLAIM(3, "Thesis deadline is in March", 1_750_000_000_000),
-          CLAIM(4, "Prefer calm monochrome palettes", 1_740_000_000_000),
-          CLAIM(5, "Old note", 1_600_000_000_000),
-        ]) as T;
+      case "list_curated_memories":
+        return (options.empty ? CURATED_LIST([]) : CURATED_LIST([
+          CURATED(1, "Mind Place stays local-first", 1_700_000_000_000),
+          CURATED(2, "Use Rust for the capture host", 1_760_000_000_000),
+          CURATED(3, "Thesis deadline is in March", 1_750_000_000_000),
+          CURATED(4, "Prefer calm monochrome palettes", 1_740_000_000_000),
+          CURATED(5, "Old note", 1_600_000_000_000),
+        ])) as T;
       case "list_conversations":
         return (options.empty ? [] : [
           CHAT(1, "Capture host: Rust or Go?", "chatgpt", "2026-11-09T10:00:00Z"),
@@ -112,7 +126,7 @@ test("helpers keep only display fields", () => {
   assert.deepEqual(fileRows([{ uri: "docs/abc/Papers/notes.md", version_id: "v:1", section: "s", snippet: "the line", score: 1, extractor_revision: "r", warnings: [] }]),
     [{ title: "notes.md", meta: "the line" }]);
   assert.deepEqual(mapRows({ nodes: [{ key: "node:1", title: "Capture host", topic_name: "Mind Place" }] }), [{ title: "Capture host", meta: "Mind Place" }]);
-  assert.deepEqual(memoryRows([CLAIM(1, "Stay local", 1)]), [{ title: "Stay local", meta: "" }]);
+  assert.deepEqual(memoryRows(CURATED_LIST([CURATED(1, "Stay local", 1, "Mind Place", "Runs on your device")])), [{ title: "Stay local", meta: "Runs on your device" }]);
   assert.equal(memoryRows({}), null);
   assert.equal(asRecentChats([CHAT(1, "A", "x", "2026-01-01T00:00:00Z"), CHAT(2, "B", "x", "2026-02-01T00:00:00Z")], 1)?.[0]?.title, "B");
 });
@@ -166,7 +180,7 @@ test("Home: an empty vault shows where to start, never demo data", async () => {
 });
 
 test("Home: failures show — and a retry line, never 0 or a guess", async () => {
-  const r = homeRig({ fail: ["get_archive_index_stats", "list_memory_inspection", "list_conversations", "list_document_roots"] });
+  const r = homeRig({ fail: ["get_archive_index_stats", "list_curated_memories", "list_conversations", "list_document_roots"] });
   await r.settle();
   const stats = [...r.section("stats")!.querySelectorAll(".ui2-stat-value")].map((el) => el.textContent);
   assert.deepEqual(stats, ["—", "—", "—"]);
@@ -235,10 +249,14 @@ function searchRig(options: SearchOptions = {}) {
     if (options.gate) await options.gate;
     if (options.fail?.includes(command)) throw new Error(`MP_STATE_IO:docs/${HEX(7)} failed`);
     const q = String(args.query ?? args.find ?? "");
-    if (options.empty) return (command === "read_constellation" ? { nodes: [] } : []) as T;
+    if (options.empty) {
+      if (command === "read_constellation") return { nodes: [] } as T;
+      if (command === "list_curated_memories") return CURATED_LIST([]) as T;
+      return [] as T;
+    }
     switch (command) {
-      case "list_memory_inspection":
-        return [CLAIM(1, `Decision about ${q}`, 1), CLAIM(2, `${q} is local-first`, 2), CLAIM(3, "c", 3), CLAIM(4, "d", 4)] as T;
+      case "list_curated_memories":
+        return CURATED_LIST([CURATED(1, `Decision about ${q}`, 1), CURATED(2, `${q} is local-first`, 2), CURATED(3, "c", 3), CURATED(4, "d", 4)]) as T;
       case "search_archive_index":
         return [
           { source_id: "s", archive_id: `archive:${HEX(1)}`, snapshot_id: `snapshot:${HEX(1)}`, message_id: "m", part: 0, kind: "message", role: "user", title: `${q} host`, snippet: `talk about ${q}`, score: 0.8123 },
@@ -289,7 +307,7 @@ test("Search: Ctrl+K, grouped results Memory first, one row per chat, file names
   assert.equal(groups[0]!.rows.length, 3, "three per group in Everything");
   assert.deepEqual(groups[1]!.rows, ["rust host"], "one row per chat");
   assert.deepEqual(groups[3]!.rows, ["rust-notes.md"]);
-  assert.deepEqual(r.calls.map((c) => c.command).sort(), ["list_memory_inspection", "read_constellation", "search_archive_index", "search_document_index"]);
+  assert.deepEqual(r.calls.map((c) => c.command).sort(), ["list_curated_memories", "read_constellation", "search_archive_index", "search_document_index"]);
   assertNoRaw(r.dialog().innerHTML);
 
   // Scope: one group, up to eight rows.

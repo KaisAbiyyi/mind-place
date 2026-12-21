@@ -72,9 +72,37 @@ test('captures only rendered user and assistant messages with Markdown semantics
   assert.equal(capture.messages[1].id, 'assistant-identity-1');
   assert.match(capture.messages[1].text, /```js[\s\S]*const answer = 42;[\s\S]*```/);
   assert.match(capture.messages[1].text, /`const id = 1;`/);
-  assert.match(capture.messages[1].text, /``tick `mark```/);
+  assert.match(capture.messages[1].text, /`` tick `mark` ``/);
   assert.match(capture.messages[1].text, /\$x\^2 \+ y\^2\$/);
   assert.match(capture.messages[1].text, /\*\*Rendered answer\*\*/);
+});
+
+test('keeps headings, numbered and nested lists, tables and quotes of an answer, and the line breaks of a question', () => {
+  const { result } = runCapture(`
+    <title>Formatting - ChatGPT</title>
+    <main>
+      <div data-message-author-role="user" data-message-id="user-1"><div class="whitespace-pre-wrap">First line\n# not a heading\n* literal *</div></div>
+      <div data-message-author-role="assistant" data-message-id="assistant-1"><div class="markdown">
+        <h2>Plan</h2>
+        <p>Pick <strong>one</strong> of 2 * 3.</p>
+        <ol start="3"><li><p>Grind</p><ul><li>Fine</li><li>Coarse</li></ul></li><li>Pour</li></ol>
+        <table><thead><tr><th>Step</th><th>Water</th></tr></thead><tbody><tr><td>Bloom</td><td>40 | 50 g</td></tr></tbody></table>
+        <blockquote><p>Slow is smooth.</p></blockquote>
+        <hr>
+        <pre><code class="language-sh">echo one\n\n\n\necho two</code></pre>
+      </div></div>
+    </main>`);
+  assert.equal(result.ok, true, result.error);
+  const [question, answer] = result.capture.messages;
+  assert.equal(question.format, 'plain');
+  assert.equal(question.text, 'First line\n# not a heading\n* literal *');
+  assert.equal(answer.text, [
+    '## Plan', '', 'Pick **one** of 2 \\* 3.', '',
+    '3. Grind', '   - Fine', '   - Coarse', '4. Pour', '',
+    '| Step | Water |', '| --- | --- |', '| Bloom | 40 \\| 50 g |', '',
+    '> Slow is smooth.', '', '---', '',
+    '```sh', 'echo one', '', '', '', 'echo two', '```',
+  ].join('\n'));
 });
 
 test('retains image references without fetching remote media and inlines only small safe image data', () => {

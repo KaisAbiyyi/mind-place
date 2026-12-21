@@ -25,13 +25,21 @@ function record(value: unknown): Record<string, unknown> | null {
 
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 
-/** `list_memory_inspection`: one row per memory statement. */
+/** `list_curated_memories`: one row per curated memory item. */
 export function memoryRows(value: unknown): SearchRow[] | null {
-  if (!Array.isArray(value)) return null;
+  const items = record(value)?.items;
+  if (!Array.isArray(items)) return null;
   const out: SearchRow[] = [];
-  for (const item of value) {
-    const statement = text(record(record(item)?.claim)?.statement);
-    if (statement.trim()) out.push({ title: clip(statement, MAX_TITLE_CHARS), meta: "" });
+  for (const item of items) {
+    const row = record(item);
+    const title = text(row?.title);
+    if (!title.trim()) continue;
+    const topic = text(row?.topic_name);
+    const summary = text(row?.summary);
+    out.push({
+      title: clip(title, MAX_TITLE_CHARS),
+      meta: clip(summary || topic, MAX_META_CHARS),
+    });
   }
   return out;
 }

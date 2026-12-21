@@ -816,6 +816,24 @@ test("saved copies are switched inside Info; a failed switch changes nothing", a
   await r.settle();
   assert.match(aside.querySelector('[role="alert"]')?.textContent ?? "", /Could not open that copy\. Nothing was changed\./);
   assert.match(r.page.element.querySelector(".ui2-chats-thread")?.textContent ?? "", /older question/);
+  assert.equal(aside.hidden, false, "clicking inside Info keeps it open even when it re-renders");
+
+  // Clicking outside chat Info closes it and returns focus to the Info opener; Escape also keeps working.
+  const infoBtn = r.button("Info")!;
+  r.page.element.querySelector<HTMLElement>(".ui2-chats-title")!.click();
+  assert.equal(aside.hidden, true, "clicking outside closes chat Info");
+  assert.equal(r.doc.activeElement, infoBtn, "focus returns to the Info button");
+
+  infoBtn.click();
+  assert.equal(aside.hidden, false, "Info re-opens cleanly");
+  infoBtn.click();
+  assert.equal(aside.hidden, true, "clicking Info while open closes it without re-opening");
+
+  infoBtn.click();
+  assert.equal(aside.hidden, false);
+  r.key(r.doc.activeElement!, "Escape");
+  assert.equal(aside.hidden, true, "Escape still closes Info");
+  assert.equal(r.doc.activeElement, infoBtn, "Escape still returns focus");
   r.page.destroy();
 });
 

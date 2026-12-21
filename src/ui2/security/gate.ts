@@ -42,6 +42,7 @@ const ERROR_WORDS: ReadonlyArray<readonly [RegExp, Ui2TranslationKey]> = [
   [/\bMP_SECURITY_WEAK_SECRET\b/, "gate.err.weak"],
   [/\bMP_SECURITY_ALREADY_CONFIGURED\b/, "gate.err.alreadySet"],
   [/\bMP_SECURITY_(?:INVALID_CONFIG|UNSUPPORTED_SCHEMA)\b/, "gate.err.badState"],
+  [/\bMP_VAULT_IPC_OWNER_DACL_FAILED\b/, "gate.err.folderPerms"],
 ];
 const VAULT_SETUP_NEEDED = /\bMP_VAULT_(?:PROVISION_REQUIRED|NOT_READY|INCOMPLETE_FIRST_RUN)\b/;
 const SESSION_ALREADY_PRESENT = /\bMP_VAULT_IPC_SESSION_ALREADY_PRESENT\b/;

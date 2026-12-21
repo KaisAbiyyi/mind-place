@@ -112,6 +112,14 @@ fn message_window_and_revision_use_exact_immutable_provenance() {
     assert_eq!(window.selected_start, 0);
     assert_eq!(window.selected_end_exclusive, 3);
 
+    // A title-only search hit carries "@title": it opens at the first message.
+    let title = rig.fetch(&FetchRequest {
+        message_id: Some("@title".into()),
+        ..base.clone()
+    });
+    assert_eq!(title.segments.len(), 1);
+    assert_eq!(title.segments[0].text, "Before");
+
     let revision = rig.fetch(&FetchRequest {
         granularity: FetchGranularity::Revision,
         message_id: None,

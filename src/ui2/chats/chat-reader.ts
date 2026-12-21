@@ -57,6 +57,7 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
   let titleEl: HTMLElement | undefined;
   let infoAside: Ui2AsideHandle | undefined;
   let infoBody: InfoBody | undefined;
+  let infoOutsideCleanup: (() => void) | undefined;
   let exportPanel: ExportPanel | undefined;
   let statusLine: HTMLElement | undefined;
   let copyButton: HTMLButtonElement | undefined;
@@ -74,6 +75,8 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
   }
 
   function disposeAsides(): void {
+    infoOutsideCleanup?.();
+    infoOutsideCleanup = undefined;
     exportPanel?.destroy();
     exportPanel = undefined;
     infoAside?.element.remove();
@@ -261,11 +264,36 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
       exportPanel.aside.element.classList.add("ui2-chats-aside");
 
       const infoButton = createUi2Button(doc, { label: i18n.t("arch.info"), size: "sm", icon: "info" });
-      infoButton.addEventListener("click", () => infoAside?.open(infoButton));
+      let closedByOutsideClick = false;
+      const NodeCtor = doc.defaultView?.Node;
+      const onOutsideClick = (event: MouseEvent) => {
+        closedByOutsideClick = false;
+        if (!infoAside?.isOpen()) return;
+        const target = event.target;
+        if (NodeCtor && target instanceof NodeCtor && infoAside.element.contains(target)) return;
+        if (NodeCtor && target instanceof NodeCtor && infoButton.contains(target)) {
+          closedByOutsideClick = true;
+        }
+        infoAside.close();
+      };
+      doc.addEventListener("click", onOutsideClick, true);
+      infoOutsideCleanup = () => doc.removeEventListener("click", onOutsideClick, true);
+
+      infoButton.addEventListener("click", () => {
+        if (closedByOutsideClick) {
+          closedByOutsideClick = false;
+          return;
+        }
+        exportPanel?.aside.close();
+        infoAside?.open(infoButton);
+      });
       copyButton = createUi2Button(doc, { label: i18n.t("action.copy"), size: "sm", icon: "copy" });
       copyButton.addEventListener("click", () => { void copyTranscript(); });
       const exportButton = createUi2Button(doc, { label: i18n.t("arch.export"), size: "sm", icon: "download" });
-      exportButton.addEventListener("click", () => exportPanel?.aside.open(exportButton));
+      exportButton.addEventListener("click", () => {
+        infoAside?.close();
+        exportPanel?.aside.open(exportButton);
+      });
       const actions = doc.createElement("div");
       actions.className = "ui2-chats-actions";
       actions.append(infoButton, copyButton, exportButton);

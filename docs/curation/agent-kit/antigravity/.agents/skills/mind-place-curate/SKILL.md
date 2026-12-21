@@ -56,9 +56,9 @@ You turn ONE shard of the owner's chat archive into small records, each backed b
 
 - `key`: `<topic_slug>/<kind>/<slug>`, lower-case letters, digits and `-`. The same thing gets the same key. Kinds: topic, entity, concept, decision, fact, question, task, event, artifact.
 - `title` at most 120 characters, `summary` at most 400, both in the language of the chat. `body` only when the plan's profile is `detailed`.
-- `evidence`: 1 to 16 items `{src, msg, quote}`. `src` is the slice's `source_id`, `msg` the `message_index`, `quote` 5 to 40 words copied **exactly** from that message. Add `"occurrence": 2` only when the same words appear more than once. Do not compute spans or hashes.
+- `evidence`: 1 to 16 items `{src, msg, quote}`. `src` is the slice's `source_id`, `msg` the `message_index`, `quote` 5 to 40 words copied **exactly** from that message, and holding the number, name or choice the note states. Add `"occurrence": 2` only when the same words appear more than once. Do not compute spans or hashes.
 - Links: `{"op":"link","from":"<key>","rel":"depends_on","to":"<key>","evidence":[...]}`. Relations: part_of, about, depends_on, supports, contradicts, supersedes, decided_in, mentions, related_to.
-- Adding to an existing note: `{"op":"patch","key":"<key>","base_rev":<rev>,"summary":"<new>","evidence":[...]}` with only what changes. Replacing a decision: a `supersede` record with `"supersedes":"<old key>"`.
-4. If records are rejected, fix only those (for `quote_not_found` copy the words exactly; for `ambiguous_quote` quote a longer phrase) and submit them once more. Never resubmit accepted ones.
+- Adding to an existing note: `{"op":"patch","key":"<key>","base_rev":<rev>,"summary":"<new>","evidence":[...]}` with only what changes. `<rev>` is the note's current revision, never 0: take it from `topic_index`, or use 1 for a note first added in this run. Replacing a decision: a `supersede` record with `"supersedes":"<old key>"`.
+4. If records are rejected, fix only those (for `quote_not_found` copy the words exactly; for `ambiguous_quote` quote a longer phrase; for a `base_rev` conflict use the `live_rev` it returns) and submit them once more. Never resubmit accepted ones.
 
 Answer with the counts only: accepted, rejected (with reasons), conflicts, and the keys accepted. Use `model: "gemini-flash"`.

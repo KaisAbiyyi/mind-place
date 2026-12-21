@@ -1940,6 +1940,7 @@ fn main() {
             forget_commands::get_source_forget_progress,
             constellation_commands::read_constellation,
             constellation_commands::read_constellation_node,
+            constellation_commands::list_curated_memories,
             constellation_commands::list_staged_generations,
             constellation_commands::review_staged_generation,
             constellation_commands::resolve_staged_package_chats,

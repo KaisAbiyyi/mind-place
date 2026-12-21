@@ -23,7 +23,7 @@
     {
       "id": "assistant-1",
       "role": "assistant",
-      "text": "**Decision**: preserve raw evidence.\n\n```rust\nlet saved = true;\n```\n\nSee [reference](https://example.test/reference).\n[Image: diagram]",
+      "text": "**Decision**: preserve raw evidence.\n\n```rust\nlet saved = true;\n```\n\nSee [reference](https://example.test/reference).\n\n[Image: diagram]",
       "format": "markdown",
       "attachments": [
         {

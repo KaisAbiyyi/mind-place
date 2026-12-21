@@ -20,7 +20,7 @@ import {
   asRunning,
   asSharedFolderCount,
   providerKey,
-  type LatestMemory,
+  type LatestMemoriesSummary,
   type RecentChat,
 } from "./types.js";
 
@@ -57,7 +57,7 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
   let alive = true;
   let token = 0;
   let chats: Loaded<number> = { state: "loading" };
-  let memories: Loaded<LatestMemory[]> = { state: "loading" };
+  let memories: Loaded<LatestMemoriesSummary> = { state: "loading" };
   let recent: Loaded<RecentChat[]> = { state: "loading" };
   let folders: Loaded<number> = { state: "loading" };
   let configured: boolean | null = null;
@@ -109,17 +109,17 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
     const section = doc.createElement("section");
     section.className = "ui2-stack-sm";
     section.dataset.ui2Section = "memories";
-    const hasMemories = memories.state === "ready" && memories.value.length > 0;
+    const hasMemories = memories.state === "ready" && memories.value.items.length > 0;
     section.append(sectionHead("home.latestMem", hasMemories ? { key: "home.allMem", path: "/memory", id: "all-memories" } : undefined));
     if (memories.state === "loading") section.append(createUi2LoadingSkeleton(doc, i18n.t("home.loadingAria"), i18n));
     else if (memories.state === "failed") section.append(failedLine("retry-memories"));
     else if (!hasMemories) {
       section.append(createUi2EmptyState(doc, { icon: "memory", title: i18n.t("home.memEmpty"), body: i18n.t("home.memEmptySub") }));
     } else {
-      section.append(createUi2ListCard(doc, memories.value.slice(0, LATEST_MEMORIES).map((memory) =>
+      section.append(createUi2ListCard(doc, memories.value.items.slice(0, LATEST_MEMORIES).map((memory) =>
         createUi2ListRow(doc, {
           title: clip(memory.statement, MAX_TITLE_CHARS),
-          meta: i18n.formatDate(memory.recordedAt),
+          meta: memory.topicName ? `${memory.topicName} · ${i18n.formatDate(memory.recordedAt)}` : i18n.formatDate(memory.recordedAt),
           onClick: go("/memory"),
         }))));
     }
@@ -211,7 +211,7 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
     stats.className = "ui2-stat-grid";
     stats.dataset.ui2Section = "stats";
     stats.append(
-      createUi2StatCard(doc, { label: i18n.t("home.stat.mem"), value: count(memories.state === "ready" ? { state: "ready", value: memories.value.length } : memories) }),
+      createUi2StatCard(doc, { label: i18n.t("home.stat.mem"), value: count(memories.state === "ready" ? { state: "ready", value: memories.value.total } : memories) }),
       createUi2StatCard(doc, { label: i18n.t("home.stat.saved"), value: count(chats) }),
       createUi2StatCard(doc, { label: i18n.t("home.stat.src"), value: count(folders) }),
     );
@@ -257,7 +257,7 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
     paint();
     const [nextChats, nextMemories, nextRecent, nextFolders, security, setup, mcp, migration] = await Promise.all([
       load("get_archive_index_stats", asChatCount),
-      load("list_memory_inspection", asMemories, { query: "" }),
+      load("list_curated_memories", asMemories, { topic: null, query: null }),
       load("list_conversations", (value) => asRecentChats(value, RECENT_CHATS), { query: "" }),
       load("list_document_roots", asSharedFolderCount),
       load("get_security_status", asConfigured),

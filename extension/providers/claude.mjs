@@ -508,6 +508,9 @@ export function captureClaudeConversation(options = {}) {
     const pollMs = Math.max(10, Math.min(1000, Number(options.pollIntervalMs) || 40));
     const settleMs = Math.max(40, Math.min(10_000, Number(options.settleMs) || 80));
     const boundarySettleMs = options.settleMs ? settleMs : 750;
+    // At the top a provider may still be fetching older messages without any
+    // loading mark, so the first arrival there waits longer before it ends.
+    const topPatienceMs = options.settleMs ? settleMs * 3 : 2000;
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const timeUp = () => performance.now() - started >= duration;
     let panel, progress, scroller, latestCapture;
@@ -591,6 +594,22 @@ export function captureClaudeConversation(options = {}) {
       const top = documentScroll ? 0 : scroller.getBoundingClientRect().top;
       const height = scroller.clientHeight || globalThis.innerHeight;
       return phase === 'up' ? first.top > top + Math.max(120, height * 0.25) : bottomMoved && last.bottom < top + height * 0.75;
+    };
+    // Spinners and skeletons are weak signs: they may belong to something else on the
+    // page, so they extend the wait at the top only, and never past a fixed limit.
+    const looksLoading = () => [...scroller.querySelectorAll('.animate-spin,.animate-pulse,[class*="spinner" i],[class*="skeleton" i],[data-testid*="loading" i]')]
+      .some(element => !element.closest('[data-mind-place-capture]') && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden');
+    // Ends early as soon as older messages arrive; otherwise it waits out the patience.
+    const settleAtTop = async reached => {
+      const from = performance.now();
+      while (!state.stop && !timeUp()) {
+        const waited = performance.now() - from;
+        if (!historyLoading() && waited >= topPatienceMs && (waited >= topPatienceMs * 10 || !looksLoading())) break;
+        await sleep(Math.min(pollMs, Math.max(1, duration - (performance.now() - started))));
+        collect();
+        if (scroller.scrollTop > 1 || `${scroller.scrollHeight}:${messages.size}` !== reached) return settle(boundarySettleMs);
+      }
+      checkPage();
     };
     const settle = async quietMs => {
       // Quiet time runs between the moments the page was read, not when reading ended: a
@@ -684,7 +703,11 @@ export function captureClaudeConversation(options = {}) {
         const target = Math.max(0, scroller.scrollTop - Math.max(1, scroller.clientHeight * 0.9));
         moveTo(target);
         await settle(target <= 1 ? boundarySettleMs : settleMs);
-        if (scroller.scrollTop <= 1 && !state.stop && !timeUp()) break;
+        if (scroller.scrollTop <= 1 && !state.stop && !timeUp()) {
+          const reached = `${scroller.scrollHeight}:${messages.size}`;
+          await settleAtTop(reached);
+          if (scroller.scrollTop <= 1 && `${scroller.scrollHeight}:${messages.size}` === reached) break;
+        }
         if (step === 1999) reason = 'The scroll step limit was reached; additional history may be missing.';
       }
       checkPage();

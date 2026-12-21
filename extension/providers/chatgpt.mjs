@@ -92,9 +92,60 @@ export function captureConversation(options = {}) {
       return null;
     }
   };
+  const escapeInline = (value) => value
+    .replace(/[\\`*_[\]<>~|]/g, '\\$&')
+    .replace(/&(?=#?[a-z0-9]+;)/gi, '\\&');
+  // Collapsed prose has no newlines, so only the start of a run can look like a
+  // block marker. Escaping it is harmless anywhere in a line.
+  const escapeText = (value) => escapeInline(value.replace(/\s+/g, ' '))
+    .replace(/^(\s*)(#{1,6}(?=\s|$)|[+-](?=\s)|=+\s*$|-+\s*$|(\d{1,9})([.)])(?=\s))/,
+      (whole, indent, marker, digits, dot) => (digits ? `${indent}${digits}\\${dot}` : `${indent}\\${marker}`));
+  const longestTicks = (source) => Math.max(0, ...[...source.matchAll(/`+/g)].map((match) => match[0].length));
   const markdownText = (root) => {
-    const render = (node) => {
-      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? '';
+    // Finished blocks are opaque tokens, so whitespace cleanup never edits code.
+    // Lists and quotes restore their inner tokens before indenting or prefixing.
+    const blocks = [];
+    const lists = new Set();
+    const block = (text) => { blocks.push(text); return `\n\n\u0000B${blocks.length - 1}\u0000\n\n`; };
+    const restore = (text) => {
+      let value = text;
+      for (let depth = 0; depth < 64 && /\u0000B\d+\u0000/.test(value); depth += 1) {
+        value = value.replace(/\u0000B(\d+)\u0000/g, (_, index) => blocks[Number(index)]);
+      }
+      return value;
+    };
+    const tidy = (text) => text.replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    const listItems = (list, ordered, ctx) => {
+      let number = Number.parseInt(list.getAttribute('start') ?? '1', 10);
+      if (!Number.isFinite(number) || number < 0 || number > 999_999_999) number = 1;
+      const items = [];
+      for (const item of list.children) {
+        if (item.tagName.toLowerCase() !== 'li') continue;
+        const marker = ordered ? `${number}. ` : '- ';
+        number += 1;
+        const body = restore(tidy([...item.childNodes].map((child) => render(child, ctx)).join(''))
+          .replace(/\n{2,}(\u0000B(\d+)\u0000)/g, (whole, token, index) => (lists.has(Number(index)) ? `\n${token}` : whole)));
+        items.push(marker + body.split('\n').map((line, index) => (index === 0 || !line ? line : ' '.repeat(marker.length) + line)).join('\n'));
+      }
+      if (!items.length) return '';
+      const token = block(items.join('\n'));
+      lists.add(blocks.length - 1);
+      return token;
+    };
+    const table = (element, ctx) => {
+      const rows = [...element.querySelectorAll('tr')].filter((row) => row.closest('table') === element)
+        .map((row) => [...row.children].filter((cell) => /^(td|th)$/i.test(cell.tagName))
+          .map((cell) => [...cell.childNodes].map((child) => render(child, { ...ctx, table: true })).join('').replace(/\s*\n\s*/g, ' ').trim()));
+      const width = Math.max(0, ...rows.map((row) => row.length));
+      if (!width) return '';
+      const line = (row) => `| ${Array.from({ length: width }, (_, index) => row[index] ?? '').join(' | ')} |`;
+      return block([line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n'));
+    };
+    const render = (node, ctx) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const value = node.nodeValue ?? '';
+        return ctx.lines && !ctx.table ? value.split(/\r?\n/).map(escapeText).join('\\\n') : escapeText(value);
+      }
       if (node.nodeType !== Node.ELEMENT_NODE) return '';
       const element = node;
       const tag = element.tagName.toLowerCase();
@@ -105,50 +156,67 @@ export function captureConversation(options = {}) {
         : null;
       if (annotation) {
         const latex = (annotation.textContent ?? '').trim();
-        if (latex) return element.matches('.katex-display') ? `\n\n$$\n${latex}\n$$\n\n` : `$${latex}$`;
+        if (latex) return element.matches('.katex-display') && !ctx.table ? block(`$$\n${latex}\n$$`) : `$${latex}$`;
       }
-
-      const children = [...element.childNodes].map(render).join('');
-      if (tag === 'br') return '\n';
+      if (tag === 'br') return ctx.table ? ' ' : '\\\n';
+      if (tag === 'hr') return block('---');
       if (tag === 'img') {
-        const alt = (element.getAttribute('alt') ?? '').trim();
-        return alt ? `[Image: ${alt}]` : '[Image]';
+        const alt = (element.getAttribute('alt') ?? '').replace(/[[\]\n]/g, ' ').trim();
+        return alt ? `[Image: ${escapeInline(alt)}]` : '[Image]';
       }
-      if (tag === 'pre') {
+      if (tag === 'pre' && !ctx.table) {
         const code = element.querySelector('code');
         const source = (code?.textContent ?? element.textContent ?? '').replace(/\s+$/, '');
-        const language = [...(code?.classList ?? [])].map((name) => name.match(/^(?:language|lang)-([\w+-]+)$/)?.[1]).find(Boolean) ?? '';
-        const longestFence = Math.max(2, ...[...source.matchAll(/`+/g)].map((match) => match[0].length));
-        const fence = '`'.repeat(longestFence + 1);
-        return `\n\n${fence}${language}\n${source}\n${fence}\n\n`;
+        const language = [...(code?.classList ?? [])].map((name) => name.match(/^(?:language|lang)-([\w+#.-]+)$/)?.[1]).find(Boolean) ?? '';
+        const fence = '`'.repeat(Math.max(3, longestTicks(source) + 1));
+        return block(`${fence}${language}\n${source}\n${fence}`);
       }
-      if (tag === 'code') {
-        const source = children.replace(/\s+/g, ' ').trim();
-        const longestFence = Math.max(0, ...[...source.matchAll(/`+/g)].map((match) => match[0].length));
-        const fence = '`'.repeat(longestFence + 1);
-        return `${fence}${source}${fence}`;
+      if (tag === 'code' || tag === 'pre') {
+        const source = (element.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (!source) return '';
+        // A pipe would split the table cell; keep the text, escaped, instead.
+        if (ctx.table && source.includes('|')) return escapeInline(source);
+        const ticks = '`'.repeat(longestTicks(source) + 1);
+        const pad = /^`|`$/.test(source) ? ' ' : '';
+        return `${ticks}${pad}${source}${pad}${ticks}`;
+      }
+      if (tag === 'ul' || tag === 'ol') return listItems(element, tag === 'ol', ctx);
+      if (tag === 'table') return table(element, ctx);
+
+      const inner = element.matches('.whitespace-pre-wrap') ? { ...ctx, lines: true } : ctx;
+      const children = [...element.childNodes].map((child) => render(child, inner)).join('');
+      if (/^h[1-6]$/.test(tag)) return children.trim() ? `\n\n${'#'.repeat(Number(tag[1]))} ${children.trim()}\n\n` : '';
+      if (tag === 'p') return children.trim() ? `\n\n${children.trim()}\n\n` : '';
+      if (tag === 'blockquote') {
+        const quoted = restore(tidy(children));
+        return quoted ? block(quoted.split('\n').map((line) => (line ? `> ${line}` : '>')).join('\n')) : '';
       }
       if (tag === 'a') {
         const href = safeLink(element.getAttribute('href') ?? '');
-        return href ? `[${children.trim() || href}](${href})` : children;
+        return href ? `[${children.replace(/\s+/g, ' ').trim() || escapeInline(href)}](${href})` : children;
       }
       if (tag === 'strong' || tag === 'b') return children.trim() ? `**${children.trim()}**` : '';
       if (tag === 'em' || tag === 'i') return children.trim() ? `*${children.trim()}*` : '';
       if (tag === 'del' || tag === 's' || tag === 'strike') return children.trim() ? `~~${children.trim()}~~` : '';
-      if (tag === 'li') return `\n- ${children.trim()}\n`;
-      if (['p', 'div', 'section', 'article', 'blockquote', 'ul', 'ol', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'tr'].includes(tag)) {
-        return `\n${children}\n`;
-      }
-      if (tag === 'td' || tag === 'th') return `${children.trim()} | `;
+      if (['div', 'section', 'article', 'details', 'summary', 'figure', 'figcaption', 'li'].includes(tag)) return ctx.table ? ` ${children} ` : `\n${children}\n`;
       return children;
     };
 
-    return render(root)
-      .replace(/\u00a0/g, ' ')
-      .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n[ \t]+/g, '\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
+    return restore(tidy(render(root, {}).replace(/\n[ \t]+(?=\S)/g, '\n')));
+  };
+  // The owner's own words are kept exactly as written, line breaks included.
+  const plainText = (root) => {
+    const walk = (node) => {
+      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? '';
+      if (node.nodeType !== Node.ELEMENT_NODE) return '';
+      const tag = node.tagName.toLowerCase();
+      if (['script', 'style', 'noscript', 'button', 'input', 'textarea', 'select', 'svg'].includes(tag)) return '';
+      if (tag === 'br') return '\n';
+      if (tag === 'img') return '';
+      const children = [...node.childNodes].map(walk).join('');
+      return ['p', 'div', 'pre', 'li', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'tr'].includes(tag) ? `${children}\n` : children;
+    };
+    return walk(root).replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   };
 
   const inferMimeType = (url, kind) => {
@@ -360,7 +428,8 @@ export function captureConversation(options = {}) {
         }) : [];
       const authored = document.createElement('div');
       for (const part of preferred) authored.append(part.cloneNode(true));
-      let text = markdownText(preferred.length ? authored : content);
+      const ownWords = role === 'user' && preferred.length > 0;
+      let text = ownWords ? plainText(authored) : markdownText(preferred.length ? authored : content);
       if (byteLength(text) > MAX_MESSAGE_TEXT_BYTES) {
         return failure(`A rendered message exceeds the 4 MiB per-message limit; nothing was saved.`);
       }
@@ -379,7 +448,7 @@ export function captureConversation(options = {}) {
         id = `${id}-${suffix}`;
       }
       usedIds.add(id);
-      const message = { id, role, text, format: 'markdown', attachments };
+      const message = { id, role, text, format: ownWords ? 'plain' : 'markdown', attachments };
       let authoredAt = [...element.querySelectorAll('time[datetime]')]
         .filter((time) => !time.closest(ownSurfaces))
         .map((time) => originalTime(time.getAttribute('datetime'))).find(Boolean);
@@ -449,6 +518,9 @@ export function captureConversation(options = {}) {
     const pollMs = Math.max(10, Math.min(1000, Number(options.pollIntervalMs) || 40));
     const settleMs = Math.max(40, Math.min(10_000, Number(options.settleMs) || 80));
     const boundarySettleMs = options.settleMs ? settleMs : 750;
+    // At the top a provider may still be fetching older messages without any
+    // loading mark, so the first arrival there waits longer before it ends.
+    const topPatienceMs = options.settleMs ? settleMs * 3 : 2000;
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const timeUp = () => performance.now() - started >= duration;
     let panel;
@@ -552,6 +624,22 @@ export function captureConversation(options = {}) {
       return phase === 'up' ? first.top > top + Math.max(120, height * 0.25)
         : bottomMoved && last.bottom < top + height * 0.75;
     };
+    // Spinners and skeletons are weak signs: they may belong to something else on the
+    // page, so they extend the wait at the top only, and never past a fixed limit.
+    const looksLoading = () => [...scroller.querySelectorAll('.animate-spin,.animate-pulse,[class*="spinner" i],[class*="skeleton" i],[data-testid*="loading" i]')]
+      .some(element => !element.closest('[data-mind-place-capture]') && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden');
+    // Ends early as soon as older messages arrive; otherwise it waits out the patience.
+    const settleAtTop = async reached => {
+      const from = performance.now();
+      while (!state.stop && !timeUp()) {
+        const waited = performance.now() - from;
+        if (!historyLoading() && waited >= topPatienceMs && (waited >= topPatienceMs * 10 || !looksLoading())) break;
+        await sleep(Math.min(pollMs, Math.max(1, duration - (performance.now() - started))));
+        collect();
+        if (scroller.scrollTop > 1 || `${scroller.scrollHeight}:${messages.size}` !== reached) return settle(boundarySettleMs);
+      }
+      checkPage();
+    };
     const settle = async (quietMs) => {
       let signature = `${position()}|${collect()}`;
       let stableSince = performance.now();
@@ -638,7 +726,11 @@ export function captureConversation(options = {}) {
         const target = Math.max(0, beforeTop - Math.max(1, scroller.clientHeight * 0.9));
         moveTo(target);
         await settle(target <= 1 ? boundarySettleMs : settleMs);
-        if (scroller.scrollTop <= 1 && !state.stop && !timeUp()) break;
+        if (scroller.scrollTop <= 1 && !state.stop && !timeUp()) {
+          const reached = `${scroller.scrollHeight}:${messages.size}`;
+          await settleAtTop(reached);
+          if (scroller.scrollTop <= 1 && `${scroller.scrollHeight}:${messages.size}` === reached) break;
+        }
         if (step === 1999) reason = 'The scroll step limit was reached; additional history may be missing.';
       }
       checkPage();

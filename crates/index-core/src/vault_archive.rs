@@ -179,6 +179,28 @@ CREATE TABLE catalog_counters(
 );
 ";
 
+/// How many longer copies a live save may open to find the one to show.
+const FULLER_COPY_LOOKBACK: i64 = 8;
+
+/// Whether `fuller` holds every message of `part`: same identity, role and
+/// words, and no fewer attachments. Only letters are compared, because the same
+/// answer can be saved with different Markdown marks or list numbers.
+fn holds_every_message(fuller: &Capture, part: &Capture) -> bool {
+    let words = |text: &str| -> String { text.chars().filter(|c| c.is_alphabetic()).collect() };
+    let known: std::collections::HashMap<&str, &mind_place_archive::Message> = fuller
+        .messages
+        .iter()
+        .map(|message| (message.id.as_str(), message))
+        .collect();
+    part.messages.iter().all(|message| {
+        known.get(message.id.as_str()).is_some_and(|stored| {
+            stored.role == message.role
+                && stored.attachments.len() >= message.attachments.len()
+                && (stored.text == message.text || words(&stored.text) == words(&message.text))
+        })
+    })
+}
+
 /// Where an archived snapshot came from (design §4.3, §6). `Unknown` (an
 /// object that could not be read during the v3 migration) is protected like
 /// `Live`: it is never displaced as the current revision.
@@ -832,12 +854,15 @@ impl VaultCaptureStore {
             .is_some()
         {
             if !migration {
+                let shown = self
+                    .fuller_live_copy(&db, &id, &capture)?
+                    .unwrap_or_else(|| snapshot_id.clone());
                 let tx = db.transaction()?;
                 tx.execute(
                     "INSERT INTO vault_current_snapshots(archive_id,snapshot_id)
                      VALUES(?1,?2)
                      ON CONFLICT(archive_id) DO UPDATE SET snapshot_id=excluded.snapshot_id",
-                    params![id, snapshot_id],
+                    params![id, shown],
                 )?;
                 self.gate
                     .validate_lease(self.lease)
@@ -952,6 +977,14 @@ impl VaultCaptureStore {
         } else {
             false
         };
+        // A live save shows the fullest copy that still holds everything just
+        // saved, so a small automatic save never hides a longer manual one.
+        let shown = if migration {
+            snapshot_id.clone()
+        } else {
+            self.fuller_live_copy(&db, &id, &capture)?
+                .unwrap_or_else(|| snapshot_id.clone())
+        };
         let tx = db.transaction()?;
         tx.execute(
             "INSERT INTO vault_captures(
@@ -996,7 +1029,7 @@ impl VaultCaptureStore {
                 "INSERT INTO vault_current_snapshots(archive_id,snapshot_id)
                  VALUES(?1,?2)
                  ON CONFLICT(archive_id) DO UPDATE SET snapshot_id=excluded.snapshot_id",
-                params![id, snapshot_id],
+                params![id, shown],
             )?;
         }
         self.gate
@@ -1012,6 +1045,58 @@ impl VaultCaptureStore {
             completeness: capture.completeness,
             warnings: capture.warnings,
         })
+    }
+
+    /// The longest stored copy of this chat that has more messages than
+    /// `incoming` and holds every one of them, or `None` when `incoming` adds
+    /// something no longer copy has. Every copy stays stored either way; this
+    /// only decides which one is shown. Imports are never considered, and a
+    /// copy that cannot be read is skipped rather than failing the save.
+    fn fuller_live_copy(
+        &self,
+        db: &Connection,
+        archive_id: &str,
+        incoming: &Capture,
+    ) -> Result<Option<String>> {
+        let candidates = db
+            .prepare(
+                "SELECT c.snapshot_id,c.identity FROM vault_captures c
+                 JOIN vault_capture_origin o
+                   ON o.archive_id=c.archive_id AND o.snapshot_id=c.snapshot_id
+                 WHERE c.archive_id=?1 AND c.message_count>?2 AND o.origin<>'import'
+                 ORDER BY c.message_count DESC,c.captured_at DESC,c.snapshot_id DESC
+                 LIMIT ?3",
+            )?
+            .query_map(
+                params![
+                    archive_id,
+                    incoming.messages.len() as i64,
+                    FULLER_COPY_LOOKBACK
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let storage = self.storage()?;
+        for (snapshot_id, identity) in candidates {
+            let Ok(bytes) = storage.read(
+                &self.gate,
+                self.lease,
+                ContentKind::Archive,
+                identity.as_bytes(),
+            ) else {
+                continue;
+            };
+            let Ok(stored) = serde_json::from_slice::<Capture>(bytes.as_slice()) else {
+                continue;
+            };
+            if holds_every_message(&stored, incoming) {
+                return Ok(Some(snapshot_id));
+            }
+        }
+        Ok(None)
     }
 
     pub fn read(&self, archive_id: &str, revision: Option<&str>) -> Result<Conversation> {
@@ -2670,6 +2755,48 @@ mod privacy_capture_race_tests {
             .unwrap();
         assert!(archive.read(&imported.id, None).is_err());
         assert!(archive.save_internal(generic, true).is_err());
+    }
+
+    #[test]
+    fn a_smaller_save_never_hides_a_fuller_copy_that_holds_it() {
+        let (_home, _gate, _lease, _manifest, _recovery, archive, _admin, _source) = fixture();
+        let copy = |range: std::ops::Range<usize>, minute: usize, style: &str| {
+            let mut capture = synthetic_capture("Synthetic long chat");
+            capture.captured_at = format!("2026-11-07T10:{minute:02}:00Z");
+            capture.messages = range
+                .map(|index| {
+                    let mut message = synthetic_capture("x").messages.remove(0);
+                    message.id = format!("message-{index}");
+                    message.text = format!("{style}synthetic text {}", "z".repeat(index + 1));
+                    message
+                })
+                .collect();
+            capture
+        };
+        let shown = |id: &str| archive.read(id, None).unwrap();
+
+        let first = archive.save(copy(20..30, 0, "")).unwrap();
+        archive.save(copy(0..30, 1, "")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 30);
+        // The same small window again (an automatic save), then one whose
+        // formatting differs: the full copy stays shown.
+        assert!(archive.save(copy(20..30, 2, "")).unwrap().unchanged);
+        assert_eq!(shown(&first.id).capture.messages.len(), 30);
+        archive.save(copy(20..30, 3, "1. ")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 30);
+        // New messages win, even in a smaller copy; a later full copy wins again.
+        archive.save(copy(25..32, 4, "")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 7);
+        archive.save(copy(0..32, 5, "")).unwrap();
+        archive.save(copy(25..32, 6, "")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 32);
+        // A changed message is new content, and equal length means the newest.
+        archive.save(copy(31..32, 7, "edited ")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 1);
+        archive.save(copy(0..32, 8, "## ")).unwrap();
+        assert!(shown(&first.id).capture.messages[0].text.starts_with("## "));
+        // Nothing was thrown away.
+        assert_eq!(shown(&first.id).summary.snapshot_count, 7);
     }
 
     #[test]

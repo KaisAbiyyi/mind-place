@@ -505,7 +505,8 @@ function home(status: unknown, options: { fail?: boolean } = {}) {
       return status as T;
     }
     if (command === "get_archive_index_stats") return { sources: 0, revisions: 0, chunks: 0, generation: 0 } as T;
-    if (command === "list_memory_inspection" || command === "list_conversations") return [] as T;
+    if (command === "list_curated_memories") return { topics: [], topics_truncated: false, items: [], total: 0, truncated: false, store_empty: true } as T;
+    if (command === "list_conversations") return [] as T;
     if (command === "list_document_roots") return [] as T;
     if (command === "get_security_status") return { configured: true, locked: false, epoch: 1, retry_after_ms: 0, vault_mode: "encrypted" } as T;
     if (command === "get_setup") return { registered_browsers: [] } as T;

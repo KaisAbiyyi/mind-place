@@ -228,14 +228,52 @@ test('scroll capture goes to the newest boundary first, then sweeps upward once'
 test('production scroll pacing collects a long virtualized fixture within a short bounded budget', async () => {
   const page = virtualPage({ count: 90, shellLayout: true });
   try {
-    const result = await page.run({ pollIntervalMs: undefined, settleMs: undefined, maxDurationMs: 9000 });
+    const result = await page.run({ pollIntervalMs: undefined, settleMs: undefined, maxDurationMs: 12000 });
     assert.equal(result.ok, true, result.error);
-    assert.equal(result.capture.messages.length, 90, 'default pacing should finish this delayed fixture before the nine-second budget');
+    assert.equal(result.capture.messages.length, 90, 'default pacing should finish this delayed fixture before the twelve-second budget, two of them spent waiting at the top');
     assert.deepEqual(Array.from(result.capture.messages, (message) => message.text), Array.from({ length: 90 }, (_, index) => `Turn ${index}`));
     assert.doesNotMatch(result.capture.warnings.join(' '), /time budget was reached/);
     assert.equal(page.networkRequests, 0);
   } finally { page.dom.window.close(); }
 });
+
+for (const [label, delay, spinner] of [['without any loading mark', 900, false], ['while a spinner is visible', 3200, true]]) {
+  test(`older messages that arrive late at the top are waited for and collected ${label}`, async () => {
+    const dom = new JSDOM('<title>Late history - ChatGPT</title><main><section id="scroller" style="overflow-y:auto"><div id="turns"></div></section></main>', { url, runScripts: 'outside-only' });
+    dom.window.TextEncoder = TextEncoder;
+    const turn = (index) => `<article data-testid="conversation-turn-${index}"><div data-message-author-role="${index % 2 ? 'assistant' : 'user'}" data-message-id="message-${index}">Turn ${index}</div></article>`;
+    const range = (from, to) => Array.from({ length: to - from }, (_, offset) => turn(from + offset)).join('');
+    const scroller = dom.window.document.querySelector('#scroller');
+    const turns = dom.window.document.querySelector('#turns');
+    turns.innerHTML = range(6, 12);
+    let position = 300;
+    let requested = false;
+    Object.defineProperties(scroller, {
+      clientHeight: { get: () => 300 },
+      scrollHeight: { get: () => turns.children.length * 100 },
+      scrollTop: { get: () => position, set: (value) => {
+        position = Math.max(0, Math.min(turns.children.length * 100 - 300, value));
+        if (position > 1 || requested) return;
+        requested = true;
+        if (spinner) {
+          turns.insertAdjacentHTML('beforebegin', '<div class="animate-spin"></div>');
+          dom.window.document.querySelector('.animate-spin').getClientRects = () => [{}];
+        }
+        dom.window.setTimeout(() => {
+          dom.window.document.querySelector('.animate-spin')?.remove();
+          turns.insertAdjacentHTML('afterbegin', range(0, 6));
+          position += 600;
+        }, delay);
+      } },
+    });
+    scroller.scrollTo = ({ top }) => { scroller.scrollTop = top; };
+    try {
+      const result = await dom.window.eval(`(${captureConversation.toString()})(${JSON.stringify({ ...options, pollIntervalMs: 20, settleMs: undefined, maxDurationMs: 15000 })})`);
+      assert.equal(result.ok, true, result.error);
+      assert.deepEqual(Array.from(result.capture.messages, (message) => message.text), Array.from({ length: 12 }, (_, index) => `Turn ${index}`));
+    } finally { dom.window.close(); }
+  });
+}
 
 test('fast pacing waits for a delayed virtualized DOM window even without a loading indicator', async () => {
   const page = virtualPage({ count: 12, shellLayout: true, delayMs: 220 });

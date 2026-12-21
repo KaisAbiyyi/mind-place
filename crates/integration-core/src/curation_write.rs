@@ -133,7 +133,7 @@ pub fn write_tool_catalog() -> Vec<WriteToolDefinition> {
         },
         WriteToolDefinition {
             name: WriteToolName::NodePatch,
-            description: "Stage a field patch of ONE existing curated node (by key and base_rev) within a shard of an issued run, with the evidence that supports the change. Same checks and staging as curation_submit; nothing is published.",
+            description: "Stage a field patch of ONE existing curated node (by key and base_rev) within a shard of an issued run, with the evidence that supports the change. base_rev is the note's current revision and is at least 1; a note first staged in this same run is at revision 1. Same checks and staging as curation_submit; nothing is published.",
             input_schema: json!({
                 "type": "object",
                 "required": ["run_id", "shard_id", "key", "base_rev", "evidence"],
@@ -142,7 +142,7 @@ pub fn write_tool_catalog() -> Vec<WriteToolDefinition> {
                     "run_id": {"type": "string"},
                     "shard_id": {"type": "string"},
                     "key": {"type": "string"},
-                    "base_rev": {"type": "integer", "minimum": 0},
+                    "base_rev": {"type": "integer", "minimum": 1},
                     "title": {"type": "string"},
                     "summary": {"type": "string"},
                     "body": {"type": "string"},

@@ -281,7 +281,7 @@ pub fn tool_catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: ToolName::MemoryFetch,
-            description: "Fetch exact immutable source revision evidence by the stable identifiers from search; supports bounded windows and resumable cursors.",
+            description: "Fetch exact immutable source revision evidence by the stable identifiers from search; supports bounded windows and resumable cursors. message and window reads need the hit's message_id; a hit on the chat title has message_id \"@title\" and opens at the first message.",
             input_schema: json!({
                 "type": "object",
                 "required": ["source_id", "archive_id", "snapshot_id"],

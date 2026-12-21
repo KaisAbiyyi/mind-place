@@ -265,7 +265,7 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
           actionLabel: i18n.t("constellation.empty.action"),
           onAction: () => {
             const win = doc.defaultView;
-            if (win) win.location.hash = ui2HashForPath("/memory");
+            if (win) win.location.hash = ui2HashForPath("/connections");
           },
         }),
       );

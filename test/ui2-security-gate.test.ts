@@ -57,6 +57,7 @@ test("backend error codes and paths never reach the view (EN and ID)", async () 
       "MP_SECURITY_INVALID_CONFIG at C:\\Users\\owner\\vault rev_abc123 sha256:deadbeefcafe",
       "MP_SECURITY_RATE_LIMITED",
       "MP_SECURITY_INVALID_CREDENTIALS",
+      "MP_VAULT_IPC_OWNER_DACL_FAILED",
       "E_STORAGE_IO https://127.0.0.1:8123/internal",
     ];
     for (const reason of reasons) {

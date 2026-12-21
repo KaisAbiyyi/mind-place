@@ -1217,7 +1217,7 @@ fn validate_and_verify_line(
                 None,
                 None,
                 RejectionReason::InvalidCnfFormat,
-                "invalid CNF v1 JSONL record".into(),
+                invalid_record_detail(&line).into(),
             )));
         }
     };
@@ -1432,6 +1432,19 @@ type EvidenceRejection = (RejectionReason, &'static str);
 /// For each evidence item, `Some(occurrence)` when it was given as a quote
 /// only; `occurrence` is the 1-based match the client chose, if any.
 type QuotedEvidence = Vec<Option<Option<usize>>>;
+
+/// Why a record failed the CNF v1 shape check. The one mistake agents make
+/// often (no or zero `base_rev` on a change) gets its own words; the record's
+/// own text is never echoed.
+fn invalid_record_detail(line: &str) -> &'static str {
+    let record = serde_json::from_str::<serde_json::Value>(line).unwrap_or_default();
+    let changes = matches!(record["op"].as_str(), Some("patch" | "retire"));
+    if changes && record["base_rev"].as_i64().is_none_or(|rev| rev < 1) {
+        "base_rev must be the note's current revision, at least 1 (a note first staged in this run is at revision 1)"
+    } else {
+        "invalid CNF v1 JSONL record"
+    }
+}
 
 /// Accepts the agent form `{src,msg,quote,occurrence?}` next to the exact form
 /// `{src,msg,span,sha,quote?}`. A quote-only item gets a placeholder span so
@@ -2597,4 +2610,35 @@ pub fn stage_curation_run_submission(
         shard_id: input.shard_id.to_owned(),
         staged_ops_total,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::invalid_record_detail;
+
+    #[test]
+    fn invalid_record_detail_explains_missing_or_zero_base_rev_on_changes() {
+        let missing = r#"{"op":"patch","key":"alpha/fact/x","summary":"s","evidence":[]}"#;
+        let zero_patch =
+            r#"{"op":"patch","key":"alpha/fact/x","base_rev":0,"summary":"s","evidence":[]}"#;
+        let zero_retire = r#"{"op":"retire","key":"alpha/fact/x","base_rev":0,"evidence":[]}"#;
+        let other_patch = r#"{"op":"patch","key":"alpha/fact/x","base_rev":1,"unknown":true}"#;
+        let bad_upsert = r#"{"op":"upsert","key":"alpha/fact/x","base_rev":0}"#;
+
+        for line in [missing, zero_patch, zero_retire] {
+            let detail = invalid_record_detail(line);
+            assert!(
+                detail.contains("base_rev") && detail.contains("at least 1"),
+                "expected base_rev guidance for {line}, got: {detail}"
+            );
+        }
+        assert_eq!(
+            invalid_record_detail(other_patch),
+            "invalid CNF v1 JSONL record"
+        );
+        assert_eq!(
+            invalid_record_detail(bad_upsert),
+            "invalid CNF v1 JSONL record"
+        );
+    }
 }

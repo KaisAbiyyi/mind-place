@@ -1,9 +1,10 @@
 //! MP-R1-WP07: Constellation projection, node detail and staged-generation review.
 use mind_place_state::{
-    AssertionSource, CnfRecord, ConstellationQuery, CuratedEdgeRel, CuratedNodeKind,
-    CuratedNodeStatus, CurationProfile, EvidenceSpan, NewCurationGeneration, NewTopic,
-    ReviewChange, ReviewReason, SourceDescriptor, SourceKey, StateStore, CONSTELLATION_MAX_EDGES,
-    CONSTELLATION_MAX_NODES, REVIEW_MAX_EXCEPTIONS, REVIEW_SAMPLE_SIZE,
+    AssertionSource, CnfRecord, ConstellationQuery, CuratedEdgeRel, CuratedMemoryQuery,
+    CuratedNodeKind, CuratedNodeStatus, CurationProfile, EvidenceSpan, NewCurationGeneration,
+    NewTopic, ReviewChange, ReviewReason, SourceDescriptor, SourceKey, StateStore,
+    CONSTELLATION_MAX_EDGES, CONSTELLATION_MAX_NODES, MEMORY_FIND_MAX_CHARS, MEMORY_LIST_MAX_ITEMS,
+    REVIEW_MAX_EXCEPTIONS, REVIEW_SAMPLE_SIZE,
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -972,4 +973,229 @@ fn ui2_05_node_resolves_to_the_conversations_its_current_revision_cites() {
         .curated_node_evidence_conversations("sibambo/decision/rust")
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn wp09_7_constellation_node_returns_edge_evidence_without_raw_source_ids() {
+    let fx = fixture();
+    let long_quote = "q".repeat(300);
+    publish(
+        &fx.db,
+        "gen:edge-ev",
+        "topic:sibambo",
+        &[
+            upsert(
+                "sibambo/decision/rust-port",
+                CuratedNodeKind::Decision,
+                "Port to Rust",
+                &fx.s1,
+                0,
+            ),
+            upsert(
+                "sibambo/concept/bom",
+                CuratedNodeKind::Concept,
+                "Bill of materials",
+                &fx.s1,
+                0,
+            ),
+            upsert(
+                "sibambo/fact/speed",
+                CuratedNodeKind::Fact,
+                "Faster startup",
+                &fx.s1,
+                0,
+            ),
+            CnfRecord::Link {
+                from: "sibambo/decision/rust-port".into(),
+                rel: CuratedEdgeRel::About,
+                to: "sibambo/concept/bom".into(),
+                evidence: vec![
+                    span(&fx.s1, 2, Some("Rust owns the BOM schema")),
+                    span(&fx.s2, 4, Some(&long_quote)),
+                ],
+                confidence: Some(0.9),
+            },
+            CnfRecord::Link {
+                from: "sibambo/fact/speed".into(),
+                rel: CuratedEdgeRel::Supports,
+                to: "sibambo/decision/rust-port".into(),
+                evidence: vec![span(&fx.s1, 3, None)],
+                confidence: Some(0.8),
+            },
+        ],
+    );
+
+    let detail = fx
+        .db
+        .constellation_node("sibambo/decision/rust-port")
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.relations.len(), 2);
+
+    let about = detail
+        .relations
+        .iter()
+        .find(|r| r.rel == CuratedEdgeRel::About)
+        .unwrap();
+    assert!(about.outgoing);
+    assert_eq!(about.evidence.source_count, 2);
+    assert_eq!(about.evidence.passage_count, 2);
+    assert_eq!(about.evidence.quotes.len(), 2);
+    assert_eq!(about.evidence.quotes[0], "Rust owns the BOM schema");
+    assert_eq!(about.evidence.quotes[1].chars().count(), 240);
+
+    let supports = detail
+        .relations
+        .iter()
+        .find(|r| r.rel == CuratedEdgeRel::Supports)
+        .unwrap();
+    assert!(!supports.outgoing);
+    assert_eq!(supports.evidence.source_count, 1);
+    assert_eq!(supports.evidence.passage_count, 1);
+    assert!(supports.evidence.quotes.is_empty());
+
+    let json = serde_json::to_string(&detail).unwrap();
+    assert!(!json.contains(&fx.s1) && !json.contains(&fx.s2) && !json.contains("b3:"));
+
+    // Redacting s2 hides the edge that cites s2 while keeping the s1-only edge.
+    tombstone(&fx.path, &fx.s2);
+    let after = fx
+        .db
+        .constellation_node("sibambo/decision/rust-port")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.relations.len(), 1);
+    assert_eq!(after.relations[0].rel, CuratedEdgeRel::Supports);
+}
+
+#[test]
+fn wp09_7_curated_memory_list_unifies_memory_with_curated_nodes() {
+    let fx = fixture();
+    let empty = fx
+        .db
+        .curated_memory_list(&CuratedMemoryQuery::default())
+        .unwrap();
+    assert!(empty.store_empty);
+    assert_eq!(empty.total, 0);
+    assert!(empty.items.is_empty());
+
+    let mut with_alias = upsert(
+        "sibambo/concept/bom",
+        CuratedNodeKind::Concept,
+        "Bill of materials",
+        &fx.s1,
+        0,
+    );
+    if let CnfRecord::Upsert { body, aliases, .. } = &mut with_alias {
+        *body = Some("Covers timber and steel takeoffs.".into());
+        *aliases = vec!["BOM ledger".into()];
+    }
+    publish(
+        &fx.db,
+        "gen:m1",
+        "topic:sibambo",
+        &[
+            upsert(
+                "sibambo/decision/rust-port",
+                CuratedNodeKind::Decision,
+                "Port to Rust",
+                &fx.s1,
+                0,
+            ),
+            with_alias,
+        ],
+    );
+    publish(
+        &fx.db,
+        "gen:m2",
+        "topic:garden",
+        &[upsert(
+            "garden/fact/tomatoes",
+            CuratedNodeKind::Fact,
+            "Tomatoes need sun",
+            &fx.s2,
+            0,
+        )],
+    );
+    // Staged records stay hidden.
+    generation(
+        &fx.db,
+        "gen:m-draft",
+        "topic:garden",
+        CurationProfile::Detailed,
+        &[upsert(
+            "garden/fact/draft",
+            CuratedNodeKind::Fact,
+            "Unpublished draft",
+            &fx.s1,
+            0,
+        )],
+    );
+
+    let all = fx
+        .db
+        .curated_memory_list(&CuratedMemoryQuery::default())
+        .unwrap();
+    assert!(!all.store_empty);
+    assert_eq!(all.total, 3);
+    assert_eq!(all.items.len(), 3);
+    assert!(!all.truncated);
+    assert_eq!(all.topics.len(), 2);
+    assert!(all.items.iter().all(|i| i.title != "Unpublished draft"));
+
+    // Search matches title, body, alias and topic name case-insensitively.
+    for (needle, expected_key) in [
+        ("PORT TO", "sibambo/decision/rust-port"),
+        ("timber", "sibambo/concept/bom"),
+        ("bom ledger", "sibambo/concept/bom"),
+        ("home garden", "garden/fact/tomatoes"),
+    ] {
+        let found = fx
+            .db
+            .curated_memory_list(&CuratedMemoryQuery {
+                topic_slug: None,
+                query: Some(needle),
+            })
+            .unwrap();
+        assert_eq!(found.items.len(), 1, "needle={needle}");
+        assert_eq!(found.items[0].key, expected_key);
+        assert_eq!(found.total, 1);
+    }
+
+    // Topic filter + query compose cleanly.
+    let filtered = fx
+        .db
+        .curated_memory_list(&CuratedMemoryQuery {
+            topic_slug: Some("sibambo"),
+            query: Some("rust"),
+        })
+        .unwrap();
+    assert_eq!(filtered.items.len(), 1);
+    assert_eq!(filtered.items[0].key, "sibambo/decision/rust-port");
+
+    // Redaction hides nodes leaning on the redacted source.
+    tombstone(&fx.path, &fx.s2);
+    let after = fx
+        .db
+        .curated_memory_list(&CuratedMemoryQuery::default())
+        .unwrap();
+    assert_eq!(after.total, 2);
+    assert!(after.items.iter().all(|i| i.topic_slug != "garden"));
+
+    // Bounds are enforced.
+    assert!(fx
+        .db
+        .curated_memory_list(&CuratedMemoryQuery {
+            topic_slug: None,
+            query: Some(&"x".repeat(MEMORY_FIND_MAX_CHARS + 1)),
+        })
+        .is_err());
+    assert!(fx
+        .db
+        .curated_memory_list(&CuratedMemoryQuery {
+            topic_slug: Some("Bad Slug"),
+            query: None,
+        })
+        .is_err());
+    assert!(MEMORY_LIST_MAX_ITEMS >= 50);
 }

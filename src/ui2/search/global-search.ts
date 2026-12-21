@@ -243,7 +243,7 @@ export function createUi2GlobalSearch(deps: Ui2GlobalSearchDeps): Ui2GlobalSearc
     if (!invoke) return { state: "failed" };
     try {
       const rows =
-        group === "mem" ? memoryRows(await invoke<unknown>("list_memory_inspection", { query: text }))
+        group === "mem" ? memoryRows(await invoke<unknown>("list_curated_memories", { topic: null, query: text }))
           : group === "chats" ? chatRows(await invoke<unknown>("search_archive_index", { query: text, limit: RESULT_LIMIT }))
             : group === "map" ? mapRows(await invoke<unknown>("read_constellation", { find: text.slice(0, MAX_MAP_FIND_CHARS) }))
               : fileRows(await invoke<unknown>("search_document_index", { query: text, limit: RESULT_LIMIT }));
