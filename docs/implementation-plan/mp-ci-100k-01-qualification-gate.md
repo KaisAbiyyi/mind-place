@@ -1,3 +1,31 @@
+## 2026-12-22 MP-CI-100K-02: parallel native run, explicit inputs, faster indexing
+
+This section wins where older text below disagrees. What the 100K proves is unchanged: 100,000 real files, 1,000,000 search entries, one database, 10,000 files per root, unchanged raw bytes and the full integrity checks.
+
+**Order.** The 100K starts right after the 100-file smoke test. It does not wait for the native Windows run, because it uses nothing from it. `preflight` now checks identity only (frozen PR, base, head, merge commit and native contract). `prerequisite-coordination` waits for the native run next to the 100K. The `provenance` and `qualification-accepted` jobs need its success, and `attest` and `accept` also read the native results from GitHub again themselves. A failed, skipped, cancelled or missing native run therefore never leads to provenance or acceptance, even when the 100K passed first.
+
+**Only the native run failed.** Rerun *all* jobs of the native run on the same head, wait until it passes, then choose "Re-run failed jobs" on the MP-10C run. The 100K job is not repeated: provenance downloads the raw receipt of the original scale attempt. Any new commit needs a new decision by the gate as usual.
+
+**Dependabot.** Dependabot PRs behave like Drafts: cheap checks run and the 100K is PENDING. A Ready Dependabot PR still runs `100K qualification accepted`, and that job fails with a PENDING message. This is on purpose, because GitHub reports a *skipped* required check as success. Dependency updates reach `main` through one combined PR.
+
+**Inputs, policy `mp10c-workload/v3`.** The fingerprint is now an explicit list instead of "everything except docs":
+
+- the crates `archive-core`, `document-core`, `index-core`, `security-core` and `state-core` (whole folders);
+- every `Cargo.toml`, `Cargo.lock`, `rust-toolchain(.toml)`, `.cargo/`;
+- `extension/public-key.txt`, which `archive-core` compiles in;
+- `.gitattributes`, which decides the line endings of compiled-in SQL files;
+- the runner, environment and steps of the smoke and 100K jobs.
+
+UI, npm, extension code, `src-tauri` code and other crates no longer start a new 100K. After compiling, the smoke job runs `mp10c_ci_gate.py compiler-inputs`. It reads the compiler's own dependency files and fails when a repository file is not on the list, is not tracked by Git, or when the report looks incomplete. It also refuses a build script in one of our crates, because such a script can read files that the compiler does not report. The same limit applies to a third-party macro that reads a repository file without telling the compiler; none is used today. Proofs of v1 and v2 are never reused, and reuse stays inside the same PR.
+
+**Step times.** The scale receipt has two new fields, `initial_index_step_ms` and `reconciliation_step_ms`. All older fields and assertions stay.
+
+**Indexing.** One folder refresh uses one write connection and checks each object storage folder once. Every file still has its own transaction and commit with both permission checks inside, the unlock lease is checked before every transaction, any error drops the connection, and the object's full path is checked for links before it is published.
+
+**Encrypted report.** `Encrypted documents / 10000 files (REPORT ONLY, NOT 100K)` measures encrypted storage, which the app uses for new archives. Nothing depends on it and it can never replace the 100K.
+
+**Not measured yet:** no 100K has run with these changes.
+
 ## 2026-10-30 native execution identity and contract binding
 
 The independent native contract is mp-native-contract/v2, SHA-256 over canonical JSON with sorted input paths, file modes and per-file SHA-256 digests. It is separate from WORKLOAD_POLICY = mp10c-workload/v2; changing native CI, native tests, or native verifier inputs does not by itself requalify the 100K indexing workload.
@@ -63,9 +91,9 @@ The native CI workflow and MP-10C qualification workflow are separate operations
 
 1. Freeze the candidate branch and record the exact open same-repository PR number, head branch, head SHA and base SHA. Do not continue if any of these change.
 2. Dispatch the CI workflow `.github/workflows/ci.yml` on that exact candidate head branch. Supply all three required inputs: `pr_number`, `head_sha` and `base_sha`. The workflow independently resolves the live PR, rejects a closed/forked/stale candidate, and checks out that PR's synthetic merge ref. Never dispatch CI from the default branch or from a different branch.
-3. Wait for the complete CI workflow to finish successfully. Verify successful Fast developer feedback, Fast Rust compile and vault feedback, **Verify Windows product**, and the same-run/attempt native execution evidence artifact. A green workflow summary alone is insufficient.
+3. Acceptance needs the complete CI workflow to finish successfully. Verify successful Fast developer feedback, Fast Rust compile and vault feedback, **Verify Windows product**, and the same-run/attempt native execution evidence artifact. A green workflow summary alone is insufficient.
 4. Verify the actual `jobs[].labels` against the authoritative workflow-derived `runs-on` requirements and verify every required critical step conclusion. A skipped, failed, cancelled, missing or duplicate Windows Product job is NOT native PASS. For a candidate whose explicit policy requires SQLCipher (currently PR #127), also require both `SQLCipher / ubuntu-24.04` and `SQLCipher / windows-2022` jobs and their critical steps on the exact candidate.
-5. Only after those native prerequisites succeed, dispatch `.github/workflows/mp-10c-scale.yml` from the same exact candidate branch. Supply the correct `pr_number`, frozen `head_sha`, frozen `base_sha`, and explicitly select `qualification=manual` or `qualification=final`. The selected branch and all supplied identity fields must still match the live PR.
+5. The two runs may overlap (MP-CI-100K-02), but dispatch CI first so a broken candidate shows early. Then dispatch `.github/workflows/mp-10c-scale.yml` from the same exact candidate branch. Supply the correct `pr_number`, frozen `head_sha`, frozen `base_sha`, and explicitly select `qualification=manual` or `qualification=final`. The selected branch and all supplied identity fields must still match the live PR.
 6. Verify that MP-10C's coordinator reports exact-source native PASS and that final qualification remains bound to the same PR number, head repository/branch/SHA, base repository/branch/SHA, native contract policy and native contract fingerprint. A changed candidate requires restarting the sequence.
 7. Keep the bounded 80-minute coordinator wait as a fail-closed safety mechanism only. It does not start CI, and it must never be treated as a substitute for step 2.
 

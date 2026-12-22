@@ -22,6 +22,7 @@ mod curation_runs;
 mod document_objects;
 mod document_roots;
 mod document_scanner;
+mod document_write_scope;
 mod identity;
 mod memory;
 mod memory_inspection;
@@ -81,6 +82,7 @@ pub use document_roots::{
     DocumentReadScope, DocumentRoot, VirtualDocumentPath, VIRTUAL_ROOT_PREFIX,
 };
 pub use document_scanner::{DocumentScanner, ScanPolicy, ScanReport, WatchEvent};
+pub use document_write_scope::{DocumentStepTimings, StepClock};
 pub use identity::{canonical_source_id, SourceDescriptor, SourceKey};
 pub use memory::{ClaimEvidence, ClaimRevision, ClaimState, ClaimTransition};
 pub use memory_inspection::{

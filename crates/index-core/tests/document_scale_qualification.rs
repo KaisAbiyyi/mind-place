@@ -1,7 +1,7 @@
 //! MP-10C: opt-in real approved-root -> scanner -> object store -> FTS qualification.
 //! Only synthetic temporary files. Never access an owner's archive.
 #![cfg(windows)]
-use mind_place_index::documents::DocumentIndex;
+use mind_place_index::documents::{DocumentIndex, DocumentRefreshTimings};
 use mind_place_state::StateStore;
 use rusqlite::Connection;
 use serde_json::json;
@@ -83,6 +83,30 @@ fn peak_rss() -> Option<u64> {
     let success = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     (success != 0).then_some(c.peak_working_set as u64)
 }
+/// Milliseconds per step, summed over the given refreshes. Report only.
+fn step_ms(refreshes: &[DocumentRefreshTimings]) -> serde_json::Value {
+    let ms = |step: fn(&DocumentRefreshTimings) -> u64| {
+        refreshes.iter().map(step).sum::<u64>() / 1_000_000
+    };
+    json!({
+        "scan_total": ms(|t| t.scan_total_ns),
+        "scan_open_state": ms(|t| t.scan.open_state_ns),
+        "scan_open_source": ms(|t| t.scan.open_source_ns),
+        "scan_permission_checks": ms(|t| t.scan.permission_checks_ns),
+        "scan_folder_checks": ms(|t| t.scan.folder_checks_ns),
+        "scan_read_and_hash": ms(|t| t.scan.read_and_hash_ns),
+        "scan_object_write": ms(|t| t.scan.object_write_ns),
+        "scan_begin": ms(|t| t.scan.begin_ns),
+        "scan_state_write": ms(|t| t.scan.state_write_ns),
+        "scan_commit": ms(|t| t.scan.commit_ns),
+        "index_open": ms(|t| t.open_index_ns),
+        "index_permission_checks": ms(|t| t.permission_checks_ns),
+        "index_read_and_hash": ms(|t| t.read_and_hash_ns),
+        "index_extract": ms(|t| t.extract_ns),
+        "index_search_insert": ms(|t| t.search_insert_ns),
+        "index_commit": ms(|t| t.commit_ns),
+    })
+}
 fn median_us(mut f: impl FnMut()) -> u128 {
     f();
     let mut samples = Vec::new();
@@ -141,9 +165,11 @@ fn qualifies_document_scale() {
     let mut actual_files = 0;
     let mut actual_chunks = 0;
     let mut per_root_index_ms = Vec::new();
+    let mut index_steps = Vec::new();
     for id in &ids {
         let root_started = Instant::now();
-        let report = index.refresh_root(&state, id, || Ok(())).unwrap();
+        let (report, steps) = index.refresh_root_timed(&state, id, || Ok(())).unwrap();
+        index_steps.push(steps);
         assert_eq!(
             report.skipped_files,
             0,
@@ -189,7 +215,9 @@ fn qualifies_document_scale() {
         );
     });
     let started = Instant::now();
-    let again = index.refresh_root(&state, &ids[0], || Ok(())).unwrap();
+    let (again, again_steps) = index
+        .refresh_root_timed(&state, &ids[0], || Ok(()))
+        .unwrap();
     let reconciliation_first_root_ms = started.elapsed().as_millis();
     println!(
         "MP_10C_PROGRESS phase=reconciliation files={} elapsed_ms={}",
@@ -232,19 +260,96 @@ fn qualifies_document_scale() {
         "generation_ms": generation_ms, "initial_index_ms": initial_index_ms,
         "per_root_index_ms": per_root_index_ms,
         "reconciliation_first_root_ms": reconciliation_first_root_ms,
+        "initial_index_step_ms": step_ms(&index_steps),
+        "reconciliation_step_ms": step_ms(&[again_steps]),
         "evidence_search_median_us": query_median_us, "state_and_fts_reopen_ms": reopen_ms,
         "peak_process_working_set_bytes": peak_rss(),
         "index_disk_bytes": db_bytes(&index_path), "state_disk_bytes": db_bytes(&state_path),
         "fixture_sha256": raw_hash, "raw_bytes_unchanged": true, "sqlite_and_fts_integrity": "pass",
         "owner_device": "NOT_RUN", "webview_cold_start": "NOT_RUN"
     });
-    let output = serde_json::to_string_pretty(&report).unwrap();
-    println!("MP_10C_RECEIPT {output}");
-    if let Ok(location) = env::var("MP_10C_RECEIPT") {
+    write_receipt("MP_10C_RECEIPT", &report);
+}
+fn write_receipt(name: &str, report: &serde_json::Value) {
+    let output = serde_json::to_string_pretty(report).unwrap();
+    println!("{name} {output}");
+    if let Ok(location) = env::var(name) {
         let path = PathBuf::from(location);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, format!("{output}\n")).unwrap();
     }
+}
+
+/// MP-CI-100K-02 H7: the storage people really use is encrypted. Report only:
+/// it has its own schema and receipt and can never stand in for the 100K tier.
+#[cfg(feature = "sqlcipher-preview")]
+#[test]
+#[ignore = "explicit report-only encrypted 10000-document run"]
+fn reports_encrypted_document_scale() {
+    use mind_place_index::vault_archive::VaultCaptureStore;
+    use mind_place_security::{vault::CryptoVault, SecurityGate};
+    let files: usize = env::var("MP_10C_ENCRYPTED_FILES")
+        .expect("set MP_10C_ENCRYPTED_FILES")
+        .parse()
+        .unwrap();
+    assert!([100, ROOT_MAX].contains(&files), "never silently downscale");
+    let home = tempfile::tempdir().unwrap();
+    let gate = SecurityGate::open(home.path().join("security.json")).unwrap();
+    gate.initialize(b"synthetic-scale-vault-secret").unwrap();
+    let lease = gate.require_unlocked().unwrap();
+    let (vault, _recovery, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+    let root = home.path().join("vault");
+    manifest.persist_new(&root).unwrap();
+    let docs = home.path().join("approved-00");
+    fs::create_dir(&docs).unwrap();
+    for file in 0..files {
+        fs::write(filename(&docs, file), fixture(0, file, file == files - 1)).unwrap();
+    }
+    let raw_hash = hash_files(std::slice::from_ref(&docs), files);
+    let archive = VaultCaptureStore::open(&root, vault, &gate, lease).unwrap();
+    let state = archive.open_state_store().unwrap();
+    let id = state.register_document_root(&docs).unwrap().id;
+    state.approve_document_root(&id).unwrap();
+    let index = archive.open_document_index().unwrap();
+    let mut elapsed = Vec::new();
+    let mut steps = Vec::new();
+    for _ in 0..2 {
+        let started = Instant::now();
+        let (report, timings) = index
+            .refresh_root_timed(&state, &id, || {
+                gate.validate_lease(lease)
+                    .map_err(|_| mind_place_index::IndexError::Revoked)
+            })
+            .unwrap();
+        elapsed.push(started.elapsed().as_millis());
+        steps.push(timings);
+        assert_eq!((report.indexed_files, report.skipped_files), (files, 0));
+        assert_eq!(report.indexed_chunks, files * SECTIONS);
+    }
+    for needle in ["mp10cfirstneedle", "mp10clastneedle"] {
+        let hits = index.search(&state, needle, 5, || Ok(())).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+    for name in ["state.sqlite3", "document-index.sqlite3"] {
+        let head = fs::read(root.join(name)).unwrap();
+        assert!(
+            !head.starts_with(b"SQLite format 3\0"),
+            "{name} is not encrypted"
+        );
+    }
+    assert_eq!(hash_files(std::slice::from_ref(&docs), files), raw_hash);
+    write_receipt(
+        "MP_10C_ENCRYPTED_RECEIPT",
+        &json!({
+            "schema": "mind-place-mp10c-encrypted-scale-report/v1",
+            "fixture": "synthetic-only", "storage": "encrypted", "qualification": "REPORT_ONLY",
+            "platform": env::consts::OS, "target_files": files,
+            "initial_index_ms": elapsed[0], "reconciliation_ms": elapsed[1],
+            "initial_index_step_ms": step_ms(&steps[..1]),
+            "reconciliation_step_ms": step_ms(&steps[1..]),
+            "peak_process_working_set_bytes": peak_rss(), "raw_bytes_unchanged": true
+        }),
+    );
 }

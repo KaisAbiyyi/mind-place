@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MP-CI-100K-01: fail-closed, source-bound qualification reuse for MP-10C.
+"""MP-CI-100K-01/02: fail-closed, source-bound qualification reuse for MP-10C.
 
 Only the original Windows 100,000-document job may mint an accepted provenance
 receipt. An unrelated PR push may reuse that proof, but is never itself called a
@@ -25,7 +25,7 @@ import zipfile
 import mp10c_native_contract as native_contract
 
 SCHEMA = "mind-place-mp10c-qualification/v2"
-WORKLOAD_POLICY = "mp10c-workload/v2"  # Verified native scale semantics + production inputs.
+WORKLOAD_POLICY = "mp10c-workload/v3"  # Explicit compiler inputs + Windows scale execution contract.
 ARTIFACT = "mp10c-qualified-100000"
 WORKFLOW = "mp-10c-scale.yml"
 FULL_JOB = "Windows approved documents / 100000 files"
@@ -35,30 +35,34 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 
 
-def excluded(path: str, *, legacy: bool = False) -> bool:
-    """Non-workload paths are policy inputs, not excuses to trust old evidence.
+# Every tracked file that can change what the 100K test compiles or runs. The
+# smoke job proves this list against the compiler's own dependency files
+# (`compiler-inputs`), so a new unlisted input fails the gate instead of being
+# silently ignored. Whole crate folders are listed on purpose.
+WORKLOAD_CRATES = ("archive-core", "document-core", "index-core", "security-core", "state-core")
+WORKLOAD_PREFIXES = tuple(f"crates/{name}/" for name in WORKLOAD_CRATES) + (".cargo/",)
+WORKLOAD_FILES = frozenset({
+    "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
+    "extension/public-key.txt",
+    ".gitattributes",  # Decides the checked-out bytes of include_str! inputs.
+})
+SCALE_WORKFLOW_PATH = ".github/workflows/mp-10c-scale.yml"  # Hashed as a contract, not as a blob.
+# Proof that the compiler report was really read, not empty or misparsed.
+COMPILER_ANCHORS = frozenset(f"crates/{name}/src/lib.rs" for name in WORKLOAD_CRATES) | {
+    "crates/index-core/tests/document_scale_qualification.rs", "extension/public-key.txt"}
 
-    Legacy v1 included the validator, gate tests and the entire scale workflow.
-    v2 instead separately commits to immutable scale runner/test job semantics.
-    """
-    common = (path.startswith("docs/")
-              or path in {"README.md", "LICENSE", "LICENSE.md", "CHANGELOG.md"}
-              or path.startswith(".github/ISSUE_TEMPLATE/")
-              or path.startswith(".github/DISCUSSION_TEMPLATE/")
-              or path in {".github/PULL_REQUEST_TEMPLATE.md", ".github/workflows/ci.yml"}
-              or (path.startswith(".github/workflows/") and
-                  path != ".github/workflows/mp-10c-scale.yml"))
-    return common or (not legacy and path in {
-        "scripts/mp10c_ci_gate.py", "scripts/tests/test_mp10c_ci_gate.py",
-        "scripts/tests/test_mp10c_native_contract.py",
-        "scripts/mp10c_prerequisite_wait.py", "scripts/mp10c_native_contract.py",
-        ".github/workflows/mp-10c-scale.yml"})
+
+def workload_input(path: str) -> bool:
+    """True when a tracked path is an input of the 100K workload."""
+    return (path in WORKLOAD_FILES or path.startswith(WORKLOAD_PREFIXES)
+            # Cargo reads the manifest of every workspace member.
+            or path.endswith("/Cargo.toml"))
 
 
 def scale_workflow_signature(contents: bytes) -> bytes:
-    """Hash the existing mp10c-workload/v2 Windows smoke + full workload contract.
+    """Hash the Windows smoke + full workload execution contract.
 
-    This preserves the v2 workload boundary. Native workflow-wide execution
+    Native workflow-wide execution
     semantics (timeouts, dependencies, environment and evidence jobs) are
     separately bound by mp10c_native_contract and are not mixed into workload
     identity. Only approved identity keys in document-scale's job-level env
@@ -138,7 +142,7 @@ def fingerprint(root: str = ".") -> str:
         if stage != b"0":
             raise ValueError("Unmerged index: refusing fingerprint")
         entries.append((mode, oid, path_bytes))
-        if path_bytes == b".github/workflows/mp-10c-scale.yml":
+        if path_bytes == SCALE_WORKFLOW_PATH.encode():
             scale_sha = oid
     scale = (subprocess.check_output(["git", "cat-file", "blob", scale_sha], cwd=root)
              if scale_sha else None)
@@ -146,9 +150,8 @@ def fingerprint(root: str = ".") -> str:
 
 
 def fingerprint_entries(entries: list[tuple[bytes, bytes, bytes]], *,
-                        legacy: bool = False, scale_workflow: bytes | None = None) -> str:
-    digest = hashlib.sha256(
-        b"mp10c-effective-inputs/v1\0" if legacy else b"mp10c-workload-inputs/v2\0")
+                        scale_workflow: bytes | None = None) -> str:
+    digest = hashlib.sha256(b"mp10c-workload-inputs/v3\0")
     included = 0
     seen = set()
     for mode, oid, path_bytes in sorted(entries, key=lambda item: item[2]):
@@ -157,15 +160,62 @@ def fingerprint_entries(entries: list[tuple[bytes, bytes, bytes]], *,
         seen.add(path_bytes)
         if not HEX40.fullmatch(oid.decode("ascii")):
             raise ValueError("Invalid effective tree object")
-        if excluded(path_bytes.decode("utf-8", errors="surrogateescape"), legacy=legacy):
+        if not workload_input(path_bytes.decode("utf-8", errors="surrogateescape")):
             continue
         digest.update(mode + b"\0" + oid + b"\0" + path_bytes + b"\0")
         included += 1
     if not included:
         raise ValueError("Empty workload set: refusing fingerprint")
-    if not legacy and scale_workflow is not None:
+    if scale_workflow is not None:
         digest.update(b"mp10c-scale-execution-contract\0" + scale_workflow_signature(scale_workflow))
     return digest.hexdigest()
+
+
+def dep_info_sources(text: str) -> set[str]:
+    """Source files named by one rustc dep-info file (its `path:` phony rules)."""
+    found = set()
+    for line in text.splitlines():
+        if not line.startswith("#") and line.endswith(":"):
+            found.add(line[:-1].replace("\\ ", " "))
+    return found
+
+
+def compiler_inputs(target_dir: Path, root: Path) -> set[str]:
+    """Repository files the compiler reports using, from every dep-info file.
+
+    Registry crates live outside the repository and are pinned by Cargo.lock.
+    A workspace build script is refused: it can read files that no dep-info
+    file reports, so the input list could not be proven any more.
+    """
+    root = root.resolve()
+    target = target_dir.resolve()
+    dep_files = sorted(target.rglob("*.d"))
+    if not dep_files:
+        raise ValueError("No compiler dependency files found")
+    inputs = set()
+    for dep_file in dep_files:
+        for source in dep_info_sources(dep_file.read_text(encoding="utf-8")):
+            path = Path(os.path.normpath(root / source.replace("\\", "/")))
+            if path.is_relative_to(target) or not path.is_relative_to(root):
+                continue
+            relative = path.relative_to(root).as_posix()
+            if dep_file.relative_to(target).parts[1:2] == ("build",):
+                raise ValueError("Workspace build script has unprovable inputs: " + relative)
+            inputs.add(relative)
+    return inputs
+
+
+def check_compiler_inputs(inputs: set[str], tracked: set[str]) -> None:
+    missing = sorted(COMPILER_ANCHORS - inputs)
+    if missing:
+        raise ValueError("Compiler report is incomplete; missing: " + ", ".join(missing))
+    untracked = sorted(inputs - tracked)
+    if untracked:
+        raise ValueError("Compiler used files outside the Git tree: " + ", ".join(untracked))
+    unlisted = sorted(path for path in inputs if not workload_input(path))
+    if unlisted:
+        raise ValueError("Compiler used files missing from the workload input list: "
+                         + ", ".join(unlisted))
 
 
 def require_raw_receipt(obj: dict, tier: int = 100000) -> None:
@@ -195,8 +245,7 @@ def validate_proof(proof: dict, raw_bytes: bytes, *, run: dict, artifact: dict,
                    pr: int, repo: str, desired: str) -> None:
     if not isinstance(proof, dict) or proof.get("schema") != SCHEMA:
         raise ValueError("Missing/invalid provenance schema")
-    policy = proof.get("fingerprint_policy", "legacy/v1")
-    if policy not in {"legacy/v1", WORKLOAD_POLICY}:
+    if proof.get("fingerprint_policy") != WORKLOAD_POLICY:  # v1/v2 proofs are never reused.
         raise ValueError("Unknown/untrusted fingerprint policy")
     source = proof.get("checkout_sha")
     if not isinstance(source, str) or not HEX40.fullmatch(source):
@@ -225,7 +274,7 @@ def validate_proof(proof: dict, raw_bytes: bytes, *, run: dict, artifact: dict,
     if (not HEX64.fullmatch(desired)
             or not isinstance(proof.get("input_fingerprint"), str)
             or not HEX64.fullmatch(proof["input_fingerprint"])
-            or (policy == WORKLOAD_POLICY and proof["input_fingerprint"] != desired)):
+            or proof["input_fingerprint"] != desired):
         raise ValueError("Relevant workload policy/source mismatch")
     if proof.get("raw_receipt_sha256") != hashlib.sha256(raw_bytes).hexdigest():
         raise ValueError("Raw acceptance receipt does not match provenance hash")
@@ -564,12 +613,10 @@ def verify_source_tree(proof: dict, run: dict, *, repo: str, pr: int, desired: s
     scale_bytes = base64.b64decode(blob["content"], validate=False)
     if hashlib.sha1(b"blob " + str(len(scale_bytes)).encode() + b"\0" + scale_bytes).hexdigest() != source_scale:
         raise ValueError("Workflow blob differs from its Git object identity")
-    policy = proof.get("fingerprint_policy", "legacy/v1")
-    original = fingerprint_entries(entries, legacy=(policy == "legacy/v1"),
-                                   scale_workflow=scale_bytes if policy != "legacy/v1" else None)
+    original = fingerprint_entries(entries, scale_workflow=scale_bytes)
     if original != proof["input_fingerprint"]:
         raise ValueError("Original attested fingerprint does not match GitHub tree")
-    if fingerprint_entries(entries, scale_workflow=scale_bytes) != desired:
+    if original != desired:
         raise ValueError("Qualified production workload/Windows execution semantics changed")
     return scale_bytes
 
@@ -848,6 +895,86 @@ def require_prerequisites(runs: list[dict], candidate: dict, *, repo: str,
             raise ValueError("Frozen candidate lacks exact successful native workflow jobs/steps: " + path)
 
 
+def verify_candidate_identity(*, event: str, repo: str, checkout: str, token: str) -> tuple[dict, str]:
+    """Bind this checkout to the frozen, still-live PR candidate.
+
+    Checks identity only: it says nothing about native results. Returns the
+    candidate and its recomputed native contract fingerprint.
+    """
+    candidate = candidate_from_env()
+    if event == "pull_request":
+        check_merge_source(expected_source=candidate["head"], expected_base=candidate["base_sha"])
+        native_revision = "HEAD"
+        native_checkout = checkout
+    elif event == "workflow_dispatch":
+        payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+        target = resolve_target(event=event, payload=payload, repo=repo,
+                                sha=os.environ["GITHUB_SHA"], ref=os.environ["GITHUB_REF"],
+                                token=token)
+        if any(target[k] != candidate[k] for k in (
+                "pr", "head", "branch", "head_repo", "base_repo", "base_branch", "base_sha")):
+            raise ValueError("Dispatch candidate differs from frozen PR identity")
+        subprocess.check_call(["git", "fetch", "--no-tags", "origin",
+                               f"refs/pull/{candidate['pr']}/merge"])
+        check_merge_source(expected_source=candidate["head"],
+                           expected_base=candidate["base_sha"], revision="FETCH_HEAD")
+        native_revision = "FETCH_HEAD"
+        native_checkout = subprocess.check_output(
+            ["git", "rev-parse", native_revision], text=True).strip()
+    else:
+        raise ValueError("100K qualification requires an explicitly bound PR candidate")
+    if native_checkout != candidate["checkout_sha"]:
+        raise ValueError("Native merge checkout differs from frozen candidate")
+    contract_fp = native_contract.native_contract_fingerprint(
+        ".", repo, candidate["pr"], revision=native_revision)
+    if (os.environ.get("NATIVE_CONTRACT_FINGERPRINT") != contract_fp
+            or os.environ.get("NATIVE_CONTRACT_POLICY") != native_contract.POLICY):
+        raise ValueError("Native execution contract fingerprint changed")
+    require_live_candidate(repo, candidate, token)
+    return candidate, contract_fp
+
+
+def verify_native_results(repo: str, candidate: dict, contract_fp: str, token: str) -> None:
+    """Require finished, successful native runs for the exact candidate.
+
+    Called before provenance and again before acceptance, never before the
+    100K starts. It reads GitHub itself instead of trusting a job result.
+    """
+    vault = native_contract.requires_sqlcipher(repo, candidate["pr"])
+    runs = []
+    expected_total = None
+    for page in range(1, 4):
+        response = api_json(
+            f"https://api.github.com/repos/{repo}/actions/runs?head_sha={candidate['head']}&per_page=100&page={page}",
+            token)
+        page_runs = response.get("workflow_runs", [])
+        total = response.get("total_count")
+        if (not isinstance(page_runs, list) or type(total) is not int
+                or (expected_total is not None and total != expected_total)):
+            raise ValueError("Malformed/inconsistent native workflow run listing")
+        expected_total = total
+        runs.extend(page_runs)
+        if len(page_runs) < 100:
+            break
+        if page == 3:
+            raise ValueError("Native workflow run pagination exceeded bounded evidence window")
+    if expected_total != len(runs):
+        raise ValueError("Incomplete native workflow run listing")
+
+    def fetch_prerequisite_jobs(run):
+        return api_json(
+            f"https://api.github.com/repos/{repo}/actions/runs/{run['id']}"
+            f"/attempts/{run['run_attempt']}/jobs?per_page=100", token)
+
+    def fetch_evidence(run):
+        return fetch_native_evidence(run, repo=repo, token=token)
+
+    require_prerequisites(
+        runs, candidate, repo=repo, vault=vault, contract_fingerprint=contract_fp,
+        fetch_jobs=fetch_prerequisite_jobs, fetch_evidence=fetch_evidence)
+    require_live_candidate(repo, candidate, token)
+
+
 def write_output(path: str, values: dict[str, str]) -> None:
     with open(path, "a", encoding="utf-8") as f:
         for k, v in values.items():
@@ -858,13 +985,21 @@ def write_output(path: str, values: dict[str, str]) -> None:
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("command", choices=("decide", "attest", "accept", "preflight", "fingerprint"))
+    p.add_argument("command", choices=("decide", "attest", "accept", "preflight", "fingerprint",
+                                       "compiler-inputs"))
     p.add_argument("--output")
     p.add_argument("--receipt")
+    p.add_argument("--target-dir", default="target")
     args = p.parse_args()
     fp = fingerprint()
     if args.command == "fingerprint":
         print(fp)
+        return 0
+    if args.command == "compiler-inputs":
+        inputs = compiler_inputs(Path(args.target_dir), Path("."))
+        tracked = set(subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0"))
+        check_compiler_inputs(inputs, tracked)
+        print(f"Workload input list covers all {len(inputs)} repository files the compiler used")
         return 0
     event = os.environ["GITHUB_EVENT_NAME"]
     repo = os.environ["GITHUB_REPOSITORY"]
@@ -873,70 +1008,10 @@ def main() -> int:
     if args.command == "preflight":
         if os.environ.get("EXPECTED_FINGERPRINT") != fp:
             raise ValueError("Preflight workload fingerprint changed")
-        token = os.environ["GH_TOKEN"]
-        candidate = candidate_from_env()
-        if event == "pull_request":
-            check_merge_source(expected_source=candidate["head"], expected_base=candidate["base_sha"])
-            native_revision = "HEAD"
-            native_checkout = checkout
-        elif event == "workflow_dispatch":
-            payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-            target = resolve_target(event=event, payload=payload, repo=repo,
-                                    sha=os.environ["GITHUB_SHA"], ref=os.environ["GITHUB_REF"],
-                                    token=token)
-            if any(target[k] != candidate[v] for k, v in (
-                ("pr", "pr"), ("head", "head"), ("branch", "branch"),
-                ("head_repo", "head_repo"), ("base_repo", "base_repo"),
-                ("base_branch", "base_branch"), ("base_sha", "base_sha"))):
-                raise ValueError("Dispatch candidate differs from frozen PR identity")
-            subprocess.check_call(["git", "fetch", "--no-tags", "origin",
-                                   f"refs/pull/{candidate['pr']}/merge"])
-            check_merge_source(expected_source=candidate["head"],
-                               expected_base=candidate["base_sha"], revision="FETCH_HEAD")
-            native_revision = "FETCH_HEAD"
-            native_checkout = subprocess.check_output(
-                ["git", "rev-parse", native_revision], text=True).strip()
-        else:
-            raise ValueError("Native prerequisites require an explicitly bound PR candidate")
-        if native_checkout != candidate["checkout_sha"]:
-            raise ValueError("Native merge checkout differs from frozen candidate")
-        vault = native_contract.requires_sqlcipher(repo, candidate["pr"])
-        contract_fp = native_contract.native_contract_fingerprint(
-            ".", repo, candidate["pr"], revision=native_revision)
-        if (os.environ.get("NATIVE_CONTRACT_FINGERPRINT") != contract_fp
-                or os.environ.get("NATIVE_CONTRACT_POLICY") != native_contract.POLICY):
-            raise ValueError("Native execution contract fingerprint changed")
-        require_live_candidate(repo, candidate, token)
-        runs = []
-        expected_total = None
-        for page in range(1, 4):
-            response = api_json(
-                f"https://api.github.com/repos/{repo}/actions/runs?head_sha={candidate['head']}&per_page=100&page={page}",
-                token)
-            page_runs = response.get("workflow_runs", [])
-            total = response.get("total_count")
-            if (not isinstance(page_runs, list) or type(total) is not int
-                    or (expected_total is not None and total != expected_total)):
-                raise ValueError("Malformed/inconsistent native workflow run listing")
-            expected_total = total
-            runs.extend(page_runs)
-            if len(page_runs) < 100:
-                break
-            if page == 3:
-                raise ValueError("Native workflow run pagination exceeded bounded evidence window")
-        if expected_total != len(runs):
-            raise ValueError("Incomplete native workflow run listing")
-        def fetch_prerequisite_jobs(run):
-            return api_json(
-                f"https://api.github.com/repos/{repo}/actions/runs/{run['id']}"
-                f"/attempts/{run['run_attempt']}/jobs?per_page=100", token)
-        def fetch_evidence(run):
-            return fetch_native_evidence(run, repo=repo, token=token)
-        require_prerequisites(
-            runs, candidate, repo=repo, vault=vault, contract_fingerprint=contract_fp,
-            fetch_jobs=fetch_prerequisite_jobs, fetch_evidence=fetch_evidence)
-        require_live_candidate(repo, candidate, token)
-        print("Exact frozen PR/base/head identity and native execution prerequisites verified; full qualification may start")
+        verify_candidate_identity(event=event, repo=repo, checkout=checkout,
+                                  token=os.environ["GH_TOKEN"])
+        print("Exact frozen PR/base/head identity verified; the 100K may start. "
+              "Native results are still required before provenance and acceptance")
         return 0
 
     if args.command == "accept":
@@ -944,6 +1019,9 @@ def main() -> int:
             raise ValueError("Acceptance checkout differs from gate inputs")
         native_result = os.environ.get("NATIVE_PREREQUISITE_RESULT")
         require_native_coordination_result(native_result)
+        candidate, contract_fp = verify_candidate_identity(
+            event=event, repo=repo, checkout=checkout, token=os.environ["GH_TOKEN"])
+        verify_native_results(repo, candidate, contract_fp, os.environ["GH_TOKEN"])
         token, pr, run_id = os.environ["GH_TOKEN"], int(os.environ["PR_NUMBER"]), int(os.environ["GITHUB_RUN_ID"])
         current = api_json(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}", token)
         fresh_candidate = validated_candidate(current, token=token, repo=repo, pr=pr, desired=fp,
@@ -968,40 +1046,11 @@ def main() -> int:
         if not args.receipt or not args.output:
             p.error("attest requires --receipt and --output")
         receipt = Path(args.receipt).read_bytes()
-        candidate = candidate_from_env()
+        require_native_coordination_result(os.environ.get("NATIVE_PREREQUISITE_RESULT"))
         token = os.environ["GH_TOKEN"]
-        require_live_candidate(repo, candidate, token)
-        if event == "pull_request":
-            check_merge_source(expected_source=candidate["head"],
-                               expected_base=candidate["base_sha"])
-            native_revision = "HEAD"
-            native_checkout = checkout
-        elif event == "workflow_dispatch":
-            payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-            target = resolve_target(event=event, payload=payload, repo=repo,
-                                    sha=os.environ["GITHUB_SHA"], ref=os.environ["GITHUB_REF"],
-                                    token=token)
-            if any(target[k] != candidate[v] for k, v in (
-                ("pr", "pr"), ("head", "head"), ("branch", "branch"),
-                ("head_repo", "head_repo"), ("base_repo", "base_repo"),
-                ("base_branch", "base_branch"), ("base_sha", "base_sha"))):
-                raise ValueError("Attestation candidate differs from frozen PR identity")
-            subprocess.check_call(["git", "fetch", "--no-tags", "origin",
-                                   f"refs/pull/{candidate['pr']}/merge"])
-            check_merge_source(expected_source=candidate["head"],
-                               expected_base=candidate["base_sha"], revision="FETCH_HEAD")
-            native_revision = "FETCH_HEAD"
-            native_checkout = subprocess.check_output(
-                ["git", "rev-parse", native_revision], text=True).strip()
-        else:
-            raise ValueError("100K provenance requires an explicitly bound PR candidate")
-        if native_checkout != candidate["checkout_sha"]:
-            raise ValueError("Attestation native merge checkout differs from frozen candidate")
-        contract_fp = native_contract.native_contract_fingerprint(
-            ".", repo, candidate["pr"], revision=native_revision)
-        if (os.environ.get("NATIVE_CONTRACT_FINGERPRINT") != contract_fp
-                or os.environ.get("NATIVE_CONTRACT_POLICY") != native_contract.POLICY):
-            raise ValueError("Native execution contract changed before provenance attestation")
+        candidate, contract_fp = verify_candidate_identity(
+            event=event, repo=repo, checkout=checkout, token=token)
+        verify_native_results(repo, candidate, contract_fp, token)
         proof = make_proof(
             receipt=receipt, source=checkout,
             run_id=int(os.environ["GITHUB_RUN_ID"]),

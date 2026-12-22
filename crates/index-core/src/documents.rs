@@ -9,8 +9,8 @@ use mind_place_security::{
     vault::CryptoVault, vault_fence::VaultWriterFence, SecurityGate, UnlockLease,
 };
 use mind_place_state::{
-    CipherKey, DocumentObjectStore, DocumentScanner, ScanPolicy, StateError, StateStore,
-    VirtualDocumentPath,
+    CipherKey, DocumentObjectStore, DocumentScanner, DocumentStepTimings, ScanPolicy, StateError,
+    StateStore, StepClock, VirtualDocumentPath,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
@@ -128,6 +128,22 @@ pub struct DocumentIndexReport {
     pub generation: i64,
     #[serde(skip_serializing_if = "DocumentSkipBreakdown::is_empty")]
     pub skip_breakdown: DocumentSkipBreakdown,
+}
+
+/// Where one `refresh_root` spent its time, in nanoseconds. Measurement only:
+/// kept out of `DocumentIndexReport`, and free of paths and document text.
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct DocumentRefreshTimings {
+    /// Whole folder scan, including listing; `scan` splits its per-file work.
+    pub scan_total_ns: u64,
+    pub scan: DocumentStepTimings,
+    pub open_index_ns: u64,
+    pub permission_checks_ns: u64,
+    pub read_and_hash_ns: u64,
+    /// Parsing, including the permission polls the parser makes.
+    pub extract_ns: u64,
+    pub search_insert_ns: u64,
+    pub commit_ns: u64,
 }
 
 /// Bounded, freshly verified owner-only extracted source preview.
@@ -376,9 +392,27 @@ impl DocumentIndex {
         &self,
         state: &StateStore,
         root_id: &str,
-        mut check: impl FnMut() -> Result<()>,
+        check: impl FnMut() -> Result<()>,
     ) -> Result<DocumentIndexReport> {
-        self.refresh_root_with_limits(state, root_id, ExtractionLimits::default(), &mut check)
+        Ok(self.refresh_root_timed(state, root_id, check)?.0)
+    }
+
+    /// `refresh_root` plus the time each step took.
+    pub fn refresh_root_timed(
+        &self,
+        state: &StateStore,
+        root_id: &str,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<(DocumentIndexReport, DocumentRefreshTimings)> {
+        let mut timings = DocumentRefreshTimings::default();
+        let report = self.refresh_root_with_limits(
+            state,
+            root_id,
+            ExtractionLimits::default(),
+            &mut timings,
+            &mut check,
+        )?;
+        Ok((report, timings))
     }
 
     fn refresh_root_with_limits(
@@ -386,8 +420,10 @@ impl DocumentIndex {
         state: &StateStore,
         root_id: &str,
         limits: ExtractionLimits,
+        timings: &mut DocumentRefreshTimings,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<DocumentIndexReport> {
+        let mut clock = StepClock::start();
         check()?;
         // One approved-root generation spans scanner object/state publication
         // and the FTS transaction below. A per-connection fence alone permits
@@ -406,6 +442,8 @@ impl DocumentIndex {
         let uris = scanner
             .current_uris(root_id, || lease(check))?
             .ok_or(IndexError::InvalidEvidence)?;
+        timings.scan = scanner.last_timings();
+        clock.lap(&mut timings.scan_total_ns);
         let objects = self.objects(state)?;
         // Read-only authority checks of this refresh reuse one connection that
         // lives only until this function returns (dropped on any error).
@@ -433,6 +471,7 @@ impl DocumentIndex {
             generation,
             skip_breakdown: DocumentSkipBreakdown::default(),
         };
+        clock.lap(&mut timings.open_index_ns);
         for uri in uris {
             check()?;
             let Some(format) = format_for_uri(&uri) else {
@@ -454,12 +493,14 @@ impl DocumentIndex {
             // published only after verifying (or re-verifying) the immutable
             // object. Equal SHA-256 means the extracted bytes are the evidence
             // bytes, so the object is not read a second time here.
+            clock.lap(&mut timings.permission_checks_ns);
             let bytes = scope.read_document_bytes(&uri, limits.max_input_bytes)?;
             if bytes.len() as u64 != head.byte_length
                 || format!("{:x}", Sha256::digest(&bytes)) != head.content_hash
             {
                 return Err(IndexError::InvalidEvidence);
             }
+            clock.lap(&mut timings.read_and_hash_ns);
             let extracted = extract_with_check(format, &bytes, limits, || {
                 #[cfg(test)]
                 let hook_allowed = test_hooks::on_extract_auth_poll(&uri);
@@ -480,6 +521,7 @@ impl DocumentIndex {
                     continue;
                 }
             };
+            clock.lap(&mut timings.extract_ns);
             if objects
                 .current_version_in(&scope, &uri, || lease(check))?
                 .map(|v| v.id)
@@ -487,6 +529,7 @@ impl DocumentIndex {
             {
                 return Err(IndexError::InvalidEvidence);
             }
+            clock.lap(&mut timings.permission_checks_ns);
             let warnings_json = serde_json::to_string(&extracted.warnings)
                 .map_err(|_| IndexError::InvalidEvidence)?;
             for chunk in extracted.chunks {
@@ -499,6 +542,7 @@ impl DocumentIndex {
                 report.indexed_chunks += 1;
             }
             report.indexed_files += 1;
+            clock.lap(&mut timings.search_insert_ns);
         }
         check()?;
         // Reconcile the latest inventory before the final authority fence.
@@ -518,6 +562,7 @@ impl DocumentIndex {
             tx.commit()?;
             Ok::<(), IndexError>(())
         })?;
+        clock.lap(&mut timings.commit_ns);
         Ok(report)
     }
 
@@ -1309,7 +1354,13 @@ mod tests {
                 ..ExtractionLimits::default()
             };
             let report = index
-                .refresh_root_with_limits(&state, &root.id, total_limits, &mut || Ok(()))
+                .refresh_root_with_limits(
+                    &state,
+                    &root.id,
+                    total_limits,
+                    &mut DocumentRefreshTimings::default(),
+                    &mut || Ok(()),
+                )
                 .unwrap();
             assert!(injected.load(Ordering::SeqCst));
             assert_eq!(report.scanned_files, 1);
@@ -1355,7 +1406,13 @@ mod tests {
                 ..ExtractionLimits::default()
             };
             let report = index
-                .refresh_root_with_limits(&state, &root.id, parser_limits, &mut || Ok(()))
+                .refresh_root_with_limits(
+                    &state,
+                    &root.id,
+                    parser_limits,
+                    &mut DocumentRefreshTimings::default(),
+                    &mut || Ok(()),
+                )
                 .unwrap();
             assert!(polls.load(Ordering::SeqCst) >= 1);
             assert_eq!(report.scanned_files, 1);
@@ -1446,6 +1503,37 @@ mod tests {
             std::fs::read(&object).unwrap(),
             b"tampered evidence bytes!!!!!!"
         );
+    }
+
+    /// MP-CI-100K-02: a revocation between two files of the scan must leave
+    /// neither a new generation nor a partly refreshed search index.
+    #[cfg(windows)]
+    #[test]
+    fn revoke_between_scanned_files_publishes_no_generation() {
+        let (dir, state, index, root_id) = approved_fixture();
+        std::fs::write(dir.path().join("approved/second.md"), "second").unwrap();
+        let uri = VirtualDocumentPath::from_segments(&root_id, &["notes.md".into()])
+            .unwrap()
+            .to_uri();
+        let objects = DocumentObjectStore::open(state.clone()).unwrap();
+        let mut revoked = false;
+        let result = index.refresh_root(&state, &root_id, || {
+            if !revoked && objects.current_version(&uri, || Ok(()))?.is_some() {
+                state.revoke_document_root(&root_id)?;
+                revoked = true;
+            }
+            Ok(())
+        });
+        assert!(revoked, "the middle of the refresh was not exercised");
+        assert!(result.is_err());
+        for table in ["document_meta", "document_fts"] {
+            let rows: i64 = index
+                .connection()
+                .unwrap()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "{table} was published");
+        }
     }
 
     /// MP-10C: multi-entry directory enumeration must return every entry when
