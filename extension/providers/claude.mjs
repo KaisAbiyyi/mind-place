@@ -511,6 +511,11 @@ export function captureClaudeConversation(options = {}) {
     // At the top a provider may still be fetching older messages without any
     // loading mark, so the first arrival there waits longer before it ends.
     const topPatienceMs = options.settleMs ? settleMs * 3 : 2000;
+    // Hard limits. A loading mark that never goes away, or a page that never stops
+    // changing, may slow the job down but must not hold it until the time budget ends.
+    const topLimitMs = topPatienceMs * 10;
+    const stepLimitMs = 3000;
+    const repeatedStepLimitMs = 1000;
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const timeUp = () => performance.now() - started >= duration;
     let panel, progress, scroller, latestCapture;
@@ -566,13 +571,31 @@ export function captureClaudeConversation(options = {}) {
       return incoming.map(message => `${message.id}:${message.text.length}`).join('|');
     };
     const position = () => `${Math.round(scroller.scrollTop)}:${scroller.scrollHeight}:${scroller.clientHeight}`;
-    const historyLoading = () => [...document.querySelectorAll('main[aria-busy="true"],main [aria-busy="true"],main [role="progressbar"]')].some(element => {
+    // jsdom and other layout-free documents report no boxes at all; size proves nothing there.
+    const hasLayout = () => document.documentElement.getClientRects().length > 0;
+    const loadingMarks = () => [...document.querySelectorAll('main[aria-busy="true"],main [aria-busy="true"],main [role="progressbar"]')].filter(element => {
       for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
         const style = getComputedStyle(ancestor);
-        if (ancestor.hidden || ancestor.getAttribute('aria-hidden') === 'true' || style.display === 'none' || style.visibility === 'hidden') return false;
+        if (ancestor.hidden || ancestor.getAttribute('aria-hidden') === 'true' || style.display === 'none' || style.visibility === 'hidden'
+          || (style.opacity !== '' && Number(style.opacity) === 0)) return false;
       }
-      return true;
+      if (!hasLayout()) return true;
+      const box = element.getBoundingClientRect();
+      return box.width > 0 && box.height > 0;
     });
+    // Marks already shown when the job starts say nothing about history this job asks for.
+    // One that goes away proves it is live, so it counts again if it comes back.
+    const staleMarks = new Set(loadingMarks());
+    const historyLoading = () => {
+      const marks = loadingMarks();
+      for (const mark of staleMarks) if (!marks.includes(mark)) staleMarks.delete(mark);
+      return marks.some(mark => !staleMarks.has(mark));
+    };
+    const warnLimit = () => {
+      // Replaces the default reason, which says that both ends of the history stayed stable.
+      reason = 'The page was still loading or changing when a waiting limit was reached; some older messages, or messages still loading, may be missing.';
+      addWarning(reason);
+    };
     const moveTo = top => {
       if (typeof scroller.scrollTo === 'function') scroller.scrollTo({ top, behavior: 'instant' });
       else scroller.scrollTop = top;
@@ -600,27 +623,47 @@ export function captureClaudeConversation(options = {}) {
     const looksLoading = () => [...scroller.querySelectorAll('.animate-spin,.animate-pulse,[class*="spinner" i],[class*="skeleton" i],[data-testid*="loading" i]')]
       .some(element => !element.closest('[data-mind-place-capture]') && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden');
     // Ends early as soon as older messages arrive; otherwise it waits out the patience.
+    // Returns true when the hard limit ended the wait. That limit keeps running across
+    // visits to the top until a new message is collected, so a height that keeps
+    // changing there cannot restart it.
+    let topFrom = 0, topCount = -1;
     const settleAtTop = async reached => {
       const from = performance.now();
+      if (topCount !== messages.size) { topCount = messages.size; topFrom = from; }
       while (!state.stop && !timeUp()) {
         checkPage();
-        const waited = performance.now() - from;
-        if (!historyLoading() && waited >= topPatienceMs && (waited >= topPatienceMs * 10 || !looksLoading())) break;
+        const now = performance.now();
+        const loading = historyLoading() || looksLoading();
+        if (now - from >= topPatienceMs && !loading) break;
+        if (now - topFrom >= topLimitMs) { warnLimit(); return true; }
         await sleep(Math.min(pollMs, Math.max(1, duration - (performance.now() - started))));
         collect();
-        if (scroller.scrollTop > 1 || `${scroller.scrollHeight}:${messages.size}` !== reached) return settle(boundarySettleMs);
+        if (scroller.scrollTop > 1 || `${scroller.scrollHeight}:${messages.size}` !== reached) {
+          await settle(boundarySettleMs);
+          return false;
+        }
       }
       checkPage();
+      return false;
     };
+    // Waits for one scroll step to go quiet, and returns true when its limit ended the wait
+    // instead. Steps right after a limited one wait less: on a page that never settles, a
+    // long chat would otherwise spend the whole time budget here.
+    let limitedSteps = 0;
     const settle = async quietMs => {
       // Quiet time runs between the moments the page was read, not when reading ended: a
       // slow read must not finish the wait while a page update is still queued behind it.
       let readAt = performance.now();
       let stableSince = readAt;
       let signature = `${position()}|${collect()}`;
-      const renderDeadline = performance.now() + 1500;
-      while (!state.stop && !timeUp() && (historyLoading() || readAt - stableSince < quietMs
-        || (windowPending() && performance.now() < renderDeadline))) {
+      const settleFrom = performance.now();
+      const renderDeadline = settleFrom + 1500;
+      const limit = Math.max(quietMs * 2, limitedSteps ? repeatedStepLimitMs : stepLimitMs);
+      let limited = false;
+      while (!state.stop && !timeUp()) {
+        const unsettled = historyLoading() || readAt - stableSince < quietMs;
+        limited = unsettled && performance.now() - settleFrom >= limit;
+        if ((!unsettled || limited) && !(windowPending() && performance.now() < renderDeadline)) break;
         await sleep(Math.min(pollMs, Math.max(1, duration - (performance.now() - started))));
         readAt = performance.now();
         const nextSignature = `${position()}|${collect()}`;
@@ -628,6 +671,8 @@ export function captureClaudeConversation(options = {}) {
       }
       checkPage();
       if (windowPending()) addWarning('A rendered message window lagged behind scrolling; some virtualized history may be missing.');
+      limitedSteps = limited ? limitedSteps + 1 : 0;
+      return limited;
     };
     try {
       panel = document.createElement('aside');
@@ -692,8 +737,10 @@ export function captureClaudeConversation(options = {}) {
         const moved = Math.abs(scroller.scrollTop - bottom) > 1;
         bottomMoved = moved;
         moveTo(bottom);
-        await settle(moved && !options.settleMs ? Math.max(boundarySettleMs, settleMs) : settleMs);
+        if (await settle(moved && !options.settleMs ? Math.max(boundarySettleMs, settleMs) : settleMs)) warnLimit();
         if (scroller.scrollTop >= scroller.scrollHeight - scroller.clientHeight - 1) break;
+        // The bottom keeps moving away without ever settling; the warning above covers it.
+        if (limitedSteps >= 3) break;
       }
       phase = 'up';
       collect();
@@ -703,10 +750,12 @@ export function captureClaudeConversation(options = {}) {
         checkPage();
         const target = Math.max(0, scroller.scrollTop - Math.max(1, scroller.clientHeight * 0.9));
         moveTo(target);
-        await settle(target <= 1 ? boundarySettleMs : settleMs);
+        const limited = await settle(target <= 1 ? boundarySettleMs : settleMs);
+        // At the top, the longer wait below decides whether anything may be missing.
+        if (limited && scroller.scrollTop > 1) warnLimit();
         if (scroller.scrollTop <= 1 && !state.stop && !timeUp()) {
           const reached = `${scroller.scrollHeight}:${messages.size}`;
-          await settleAtTop(reached);
+          if (await settleAtTop(reached)) break;
           if (scroller.scrollTop <= 1 && `${scroller.scrollHeight}:${messages.size}` === reached) break;
         }
         if (step === 1999) reason = 'The scroll step limit was reached; additional history may be missing.';

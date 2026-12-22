@@ -187,7 +187,8 @@
   overflow-wrap: anywhere;
 }
 
-.ui2-chats-content p {
+/* Browser margins are cleared at the lowest weight, so that the block spacing below applies. */
+.ui2-chats-content :where(p, ul, ol, pre, blockquote) {
   margin: var(--s0);
 }
 
@@ -195,12 +196,13 @@
   white-space: pre-wrap;
 }
 
-.ui2-chats-content > :first-child {
-  margin-top: var(--s0);
-}
-
 .ui2-chats-content > * + * {
   margin-top: var(--s3);
+}
+
+/* Closer to its own text than to the text before it. */
+.ui2-chats-content > :is(h1, h2, h3, h4, h5, h6) + * {
+  margin-top: var(--s2);
 }
 
 .ui2-chats-content h1,
@@ -239,7 +241,6 @@
 
 .ui2-chats-content ul,
 .ui2-chats-content ol {
-  margin: var(--s0);
   padding-left: var(--s5);
 }
 
@@ -247,17 +248,18 @@
   margin-top: var(--s1);
 }
 
+.ui2-chats-content li > pre,
+.ui2-chats-content li > blockquote,
+.ui2-chats-content li > * + * {
+  margin-top: var(--s2);
+}
+
 .ui2-chats-content li > ul,
 .ui2-chats-content li > ol {
   margin-top: var(--s1);
 }
 
-.ui2-chats-content li > p + p {
-  margin-top: var(--s2);
-}
-
 .ui2-chats-content pre {
-  margin: var(--s0);
   overflow-x: auto;
   padding: var(--s3);
   background: var(--sunken);
@@ -292,7 +294,6 @@
 }
 
 .ui2-chats-content blockquote {
-  margin: var(--s0);
   padding: var(--s1) var(--s0) var(--s1) var(--s3);
   border-left: var(--ring-w) solid var(--line-strong);
   color: var(--fg-2);
@@ -306,6 +307,17 @@
   margin: var(--s4) var(--s0);
   border: 0;
   border-top: var(--hairline) solid var(--line);
+}
+
+/* No extra space above the first block or below the last one. */
+.ui2-chats-content > :first-child,
+.ui2-chats-content blockquote > :first-child {
+  margin-top: var(--s0);
+}
+
+.ui2-chats-content > :last-child,
+.ui2-chats-content blockquote > :last-child {
+  margin-bottom: var(--s0);
 }
 
 .ui2-chats-content table {

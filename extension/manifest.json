@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Mind Place Capture",
   "short_name": "Mind Place",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "minimum_chrome_version": "105",
   "description": "Save ChatGPT, Gemini or Claude conversations to your local Mind Place archive, with optional per-site automatic saving.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmCm5uhUhvwPum9K3clb+s1IUyzEYDfB5bMZZCxcMEnG+yXFdAnsWUYeula47EKBAvXe4AtfEGz86viM2fOzgHcDOcCMmgwIiyWawNC0/6kFch60RayVN7fAUzcqyh1E7TES1R6EVMoXfCTGCssEVvyc8QSHDUD53oNjNdrZsbQ4NMgW5YyzD85HKNXlgWl6B1bCkmL4e4XDNHjWFYiJQpojXWVBadAFyR6GKw07VykYmUICpERHIuNyYiiEJqYhGEuzK08rPETlBCutIlhy0VKhgTyxtdwnhTNymBjYpcLg0Pm+XcVXco4uNQj7romOPP1HpOj+nwpmxNPNJ1HztuwIDAQAB",
