@@ -79,6 +79,8 @@ dashboard. Where useful, these are agent-side skills over existing MCP tools.
 
 ## 3. Release train
 
+> **Version numbers (owner decision, 2026-12-22).** Release numbers no longer follow the theme labels in this table. No number part reaches two digits, so `0.10` is never used. Releases stay on `0.9.x` until the password cryptographically locks the vault key: R1 = `v0.9.0`, R2 = `v0.9.5`, then `v1.0.0` when `MP-SEC-13`, `MP-9C3`, `MP-SEC-15` and `MP-CI-QUAL-01` are Done, R3 = `v1.1.0`, R4 = `v1.2.0`, R5 = `v1.3.0`. The `v0.9`…`v3` labels below and in §4 stay as **milestone names** with unchanged scope and exit conditions; the full "v1.0 Trust & Continuity" milestone is wider than the conditions for the number `v1.0.0`. See the [roadmap](implementation-plan/2026-12-07-release-3-5-roadmap-and-r3-spec.md) §7.
+
 | Release | Theme | Exit condition |
 | --- | --- | --- |
 | **v0.9 Continuity Preview** | Safe for the owner's daily use | `main` protected; tunnel helper cannot outlive the app; logical redaction and backup merged; Claude local read qualified; UI native gate run |
