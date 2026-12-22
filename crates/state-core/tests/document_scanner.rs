@@ -242,13 +242,16 @@ mod mid_refresh {
         if std::os::windows::fs::symlink_dir(target, link).is_ok() {
             return Some(());
         }
+        // cmd reads a forward slash as an option, so use native separators.
+        let native = |path: &Path| path.to_string_lossy().replace('/', "\\");
         let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            .args(["/C", "mklink", "/J", &native(link), &native(target)])
             .output()
-            .is_ok_and(|out| out.status.success());
-        made.then_some(())
+            .unwrap();
+        if !made.status.success() {
+            println!("mklink: {}", String::from_utf8_lossy(&made.stderr));
+        }
+        made.status.success().then_some(())
     }
 
     #[test]
