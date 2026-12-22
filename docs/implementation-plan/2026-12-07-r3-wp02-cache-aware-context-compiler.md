@@ -1,124 +1,120 @@
-# Detailed Plan & Spec — `R3-WP02`: Cache-Aware Context Compiler
+# `R3-WP02` — Context compiler yang stabil untuk cache dan memakai memori Mind Place
 
-* **Parent Spec:** [`2026-12-07-release-3-5-roadmap-and-r3-spec.md`](2026-12-07-release-3-5-roadmap-and-r3-spec.md)
-* **Release / Version:** Release 3 (`v2.0.0`)
-* **Depends On:** `R3-WP01`
-* **Blocks:** `R3-WP03`, `R3-WP04` (telemetry integrasi)
-* **Absorbs / Extends (Canonical `MAIN-PLAN.md` §4):** `MP-11O` (cache-stable context packs: byte-stable serialization), `MP-11A` (Resume Pack)
-* **Planner:** Neon
+* **Parent:** [Roadmap dan master spec R3](2026-12-07-release-3-5-roadmap-and-r3-spec.md) · **Aturan bersama:** [baseline](2026-12-22-r2-r4-performance-security-acceptance-baseline.md)
+* **Status:** PROPOSED. Planner awal: Neon (2026-12-07). Revisi: Claude Opus 5.6 (2026-12-22).
+* **Prasyarat:** `R3-WP01`. **Membuka:** `R3-WP03`. **Gate:** C + L; **IR** untuk bagian yang mengubah kontrak MCP (`exclude_node_ids`, lock `mcp-parity-contract`).
+* **Menyerap:** `MP-11O` (pack stabil byte) dan bagian MPW dari `MP-11A` (Resume Pack).
 
----
+## 1. Hasil
 
-## 1. Tujuan & Scope
+Agent memulai task dengan konteks yang sudah berisi aturan, spec task, keputusan yang berlaku, dan bukti dari Mind Place. Input yang sama selalu menghasilkan byte yang sama, dan total token tidak pernah melewati batas.
 
-Menaikkan kualitas dan efisiensi token lintas provider dengan meng-upgrade Context Compiler di MPW menjadi arsitektur **2-Layer Cache-Aware**:
-1. **`static_prefix` (Cache-Frozen):** Deterministik byte-per-byte agar *prompt prefix cache* (Anthropic, OpenAI, Gemini) terjaga di atas 85% sepanjang sesi multi-turn.
-2. **`dynamic_window` (Token-Budgeted):** Jendela konteks dinamis dengan alokasi kuota keras (handoff + provenance evidence + active diff/errors) yang tidak pernah menembus plafon token.
+**Di luar scope:** embedding atau reranker (R4-WP03), mengubah format raw archive, dan memilih model atau provider.
 
-### Non-Goals (`R3-WP02`)
-- Tidak menambahkan embedding vector atau semantic reranker (itu milik `R4-WP03`).
-- Tidak mengubah format storage raw archive Mind Place.
+## 2. Koreksi terhadap versi 7 Desember
 
----
+| Rencana lama | Fakta | Keputusan |
+| --- | --- | --- |
+| Compiler ditulis ulang jadi 2 layer | `mpw-core/src/compiler.rs` (WP07) sudah deterministik, tanpa jam dan acak, LF, bagian tetap di depan, dan punya budget | Diperluas, tidak ditulis ulang |
+| Pack 12.000 token | Budget sekarang: implementor 2.000, reviewer 3.000, planner 4.000 | Budget aturan **tetap**. Memori dapat jatah terpisah (§3.2) |
+| Claude Code: pasang cache breakpoint di akhir `static_prefix` | MPW menjalankan CLI, bukan API. MPW tidak bisa memasang `cache_control`; CLI mengatur cache sendiri | MPW hanya menjamin yang bisa ia kendalikan: isi, urutan, dan tidak berubah di tengah sesi |
+| Dynamic window diperbarui tiap turn | CLI headless menerima prompt awal sekali per sesi | Window dibuat sekali per dispatch. Data baru di tengah sesi diambil agent lewat MCP |
+| "Cache hit ≥ 85%" tanpa definisi | Turn pertama selalu menulis cache; masa hidup cache terbatas; tiap provider menghitung input dengan cara berbeda | Dipecah menjadi metrik yang dikendalikan MPW dan metrik yang diamati (§3.4) |
+| Handoff memakai cache yang sama di provider lain | Cache prompt tidak berpindah antar provider | Turn pertama setelah pindah provider selalu dianggap cold |
 
-## 2. Pemetaan Perubahan per Repo & Crate
+## 3. Desain
 
-### A. `KaisAbiyyi/mind-place-workstation`
-| Crate | File / Modul | Perubahan | Tanggung Jawab |
-| :--- | :--- | :--- | :--- |
-| `crates/mpw-core` | `src/compiler.rs` → refactor menjadi `src/compiler/{mod,prefix,window,budget,tokenizer}.rs` | Pecah compiler menjadi 2-layer pipeline deterministik + `BTreeMap` canonical serializer + SHA-256 `prefix_hash`. | Menghasilkan `CompiledContextPack` yang 100% reproducible across Windows/Linux dan taat `max_total_tokens`. |
-| `crates/mpw-core` | `src/distiller.rs`, `src/materialize.rs` | Integrasikan output `CompiledContextPack` ke prompt materializer per-provider (Claude Code, Codex, Antigravity) dengan posisi `static_prefix` selalu paling awal. | Menjaga batas prefix cache tidak tergeser oleh metadata dinamis. |
-| `crates/mpw-daemon` | `src/runtime.rs`, `src/mp_bridge.rs` | Tambah `ContextCompilerService` yang memanggil `context_build` & curated decision nodes dari Mind Place, cache hasil `static_prefix` di memori per `(task_id, prefix_hash)`. | Menekan latency kompilasi dan mencatat `compile_latency_ms` ke telemetry. |
-| `crates/mpw-cli` | `src/compile.rs`, `src/context.rs` | Tambah opsi `mpw compile --inspect-prefix`, `--budget <tokens>`, `--refresh-prefix`, dan output JSON `CompiledContextPack`. | Memudahkan audit byte-determinism dan token split secara lokal. |
+### 3.1 Dua bagian
 
-### B. `KaisAbiyyi/mind-place`
-| Crate | File / Modul | Perubahan | Tanggung Jawab |
-| :--- | :--- | :--- | :--- |
-| `crates/index-core` | `src/context.rs` | Tambah filter opsional `exclude_node_ids: Vec<String>` & `exclude_source_ids: Vec<String>` pada `ContextRequest`. | Mencegah `dynamic_window` mengulang node/spec yang sudah dimuat di `static_prefix` (nol duplikasi token). |
-| `crates/integration-core` | `src/lib.rs`, `src/mcp.rs` | Ekspos `exclude_node_ids` di schema `context_build` (tetap menjaga total Light MCP schema `< 10 KB`). | Memungkinkan MPW melakukan deduplikasi kontekstual langsung di sisi query Mind Place. |
+**Bagian tetap** ditulis sekali saat dispatch, ke file yang sudah dipakai sekarang (`.claude/rules/mpw.md` atau blok di `AGENTS.md`). Urutannya:
 
----
+1. pembuka role;
+2. aturan efektif;
+3. keputusan dan batasan dari Mind Place, hanya node yang **sudah diterbitkan owner** dan aktif, urut `(canonical_key, rev)`;
+4. spec task.
 
-## 3. Spesifikasi Kontrak Teknis
+Tidak boleh memuat waktu, dispatch id, fence, nomor turn, path absolut, atau nama provider. File ini tidak ditulis ulang selama sesi berjalan. Kalau aturan atau spec berubah, perubahan berlaku pada dispatch berikutnya dan statusnya terlihat di `mpw context`.
 
-### 3.1 Layer 1 — `static_prefix` (Cache-Frozen)
-Urutan rendering **wajib deterministik** dan tidak boleh mengandung nilai dinamis (`timestamp`, `run_id`, `turn_index`, `UUID` acak):
-1. `[SECTION:TASK_SPEC]` — Potongan `SPEC.md` / deskripsi task aktif (di-normalize LF `\n` di semua OS).
-2. `[SECTION:PROJECT_INVARIANTS]` — Daftar curated nodes bertipe `decision` / `invariant` / `rule` dari Mind Place, diurutkan leksikografis berdasarkan `(canonical_key, current_rev)`.
-3. `[SECTION:REPO_MAP]` — Peta struktur file/crate relevan, diurutkan leksikografis dengan path slash `/` (bukan backslash Windows `\` agar hash cross-OS identik).
+**Bagian dinamis** dikirim sebagai prompt awal, setelah bagian tetap: handoff (WP03), bukti dari `context_build`, lalu ringkasan diff dan error.
 
-**Aturan Hashing & Invalidation:**
-- `prefix_hash = "sha256:" + hex(sha256(static_prefix.rendered_text.as_bytes()))`.
-- Selama sesi aktif, `static_prefix` di-pin ke `prefix_hash` awal.
-- Rebuild `static_prefix` hanya dipicu oleh: (a) perubahan hash file `SPEC.md` yang di-track, (b) perubahan `node_revisions` eksplisit, atau (c) perintah manual `mpw compile --refresh-prefix`.
+### 3.2 Budget
 
-### 3.2 Layer 2 — `dynamic_window` (Token-Budgeted)
-Sisa budget = `remaining = max_total_tokens.saturating_sub(static_prefix_tokens)`.
-Jika `static_prefix_tokens > max_total_tokens * 0.65`, compiler mengeluarkan warning `PREFIX_BUDGET_PRESSURE` dan memangkas bagian `REPO_MAP` terlebih dahulu (tidak pernah memotong `TASK_SPEC` secara diam-diam).
+| Bagian | Default | Plafon |
+| --- | --- | --- |
+| Aturan + role | budget role yang ada (2.000 / 3.000 / 4.000) | sama |
+| Keputusan Mind Place | 1.000 | 2.000 |
+| Handoff | 1.500 | 2.500 |
+| Bukti | 2.000, ditambah sisa handoff yang tak terpakai | 4.000 |
+| Diff dan error | 750 | 1.500 |
 
-Alokasi default untuk `remaining`:
-| Slot | Porsi Default | Sumber Data | Aturan Overflow / Spillover |
-| :--- | :--- | :--- | :--- |
-| **1. Active Handoff** | 40% | `HandoffPacket` terbaru (jika sesi lanjutan) | Jika bukan sesi lanjutan (0 token), 100% jatahnya mengalir ke Slot 2 (Evidence). |
-| **2. Provenance Evidence** | 40% (+ spillover Slot 1) | `context_build` dengan `exclude_node_ids` | Di-pack per excerpt utuh; excerpt terakhir yang melampaui sisa budget dipotong pada batas kalimat + penanda `[truncated]`. |
-| **3. Active Diff & Errors** | 20% | `git diff --stat` + tail log error test terakhir | Prioritaskan file yang sedang dirty & baris error pertama + terakhir. |
+- Spec task tidak pernah dipotong diam-diam. Kalau bagian tetap saja sudah melewati plafon, kompilasi **gagal** dengan ukuran tiap bagian. Perilaku ini sama dengan compiler sekarang.
+- Yang dibuang disebut satu baris: "4 bukti tidak dimuat karena batas".
+- Estimasi token memakai `BYTES_PER_TOKEN = 3` yang ada. Klaimnya: *estimasi* tidak melewati batas. Selisih dengan tokenizer asli diukur di `A07`.
+- Default jatah memori adalah titik awal. Nilai akhirnya dipilih dari hasil langkah 6, bukan dari perasaan.
 
-### 3.3 Kontrak `CompiledContextPack`
-```json
-{
-  "type": "CompiledContextPack",
-  "schema_version": "2.0",
-  "task_id": "R3-WP02",
-  "prefix_hash": "sha256:9f86d08...",
-  "token_budget": {
-    "max_total_tokens": 12000,
-    "static_prefix_tokens": 4200,
-    "dynamic_window_tokens": 3150,
-    "slot_usage": {
-      "handoff_tokens": 980,
-      "evidence_tokens": 1620,
-      "diff_error_tokens": 550
-    }
-  },
-  "static_prefix": {
-    "rendered_text": "...",
-    "node_revisions": ["node_arch_01@rev3", "spec_r3@a1b2"]
-  },
-  "dynamic_window": {
-    "rendered_text": "...",
-    "excerpts": [
-      {
-        "source_id": "src_01",
-        "snapshot_id": "snap_04",
-        "message_id": "msg_88",
-        "tokens": 410
-      }
-    ]
-  },
-  "compile_latency_ms": 84
-}
-```
+### 3.3 Mengambil memori
 
-### 3.4 Provider Prompt Adapter Rules
-- **Claude Code:** Tempatkan `static_prefix` di blok system/context dengan cache breakpoint tepat di akhir `static_prefix`; `dynamic_window` masuk sebagai turn-scoped context block setelahnya.
-- **Codex / Antigravity CLI:** Pastikan urutan segmen prompt menempatkan `static_prefix` pada posisi indeks 0 tanpa prefix tanggal/waktu di atasnya, sehingga implicit prefix caching provider selalu hit.
+- MPW memakai kredensial MCP lokal **baca saja** khusus compiler, dibatasi ke topik proyek itu. Terpisah dari kunci bridge.
+- Dua panggilan paralel: node terkurasi untuk topik, dan `context_build` untuk bukti. Mind Place memproses `context_build` dengan `exclude_node_ids` (≤ 64 id) supaya tidak mengulang yang sudah ada di bagian tetap.
+- **Deadline 1.000 ms** untuk seluruh pengambilan memori. Lewat itu, atau vault terkunci: task tetap berjalan dengan baris "Memori Mind Place tidak tersedia saat task dimulai". Tidak ada cache lama yang dipakai diam-diam.
+- Hasil di-cache di memori proses saja, dengan kunci `(topik, revisi curated, unlock epoch, versi grant, query)`, maksimum 16 MiB. Lock, revoke, atau putus koneksi menghapusnya. Tidak ada cache memori ke disk.
 
----
+### 3.4 Definisi cache
 
-## 4. Plan Eksekusi Bertahap (Task Breakdown)
+| Metrik | Rumus | Siapa yang mengendalikan |
+| --- | --- | --- |
+| `prefix_stable` | jumlah turn dengan `prefix_hash` sama ÷ semua turn dalam satu sesi | MPW |
+| `total_prompt` | Claude: `input + cached + cache_creation`. Codex: `input` (sudah termasuk cache hit) | provider |
+| `cache_read_ratio` | `Σ cached ÷ Σ total_prompt`, hanya turn **warm** | provider + CLI |
 
-1. **Step 1 — Deduplication Filter (`mind-place`):** Tambah `exclude_node_ids` pada `index-core/src/context.rs` dan wire ke `context_build`.
-2. **Step 2 — Deterministic Prefix Builder (`MPW`):** Implementasi `mpw-core/src/compiler/prefix.rs` dengan `BTreeMap`, LF normalization, slash path normalization, dan SHA-256 hasher.
-3. **Step 3 — Token Budget Allocator & Dynamic Window (`MPW`):** Implementasi `budget.rs`, `window.rs`, dan `tokenizer.rs` (fast conservative estimator + provider-specific calibration factor).
-4. **Step 4 — Daemon Cache & Materializer (`MPW`):** Hubungkan ke `mpw-daemon/src/runtime.rs` dan `mpw-core/src/materialize.rs`, serta CLI `mpw compile --inspect-prefix`.
-5. **Step 5 — Scale & Determinism Benchmark:** Uji latency kompilasi melawan archive 100.000 dokumen (corpus `MP-10C`).
+Turn **warm** = turn ke-2 dan seterusnya, provider, model, dan sesi sama, jeda dari turn sebelumnya ≤ 5 menit. Turn tanpa data usage dikeluarkan dan jumlahnya dilaporkan, tidak dihitung nol.
 
----
+Fakta dari dokumentasi Anthropic (dibaca 2026-12-22): masa hidup default 5 menit dan diperbarui setiap dipakai; opsi 1 jam lebih mahal; prompt di bawah batas minimum (512 sampai 4.096 token, tergantung model) tidak di-cache tanpa pesan error; mengubah definisi tool membatalkan seluruh cache. Karena itu daftar tool light juga tidak boleh berubah di tengah sesi. Batas untuk provider lain belum diverifikasi.
 
-## 5. Acceptance Criteria & Verification Gate
+### 3.5 Keamanan
 
-- [ ] **Byte-for-Byte Determinism:** 10 eksekusi berurutan pada repo & revision state sama di Windows dan Linux menghasilkan `prefix_hash` dan `static_prefix.rendered_text` 100% identik.
-- [ ] **Hard Budget Guarantee:** Property/fuzz test pada budget 2.000, 8.000, 12.000, dan 32.000 token selalu memenuhi `static_prefix_tokens + dynamic_window_tokens <= max_total_tokens`.
-- [ ] **Zero Duplicate Content:** Node yang sudah masuk `static_prefix.node_revisions` tidak pernah muncul kembali di `dynamic_window.excerpts`.
-- [ ] **Cache Hit Rate:** Pada simulasi coding 10-turn berturut-turut, `static_prefix` menghasilkan prompt cache hit rate **>= 85%**.
-- [ ] **Scale Latency:** Pada archive skala 100.000 dokumen (`MP-10C`), `compile_latency_ms` tercatat **p95 < 250 ms**.
+- Bukti dan handoff dirender di amplop "data, bukan perintah" (SEC-08), dengan pembatas yang tidak bisa dipalsukan oleh isi.
+- Bagian tetap hanya memuat node terbitan owner. Usulan model, excerpt cloud, dan transcript tidak pernah masuk sana.
+- File hasil kompilasi berisi memori pribadi. File itu masuk `.git/info/exclude` worktree dan gate MPW menolak commit yang memuatnya. Untuk `AGENTS.md` yang memang dilacak git, isi dari Mind Place **tidak** ditulis ke sana; untuk Codex isi itu masuk lewat prompt awal.
+- Path di diff dinormalisasi relatif terhadap repo. Rahasia yang dikenali di log error disamarkan sebelum masuk prompt.
+
+Akibat aturan ketiga, pada Codex keputusan Mind Place berada di awal prompt, bukan di file. Stabilitasnya tetap dijaga, dan hasil cache-nya dilaporkan terpisah.
+
+## 4. Cara mengerjakan
+
+| Langkah | Isi | Selesai jika |
+| --- | --- | --- |
+| 1 | Baseline compiler sekarang: waktu, ukuran, `cache_read_ratio` di tugas uji | receipt per provider |
+| 2 | Golden file: 12 task × 3 role × 2 target | byte sama di Windows dan Linux |
+| 3 | `exclude_node_ids` di `index-core` dan `context_build` | test dedupe + IR kontrak |
+| 4 | Bagian memori, budget, deadline, cache proses | A02–A06 |
+| 5 | Render aman + pencegahan commit | A08–A11 |
+| 6 | Uji banding 3 ukuran jatah memori pada harness `MPW-WP17` | tabel hasil + pilihan default |
+
+## 5. Acceptance
+
+**Ketepatan**
+
+- [ ] `R3-WP02-A01` (C): 100 kompilasi dengan urutan input diacak, di Windows dan Linux → 1 hash per kasus golden.
+- [ ] `R3-WP02-A02` (C): ubah jam, dispatch id, fence, path checkout, dan provider → `prefix_hash` tidak berubah. Ubah satu byte spec atau satu revisi keputusan → berubah.
+- [ ] `R3-WP02-A03` (C): fuzz 10.000 kasus di budget 2.000–32.000 → estimasi tidak pernah melewati batas, tidak panic, dan spec utuh atau kompilasi gagal jelas.
+- [ ] `R3-WP02-A04` (C): node di bagian tetap tidak muncul lagi di bukti (0 duplikat pada fixture).
+- [ ] `R3-WP02-A05` (C): node *superseded*, *retired*, usulan, dan excerpt cloud tidak pernah masuk bagian tetap.
+- [ ] `R3-WP02-A06` (C): Mind Place mati, terkunci, atau lambat > 1.000 ms → task tetap mulai dengan baris pemberitahuan, total tunggu ≤ 1.200 ms.
+- [ ] `R3-WP02-A07` (L): pada 30 pack dari repo sintetis yang dikirim ke provider asli, estimasi ≥ jumlah token yang dilaporkan provider di ≥ 95% kasus. Yang meleset dilaporkan.
+
+**Keamanan**
+
+- [ ] `R3-WP02-A08` (C): fixture injeksi (termasuk penutup amplop palsu) tetap berada di dalam amplop.
+- [ ] `R3-WP02-A09` (C): canary memori tidak masuk `git diff`, commit, atau `AGENTS.md` yang dilacak; gate menolak commit paksa.
+- [ ] `R3-WP02-A10` (C): lock atau revoke → cache proses kosong, dan kompilasi berikutnya tidak memuat canary.
+- [ ] `R3-WP02-A11` (C): kredensial compiler tidak bisa menulis dan tidak bisa membaca topik lain.
+
+**Performa** (`TARGET`, belum diukur)
+
+- [ ] `R3-WP02-A12` (L): kompilasi penuh, tier `M`, vault, warm: p95 ≤ 250 ms tanpa `git`, ≥ 200 sampel. Waktu `git diff` dilaporkan terpisah.
+- [ ] `R3-WP02-A13` (L): 5 sesi × ≥ 10 turn per provider: `prefix_stable` = 100%.
+- [ ] `R3-WP02-A14` (L): `cache_read_ratio` turn warm ≥ 85% di Claude Code. Provider lain: angka dilaporkan tanpa ambang sampai baseline ada. Kalau A13 lulus dan A14 tidak, hasilnya `PARTIAL` dengan analisis, karena sisanya dikendalikan CLI.
+- [ ] `R3-WP02-A15` (L): dibanding compiler sekarang, solve rate harness tidak turun, dan token per task selesai tidak naik > 10% kecuali solve rate naik. Jumlah sampel ditulis.
+
+**Mundur:** setelan `memory = off` di MPW mengembalikan output yang byte-nya sama dengan compiler sekarang.
