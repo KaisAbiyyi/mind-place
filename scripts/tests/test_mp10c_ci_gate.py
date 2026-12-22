@@ -107,8 +107,8 @@ class FingerprintTests(unittest.TestCase):
             "PR_HEAD_REPOSITORY: changed/repo"))
         self.assertNotEqual(before, self.fp())
 
-    def test_immutable_workload_v2_fixture_preserves_proof_compatibility(self):
-        # Immutable synthetic inputs keep the v2 encoding stable without
+    def test_immutable_workload_v3_fixture_keeps_the_encoding_stable(self):
+        # Immutable synthetic inputs keep the v3 encoding stable without
         # rejecting legitimate changes to the repository under qualification.
         scale = (
             b"jobs:\n  document-smoke:\n    runs-on: windows-latest\n"
@@ -124,7 +124,7 @@ class FingerprintTests(unittest.TestCase):
         ]
         original = gate.fingerprint_entries(entries, scale_workflow=scale)
         self.assertEqual(
-            original, "00c86f788c008e68ef9c9d6775b5c57d1d6b753fc866a9a9e5c131274fa051c3")
+            original, "c911f21942073fb3a9cc8578dc588a66a7928c4518cd6180cb3434f33a2a70c7")
         entries[0] = (b"100644", b"d" * 40, b"Cargo.lock")
         self.assertNotEqual(original, gate.fingerprint_entries(entries, scale_workflow=scale))
         self.assertTrue(gate.decision("pull_request", "auto", None)[0])
@@ -145,6 +145,34 @@ class FingerprintTests(unittest.TestCase):
                        "cargo test full", "cargo test different"))
         self.assertNotEqual(before, self.fp())
 
+    def test_ui_extension_npm_and_other_crates_do_not_requalify(self):
+        before = self.fp()
+        for path in ("src/styles/app.css", "src/i18n/id.ts", "package.json", "package-lock.json",
+                     "extension/manifest.json", "src-tauri/src/main.rs", "test/reader.test.mjs",
+                     "crates/capture-host/src/main.rs", "crates/integration-core/src/lib.rs",
+                     ".github/workflows/windows-product.yml", "crates/index-core-notes.md"):
+            with self.subTest(path=path):
+                self.write(path, "changed")
+                self.assertEqual(before, self.fp())
+
+    def test_every_listed_input_requalifies(self):
+        for path in ("crates/archive-core/src/store.rs", "crates/state-core/src/schema_v1.sql",
+                     "extension/public-key.txt", "src-tauri/Cargo.toml",
+                     "crates/capture-host/Cargo.toml", "rust-toolchain", ".cargo/config.toml",
+                     ".gitattributes"):
+            with self.subTest(path=path):
+                before = self.fp()
+                self.write(path, "changed")
+                self.assertNotEqual(before, self.fp())
+
+    def test_smoke_and_scale_contract_changes_requalify(self):
+        for old in ("cargo test smoke", "cargo test full"):
+            with self.subTest(old=old):
+                before = self.fp()
+                path = ".github/workflows/mp-10c-scale.yml"
+                self.write(path, self.root.joinpath(path).read_text().replace(old, old + " --changed"))
+                self.assertNotEqual(before, self.fp())
+
     def test_deletion_of_dependency_forces(self):
         before = self.fp()
         (self.root / "Cargo.lock").unlink()
@@ -157,6 +185,71 @@ class FingerprintTests(unittest.TestCase):
         self.assertNotEqual(before, self.fp())
         self.write("Cargo.lock", "dependency-A")
         self.assertEqual(before, self.fp())
+
+
+class CompilerInputTests(unittest.TestCase):
+    """Synthetic rustc dep-info files; the real ones are checked in the smoke job."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "work space"
+        self.target = self.root / "target"
+        (self.target / "release/deps").mkdir(parents=True)
+        self.sources = sorted(gate.COMPILER_ANCHORS)
+        self.tracked = set(self.sources)
+
+    def dep(self, name, sources, folder="release/deps"):
+        path = self.target / folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        escaped = [s.replace(" ", "\\ ") for s in sources]
+        path.write_text("out.rlib: " + " ".join(escaped) + "\n\n"
+                        + "".join(s + ":\n" for s in escaped)
+                        + "\n# env-dep:CARGO_MANIFEST_DIR=crates:\n")
+
+    def check(self):
+        inputs = gate.compiler_inputs(self.target, self.root)
+        gate.check_compiler_inputs(inputs, self.tracked)
+        return inputs
+
+    def test_listed_inputs_pass_with_windows_separators_and_relative_includes(self):
+        windows = [s.replace("/", "\\") for s in self.sources if not s.startswith("extension")]
+        self.dep("mind.d", windows + ["crates\\archive-core\\src\\../../../extension/public-key.txt"])
+        self.assertEqual(self.check(), set(self.sources))
+
+    def test_registry_and_generated_files_are_not_repository_inputs(self):
+        outside = Path(self.tmp.name) / "registry/serde/src/lib.rs"
+        generated = self.target / "release/build/serde-1/out/private.rs"
+        self.dep("mind.d", self.sources + [str(outside), str(generated)])
+        self.dep("build_script.d", [str(outside)], "release/build/serde-1")
+        self.assertEqual(self.check(), set(self.sources))
+
+    def test_unlisted_compiler_input_fails_the_gate(self):
+        for path in ("test/vectors/new.json", "crates/integration-core/src/lib.rs", "src/copy file.ts"):
+            with self.subTest(path=path):
+                self.tracked.add(path)
+                self.dep("mind.d", self.sources + [path])
+                with self.assertRaisesRegex(ValueError, "missing from the workload input list"):
+                    self.check()
+
+    def test_untracked_compiler_input_fails_the_gate(self):
+        self.dep("mind.d", self.sources + ["crates/state-core/src/untracked.rs"])
+        with self.assertRaisesRegex(ValueError, "outside the Git tree"):
+            self.check()
+
+    def test_empty_or_incomplete_compiler_report_fails_the_gate(self):
+        with self.assertRaisesRegex(ValueError, "No compiler dependency files"):
+            self.check()
+        for missing in self.sources:
+            with self.subTest(missing=missing):
+                self.dep("mind.d", [s for s in self.sources if s != missing])
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    self.check()
+
+    def test_workspace_build_script_is_refused(self):
+        self.dep("mind.d", self.sources)
+        self.dep("build_script_build.d", ["crates/state-core/build.rs"], "release/build/state-1")
+        with self.assertRaisesRegex(ValueError, "unprovable"):
+            self.check()
 
 
 class ShallowMergeTests(unittest.TestCase):
@@ -276,11 +369,6 @@ class AcceptancePrerequisiteTests(unittest.TestCase):
         self.assertIn("workflow_dispatch", coordinator_if)
         self.assertIn("draft == false", coordinator_if)
 
-        scale = source.split("  document-scale:\n", 1)[1].split(
-            "\n  provenance:\n", 1)[0]
-        self.assertIn("run-heavy == 'true'", scale)
-        self.assertIn("needs.prerequisite-coordination.result == 'success'", scale)
-
         accepted = source.split("  qualification-accepted:\n", 1)[1]
         self.assertIn("prerequisite-coordination", accepted.splitlines()[1])
         self.assertIn("NATIVE_PREREQUISITE_RESULT: ${{ needs.prerequisite-coordination.result }}", accepted)
@@ -291,6 +379,73 @@ class AcceptancePrerequisiteTests(unittest.TestCase):
         draft_if = next(line.strip() for line in draft.splitlines() if line.strip().startswith("if:"))
         self.assertIn("draft == true", draft_if)
         self.assertNotIn("run-heavy", draft_if)
+
+    def workflow_jobs(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / ".github/workflows/mp-10c-scale.yml").read_bytes()
+        return gate.native_contract.parse_workflow_yaml(source)["jobs"]
+
+    def test_scale_starts_after_smoke_without_waiting_for_native(self):
+        scale = self.workflow_jobs()["document-scale"]
+        self.assertEqual(scale["needs"], ["effective-input-gate", "document-smoke"])
+        self.assertIn("run-heavy == 'true'", scale["if"])
+        self.assertIn("draft == false", scale["if"])
+        self.assertNotIn("prerequisite", scale["if"])
+        self.assertNotIn("always()", scale["if"])
+
+    def test_provenance_and_acceptance_need_native_success(self):
+        jobs = self.workflow_jobs()
+        provenance = jobs["provenance"]
+        self.assertIn("prerequisite-coordination", provenance["needs"])
+        self.assertIn("needs.prerequisite-coordination.result == 'success'", provenance["if"])
+        self.assertIn("tier-passed == 'true'", provenance["if"])
+        self.assertNotIn("always()", provenance["if"])
+        for name in ("provenance", "qualification-accepted"):
+            with self.subTest(job=name):
+                env = jobs[name]["env"]
+                self.assertEqual(env["NATIVE_PREREQUISITE_RESULT"],
+                                 "${{ needs.prerequisite-coordination.result }}")
+                for key in ("PR_NUMBER", "PR_HEAD_SHA", "PR_BASE_SHA", "PR_NATIVE_CHECKOUT_SHA",
+                            "NATIVE_CONTRACT_FINGERPRINT", "NATIVE_CONTRACT_POLICY"):
+                    self.assertIn(key, env)
+
+    def test_native_only_rerun_uses_the_raw_receipt_of_the_scale_attempt(self):
+        jobs = self.workflow_jobs()
+        download = next(s for s in jobs["provenance"]["steps"]
+                        if s.get("name") == "Download validated raw 100K receipt")
+        self.assertEqual(
+            download["with"]["name"],
+            "mp10c-raw-100000-attempt-${{ needs.document-scale.outputs.scale-attempt }}")
+        self.assertNotIn("prerequisite-coordination", jobs["document-scale"]["needs"])
+
+    def test_dependabot_is_pending_and_never_accepted(self):
+        jobs = self.workflow_jobs()
+        ready = "github.event.pull_request.user.login != 'dependabot[bot]'"
+        for name in ("document-scale", "prerequisite-coordination"):
+            self.assertIn(ready, jobs[name]["if"])
+        self.assertIn("user.login == 'dependabot[bot]'", jobs["draft-qualification-pending"]["if"])
+        # A skipped required check counts as success on GitHub, so acceptance
+        # must run for a Ready Dependabot PR and fail in its first step.
+        accepted = jobs["qualification-accepted"]
+        self.assertNotIn("dependabot", accepted["if"])
+        first = accepted["steps"][0]
+        self.assertIn("user.login == 'dependabot[bot]'", first["if"])
+        self.assertIn("exit 1", first["run"])
+        self.assertNotIn("dependabot", str(jobs["document-smoke"].get("if", "")))
+
+    def test_encrypted_run_is_report_only(self):
+        jobs = self.workflow_jobs()
+        report = jobs["encrypted-scale-report"]
+        self.assertIs(report["continue-on-error"], True)
+        self.assertIn("REPORT ONLY", report["name"])
+        self.assertEqual(report["env"]["MP_10C_ENCRYPTED_FILES"], "10000")
+        for name, job in jobs.items():
+            self.assertNotIn("encrypted-scale-report", job.get("needs", []), name)
+
+    def test_smoke_proves_the_input_list_after_compiling(self):
+        steps = [s.get("name") for s in self.workflow_jobs()["document-smoke"]["steps"]]
+        self.assertLess(steps.index("Qualify real authorized document scale"),
+                        steps.index("Prove the workload input list against the compiler"))
 
     def test_manual_operator_sequence_requires_ci_dispatch_before_mp10c(self):
         root = Path(__file__).resolve().parents[2]
@@ -380,6 +535,7 @@ class AttestationCliTests(unittest.TestCase):
                        GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2",
                        SCALE_RUN_ATTEMPT="1", PR_NUMBER="127",
                        PR_HEAD_SHA=source, PR_HEAD_REF="qualification",
+                       NATIVE_PREREQUISITE_RESULT="success", GH_TOKEN="synthetic",
                        EXPECTED_FINGERPRINT=fp)
             command = [sys.executable, str(Path(gate.__file__).resolve()), "attest",
                        "--receipt", str(receipt), "--output", str(output)]
@@ -387,6 +543,113 @@ class AttestationCliTests(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("PR_HEAD_REPOSITORY", rejected.stderr)
             self.assertFalse(output.exists())
+
+
+class CandidateIdentityTests(unittest.TestCase):
+    def verify(self, *, live_error=None, **changes):
+        env = dict(GITHUB_REPOSITORY="owner/repo", PR_NUMBER="127", PR_HEAD_SHA="a"*40,
+                   PR_HEAD_REF="feature", PR_HEAD_REPOSITORY="owner/repo", PR_HEAD_REPOSITORY_ID="1",
+                   PR_BASE_REPOSITORY="owner/repo", PR_BASE_REPOSITORY_ID="1", PR_BASE_REF="main",
+                   PR_BASE_SHA="b"*40, PR_NATIVE_CHECKOUT_SHA="e"*40,
+                   NATIVE_CONTRACT_FINGERPRINT="c"*64,
+                   NATIVE_CONTRACT_POLICY=gate.native_contract.POLICY)
+        event = changes.pop("event", "pull_request")
+        env.update(changes)
+        with patch.dict(os.environ, env), \
+                patch.object(gate, "check_merge_source") as merge, \
+                patch.object(gate.native_contract, "native_contract_fingerprint", return_value="c"*64), \
+                patch.object(gate, "require_live_candidate", side_effect=live_error), \
+                patch.object(gate, "verify_native_results", side_effect=AssertionError("identity only")):
+            result = gate.verify_candidate_identity(
+                event=event, repo="owner/repo", checkout="e"*40, token="synthetic")
+            merge.assert_called_once_with(expected_source="a"*40, expected_base="b"*40)
+            return result
+
+    def test_exact_live_candidate_passes_without_native_results(self):
+        candidate, contract = self.verify()
+        self.assertEqual((candidate["pr"], candidate["head"], contract), (127, "a"*40, "c"*64))
+
+    def test_any_identity_difference_is_refused_before_the_100k(self):
+        for change in (dict(PR_NATIVE_CHECKOUT_SHA="f"*40), dict(NATIVE_CONTRACT_FINGERPRINT="d"*64),
+                       dict(NATIVE_CONTRACT_POLICY="other"), dict(PR_HEAD_REPOSITORY="foreign/repo"),
+                       dict(PR_HEAD_REPOSITORY_ID=""), dict(event="push"),
+                       dict(live_error=ValueError("superseded"))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.verify(**change)
+
+
+class NativeResultGateTests(unittest.TestCase):
+    """Drives main() with a passed 100K and every kind of native outcome."""
+    def run_gate(self, command, *, native_result="success", native_error=None, output=None):
+        calls = []
+        candidate = {"pr": 127, "head": "a"*40}
+
+        def identity(**_kwargs):
+            calls.append("identity")
+            return candidate, "c"*64
+
+        def native(_repo, bound, contract, _token):
+            calls.append("native")
+            self.assertIs(bound, candidate)
+            self.assertEqual(contract, "c"*64)
+            if native_error:
+                raise ValueError(native_error)
+
+        env = dict(GITHUB_EVENT_NAME="pull_request", GITHUB_REPOSITORY="owner/repo",
+                   GH_TOKEN="synthetic", EXPECTED_FINGERPRINT="d"*64, PR_NUMBER="127",
+                   GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2", SCALE_RUN_ATTEMPT="1",
+                   PR_HEAD_SHA="a"*40, PR_HEAD_REF="qualification", GITHUB_STEP_SUMMARY="")
+        if native_result is not None:
+            env["NATIVE_PREREQUISITE_RESULT"] = native_result
+        fresh = {"run_id": 77, "run_url": "https://example.invalid/77"}
+        argv = ["gate", command]
+        if output:
+            receipt = output.parent / "raw.json"
+            receipt.write_text(json.dumps(raw_receipt()))
+            argv += ["--receipt", str(receipt), "--output", str(output)]
+        with patch.dict(os.environ, env), patch.object(sys, "argv", argv), \
+                patch.object(gate, "fingerprint", return_value="d"*64), \
+                patch.object(gate, "verify_candidate_identity", side_effect=identity), \
+                patch.object(gate, "verify_native_results", side_effect=native), \
+                patch.object(gate, "require_live_candidate"), \
+                patch.object(gate, "api_json", return_value={}), \
+                patch.object(gate.subprocess, "check_output", return_value="b"*40 + "\n"), \
+                patch.object(gate, "validated_candidate", return_value=fresh), patch("builtins.print"):
+            if native_result is None:
+                os.environ.pop("NATIVE_PREREQUISITE_RESULT", None)
+            gate.main()
+        return calls
+
+    def test_preflight_checks_identity_but_not_native_results(self):
+        self.assertEqual(self.run_gate("preflight", native_result=None), ["identity"])
+
+    def test_acceptance_rechecks_native_results_itself(self):
+        self.assertEqual(self.run_gate("accept"), ["identity", "native"])
+
+    def test_passed_100k_is_never_accepted_without_native_success(self):
+        for result in ("failure", "skipped", "cancelled", "", None):
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, "not successful"):
+                self.run_gate("accept", native_result=result)
+        with self.assertRaisesRegex(ValueError, "lacks exact"):
+            self.run_gate("accept", native_error="Frozen candidate lacks exact native jobs")
+
+    def test_provenance_is_never_minted_without_native_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "proof.json"
+            for result in ("failure", "skipped", "cancelled", "", None):
+                with self.subTest(result=result), self.assertRaisesRegex(ValueError, "not successful"):
+                    self.run_gate("attest", native_result=result, output=output)
+            with self.assertRaisesRegex(ValueError, "lacks exact"):
+                self.run_gate("attest", native_error="lacks exact native jobs", output=output)
+            self.assertFalse(output.exists())
+
+    def test_native_only_rerun_mints_provenance_from_the_first_scale_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "proof.json"
+            self.assertEqual(self.run_gate("attest", output=output), ["identity", "native"])
+            proof = json.loads(output.read_text())
+            self.assertEqual((proof["scale_run_attempt"], proof["run_attempt"]), (1, 2))
+            self.assertEqual(proof["fingerprint_policy"], "mp10c-workload/v3")
 
 
 class PriorProofTests(unittest.TestCase):
@@ -557,21 +820,23 @@ class PriorProofTests(unittest.TestCase):
                 self.jobs["jobs"][0]["labels"] = labels
                 self.assertIsNone(self.check())
 
-    def test_legacy_authenticated_proof_can_revalidate_without_reindex(self):
-        entries = [(x["mode"].encode(), x["sha"].encode(), x["path"].encode()) for x in self.tree]
-        self.proof.pop("fingerprint_policy", None)
-        self.proof["input_fingerprint"] = gate.fingerprint_entries(entries, legacy=True)
-        self.repack()
-        self.assertIsNotNone(self.check())  # Legacy proof bound to original v1 Git tree.
+    def test_proofs_of_older_policies_are_never_reused(self):
+        self.assertIsNotNone(self.check())
+        for policy in (None, "legacy/v1", "mp10c-workload/v1", "mp10c-workload/v2"):
+            with self.subTest(policy=policy):
+                self.proof.pop("fingerprint_policy", None)
+                if policy:
+                    self.proof["fingerprint_policy"] = policy
+                self.repack()
+                self.assertIsNone(self.check())
+
+    def test_changed_scale_semantics_refuse_proof_reuse(self):
         self.scale_bytes = self.scale_bytes.replace(b"cargo test full", b"cargo test changed")
         self.scale_sha = hashlib.sha1(b"blob " + str(len(self.scale_bytes)).encode() + b"\0" + self.scale_bytes).hexdigest()
         self.tree[-1]["sha"] = self.scale_sha
-        self.assertIsNone(self.check())  # Changed scale semantics refuse proof reuse.
+        self.assertIsNone(self.check())
 
-    def test_stricter_parser_rejects_legacy_evidence_when_raw_invalid(self):
-        entries = [(x["mode"].encode(), x["sha"].encode(), x["path"].encode()) for x in self.tree]
-        self.proof.pop("fingerprint_policy", None)
-        self.proof["input_fingerprint"] = gate.fingerprint_entries(entries, legacy=True)
+    def test_invalid_raw_receipt_is_refused_even_with_matching_hash(self):
         self.raw = b'{"schema": "invalid"}'
         self.proof["raw_receipt_sha256"] = hashlib.sha256(self.raw).hexdigest()
         self.repack()

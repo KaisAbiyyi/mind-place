@@ -1,4 +1,5 @@
-# MP-CI-100K-01: fast PR smoke + fail-closed source-bound 100K proof reuse.
+# MP-CI-100K-01/02: fast PR smoke + fail-closed source-bound 100K proof reuse.
+# The 100K and the native Windows run go in parallel; provenance and acceptance need both.
 # A skipped full job NEVER asserts a new 100K PASS for the current commit.
 name: MP-10C cloud document scale qualification
 
@@ -8,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: Open same-repository PR; dispatch native CI separately first on this exact head branch
+        description: Open same-repository PR; dispatch native CI separately on this exact head branch
         type: string
         required: true
       head_sha:
@@ -110,6 +111,8 @@ jobs:
             throw "MP-10C receipt did not meet exact-tier qualification"
           }
           Write-Output "MP-10C exact-tier receipt validated: $expected files, $($receipt.extracted_chunks) chunks"
+      - name: Prove the workload input list against the compiler
+        run: python scripts/mp10c_ci_gate.py compiler-inputs --target-dir target
       - name: Upload smoke receipt
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -123,8 +126,9 @@ jobs:
     name: Wait for exact-source native prerequisites (Ubuntu, NOT 100K)
     needs: [effective-input-gate, document-smoke]
     # Current native qualification is mandatory even when an authenticated 100K proof is reused.
-    # Draft PRs remain deferred; explicit dispatch and every Ready PR are coordinated.
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false)
+    # It runs next to the 100K, never in front of it; provenance and acceptance wait for it.
+    # Draft and Dependabot PRs remain deferred; explicit dispatch and other Ready PRs are coordinated.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: ubuntu-24.04
     timeout-minutes: 85
     concurrency:
@@ -155,10 +159,11 @@ jobs:
 
   document-scale:
     name: Windows approved documents / 100000 files
-    needs: [effective-input-gate, document-smoke, prerequisite-coordination]
-    # Never schedule multi-hour indexing on each Draft development commit.
+    # MP-CI-100K-02 H1: uses nothing from the native run, so it does not wait for it.
+    needs: [effective-input-gate, document-smoke]
+    # Never schedule the full tier on Draft development commits or Dependabot PRs.
     # Promote PR out of Draft only after frozen cheap CI; full is still mandatory.
-    if: needs.effective-input-gate.outputs.run-heavy == 'true' && needs.prerequisite-coordination.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: needs.effective-input-gate.outputs.run-heavy == 'true' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: windows-latest
     timeout-minutes: 360
     outputs:
@@ -199,7 +204,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           QUALIFICATION_MODE: ${{ inputs.qualification || 'auto' }}
         run: python scripts/mp10c_ci_gate.py decide --output "$env:GITHUB_OUTPUT"
-      - name: Verify frozen candidate cheap CI before expensive qualification
+      - name: Verify frozen candidate identity before expensive qualification
         if: steps.recheck.outputs.run-heavy == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -249,8 +254,10 @@ jobs:
 
   provenance:
     name: Source-bound 100K provenance (no indexing)
-    needs: [effective-input-gate, document-scale]
-    if: needs.document-scale.outputs.tier-passed == 'true'
+    needs: [effective-input-gate, document-scale, prerequisite-coordination]
+    # Needs both results. After a native-only failure: rerun the native run, then
+    # "Re-run failed jobs" here; the raw receipt of the first attempt is reused.
+    if: needs.document-scale.outputs.tier-passed == 'true' && needs.prerequisite-coordination.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -258,6 +265,7 @@ jobs:
       EXPECTED_FINGERPRINT: ${{ needs.effective-input-gate.outputs.fingerprint }}
       PR_NUMBER: ${{ needs.effective-input-gate.outputs.pr-number }}
       SCALE_RUN_ATTEMPT: ${{ needs.document-scale.outputs.scale-attempt }}
+      NATIVE_PREREQUISITE_RESULT: ${{ needs.prerequisite-coordination.result }}
       PR_HEAD_SHA: ${{ needs.effective-input-gate.outputs.source-sha }}
       PR_HEAD_REF: ${{ needs.effective-input-gate.outputs.source-ref }}
       PR_HEAD_REPOSITORY: ${{ needs.effective-input-gate.outputs.head-repository }}
@@ -291,10 +299,48 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # MP-CI-100K-02 H7: the app encrypts new archives, the 100K tier does not.
+  # Nothing needs this job, and its receipt has its own schema and artifact name.
+  encrypted-scale-report:
+    name: Encrypted documents / 10000 files (REPORT ONLY, NOT 100K)
+    needs: [effective-input-gate, document-smoke]
+    if: needs.effective-input-gate.outputs.run-heavy == 'true' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.user.login != 'dependabot[bot]'))
+    continue-on-error: true
+    runs-on: windows-latest
+    timeout-minutes: 60
+    concurrency:
+      group: mp10c-encrypted-${{ needs.effective-input-gate.outputs.pr-number || github.ref }}
+      cancel-in-progress: true
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_BUILD_JOBS: 2
+      MP_10C_ENCRYPTED_FILES: '10000'
+      MP_10C_ENCRYPTED_RECEIPT: ${{ github.workspace }}/qualification/mp10c-encrypted-10000.json
+      OPENSSL_SRC_PERL: 'C:\Strawberry\perl\bin\perl.exe'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.effective-input-gate.outputs.checkout-sha }}
+      - name: Pinned Rust 1.90
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --component rustfmt --no-self-update
+          rustup default 1.90.0
+      - name: Measure encrypted document scale
+        run: cargo test --release --locked -p mind-place-index --features sqlcipher-preview --test document_scale_qualification reports_encrypted_document_scale -- --ignored --exact --nocapture
+      - name: Upload encrypted report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mp10c-encrypted-report-attempt-${{ github.run_attempt }}
+          path: qualification/mp10c-encrypted-10000.json
+          if-no-files-found: error
+          retention-days: 90
+
   draft-qualification-pending:
     name: Draft development / qualification PENDING (NOT 100K PASS)
     needs: effective-input-gate
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+    if: github.event_name == 'pull_request' && (github.event.pull_request.draft == true || github.event.pull_request.user.login == 'dependabot[bot]')
     runs-on: ubuntu-latest
     steps:
       - run: |
@@ -304,6 +350,8 @@ jobs:
   qualification-accepted:
     name: 100K qualification accepted
     needs: [effective-input-gate, document-smoke, document-scale, provenance, prerequisite-coordination]
+    # Ready Dependabot PRs still run this job and FAIL it: their 100K is PENDING,
+    # and GitHub reports a skipped required check as success.
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -313,7 +361,23 @@ jobs:
       EXPECTED_FINGERPRINT: ${{ needs.effective-input-gate.outputs.fingerprint }}
       QUALIFICATION_MODE: ${{ inputs.qualification || 'auto' }}
       NATIVE_PREREQUISITE_RESULT: ${{ needs.prerequisite-coordination.result }}
+      PR_HEAD_SHA: ${{ needs.effective-input-gate.outputs.source-sha }}
+      PR_HEAD_REF: ${{ needs.effective-input-gate.outputs.source-ref }}
+      PR_HEAD_REPOSITORY: ${{ needs.effective-input-gate.outputs.head-repository }}
+      PR_HEAD_REPOSITORY_ID: ${{ needs.effective-input-gate.outputs.head-repository-id }}
+      PR_BASE_REPOSITORY: ${{ needs.effective-input-gate.outputs.base-repository }}
+      PR_BASE_REPOSITORY_ID: ${{ needs.effective-input-gate.outputs.base-repository-id }}
+      PR_BASE_REF: ${{ needs.effective-input-gate.outputs.base-ref }}
+      PR_BASE_SHA: ${{ needs.effective-input-gate.outputs.base-sha }}
+      PR_NATIVE_CHECKOUT_SHA: ${{ needs.effective-input-gate.outputs.native-checkout-sha }}
+      NATIVE_CONTRACT_POLICY: ${{ needs.effective-input-gate.outputs.native-contract-policy }}
+      NATIVE_CONTRACT_FINGERPRINT: ${{ needs.effective-input-gate.outputs.native-contract-fingerprint }}
     steps:
+      - name: Report Dependabot qualification as PENDING
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+        run: |
+          echo "::error::100K qualification PENDING / NOT RUN. Dependabot PRs are never accepted here; bring the update to main through a combined PR."
+          exit 1
       - name: Deny final acceptance when development or native prerequisites failed
         env:
           SOURCE_GATE_RESULT: ${{ needs.effective-input-gate.result }}
