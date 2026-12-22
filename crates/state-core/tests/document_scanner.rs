@@ -189,3 +189,155 @@ fn windows_global_traversal_budget_and_total_bytes_are_bounded() {
     ));
     assert!(scanner.needs_rescan(&root));
 }
+
+/// MP-CI-100K-02: one write connection and one folder check per rescan must
+/// not let a revocation, a swapped folder or a damaged object pass.
+#[cfg(windows)]
+mod mid_refresh {
+    use super::*;
+    use mind_place_state::{DocumentObjectStore, VirtualDocumentPath};
+    use sha2::{Digest, Sha256};
+    use std::path::{Path, PathBuf};
+
+    fn hash(text: &str) -> String {
+        format!("{:x}", Sha256::digest(text.as_bytes()))
+    }
+    fn versions(state: &StateStore) -> i64 {
+        rusqlite::Connection::open(state.path())
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM document_versions", [], |r| r.get(0))
+            .unwrap()
+    }
+    fn objects(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("authority/document-objects/v1/sha256")
+    }
+    fn write(dir: &tempfile::TempDir, name: &str, text: &str) {
+        fs::write(dir.path().join("approved-documents").join(name), text).unwrap();
+    }
+    /// Runs `action` once, at the first guard call after `a.md` is committed.
+    fn rescan_with(
+        state: &StateStore,
+        root: &str,
+        mut action: impl FnMut(),
+    ) -> Result<(), StateError> {
+        let store = DocumentObjectStore::open(state.clone()).unwrap();
+        let first = VirtualDocumentPath::from_segments(root, &["a.md".into()])
+            .unwrap()
+            .to_uri();
+        let mut scanner = DocumentScanner::new(state.clone(), ScanPolicy::default()).unwrap();
+        let mut done = false;
+        let result = scanner.rescan(root, || {
+            if !done && store.current_version(&first, || Ok(()))?.is_some() {
+                done = true;
+                action();
+            }
+            Ok(())
+        });
+        assert!(done, "the middle of the refresh was not exercised");
+        assert!(scanner.needs_rescan(root) == result.is_err());
+        result.map(|_| ())
+    }
+    /// Directory symlink, else junction. `None` when this account has neither.
+    fn link_dir(target: &Path, link: &Path) -> Option<()> {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return Some(());
+        }
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|out| out.status.success());
+        made.then_some(())
+    }
+
+    #[test]
+    fn revocation_stops_the_next_file() {
+        let (dir, state, root) = fixture();
+        for name in ["a.md", "b.md", "c.md"] {
+            write(&dir, name, name);
+        }
+        let result = rescan_with(&state, &root, || state.revoke_document_root(&root).unwrap());
+        assert!(matches!(result, Err(StateError::DocumentDenied)));
+        assert_eq!(versions(&state), 1, "a file was published after revocation");
+        assert!(!objects(&dir)
+            .join(&hash("b.md")[..2])
+            .join(hash("b.md"))
+            .exists());
+    }
+
+    #[test]
+    fn damaged_object_is_refused_when_reused() {
+        let (dir, state, root) = fixture();
+        write(&dir, "a.md", "same text");
+        write(&dir, "b.md", "same text");
+        let object = objects(&dir)
+            .join(&hash("same text")[..2])
+            .join(hash("same text"));
+        let result = rescan_with(&state, &root, || fs::write(&object, "same t3xt").unwrap());
+        assert!(matches!(result, Err(StateError::ObjectCorrupt)));
+        assert_eq!(versions(&state), 1);
+        assert_eq!(
+            fs::read(&object).unwrap(),
+            b"same t3xt",
+            "evidence was replaced"
+        );
+    }
+
+    /// Two texts in the same storage folder, so the second file skips the
+    /// once-per-refresh folder check.
+    fn same_shard() -> (String, String) {
+        let first = "text 0".to_owned();
+        let second = (1..100_000)
+            .map(|n| format!("text {n}"))
+            .find(|t| hash(t)[..2] == hash(&first)[..2])
+            .unwrap();
+        (first, second)
+    }
+
+    fn swapped_folder(folder_of: impl Fn(&Path, &str) -> PathBuf) {
+        let (dir, state, root) = fixture();
+        let (first, second) = same_shard();
+        write(&dir, "a.md", &first);
+        write(&dir, "b.md", &second);
+        let folder = folder_of(&objects(&dir), &hash(&first)[..2]);
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        // Give the link target the same layout, so only the link check can stop it.
+        fs::create_dir(outside.join(&hash(&first)[..2])).unwrap();
+        let mut linked = None;
+        let result = rescan_with(&state, &root, || {
+            fs::rename(&folder, dir.path().join("moved")).unwrap();
+            linked = link_dir(&outside, &folder);
+        });
+        if linked.is_none() {
+            println!("BLOCKED: this account cannot create directory links");
+            return;
+        }
+        assert!(matches!(result, Err(StateError::UnsafePath)), "{result:?}");
+        assert_eq!(versions(&state), 1);
+        let shard = outside.join(&hash(&first)[..2]);
+        assert_eq!(
+            fs::read_dir(&shard).unwrap().count(),
+            0,
+            "bytes left the store"
+        );
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            1,
+            "bytes left the store"
+        );
+        fs::remove_dir(&folder).unwrap(); // the link itself, not its target
+        println!("PASS: swapped storage folder refused");
+    }
+
+    #[test]
+    fn storage_shard_swapped_for_a_link_is_refused() {
+        swapped_folder(|objects, shard| objects.join(shard));
+    }
+
+    #[test]
+    fn storage_root_swapped_for_a_link_is_refused() {
+        swapped_folder(|objects, _| objects.to_owned());
+    }
+}
