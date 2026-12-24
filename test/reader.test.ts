@@ -3,6 +3,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { JSDOM } from "jsdom";
 import { test } from "node:test";
+import { Marked } from "marked";
+import { parseChatMarkdown } from "../src/math-markdown.js";
 import { renderMessageContent } from "../src/reader.js";
 
 // MP-UI2-12 hard cutover: the classic reader is gone. The transcript
@@ -119,6 +121,26 @@ test("code never becomes a formula and a formula never becomes markup", () => {
   assert.equal(render("`$x$ \\(y\\)` and\n\n```sh\necho $x$\n$$a$$\n```").formulas, 0);
   const { content } = render("$x<img src=x onerror=alert(1)>$ $$<script>1</script>$$");
   assert.equal(content.querySelector("img, script"), null);
+});
+
+test("a saved chat full of unclosed formulas costs about what Markdown alone costs", () => {
+  const plain = new Marked({ gfm: true });
+  const took = (run: () => unknown) => {
+    const from = performance.now();
+    run();
+    return performance.now() - from;
+  };
+  // Without remembering where the closers are, each of these takes seconds.
+  for (const [unit, times] of [["\\(", 48_000], ["\\[\n\n", 24_000], ["a$_ ", 24_000]] as const) {
+    const text = unit.repeat(times);
+    const limit = 1_000 + 4 * took(() => plain.parse(text));
+    const spent = took(() => parseChatMarkdown(text));
+    assert.ok(spent < limit, `${JSON.stringify(unit)}: ${Math.round(spent)} ms, limit ${Math.round(limit)} ms`);
+  }
+});
+
+test("a quote read in two passes keeps the formula of the second", () => {
+  assert.equal(parseChatMarkdown("> \\[\n\\[x_1- \\]"), "<blockquote>\n<p>[</p>\n<p>\\[x_1- \\]</p>\n</blockquote>\n");
 });
 
 /** Every class that some stylesheet of the app gives `position: fixed`. */
