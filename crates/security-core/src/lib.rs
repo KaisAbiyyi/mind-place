@@ -6,6 +6,29 @@ pub mod vault_fs;
 pub mod vault_import_auth;
 pub mod vault_migration;
 mod vault_password;
+/// Passwords for tests are made at run time, never written in the source.
+#[cfg(test)]
+pub(crate) mod test_secrets {
+    fn random(length: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; length];
+        getrandom::fill(&mut bytes).unwrap();
+        bytes
+    }
+
+    /// `length` random ASCII letters.
+    pub(crate) fn letters(length: usize) -> Vec<u8> {
+        random(length).iter().map(|byte| b'a' + byte % 26).collect()
+    }
+
+    /// `length` random accented letters, two UTF-8 bytes each.
+    pub(crate) fn accented(length: usize) -> Vec<u8> {
+        let text: String = random(length)
+            .iter()
+            .map(|byte| char::from(0xE0 + byte % 23))
+            .collect();
+        text.into_bytes()
+    }
+}
 pub mod vault_spool;
 pub mod vault_storage;
 

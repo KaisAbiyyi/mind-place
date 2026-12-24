@@ -903,30 +903,36 @@ mod tests {
             Err(SecurityError::UnsafePath)
         ));
     }
-    const PASSWORD: &[u8] = b"synthetic vault password";
 
     #[test]
     fn password_wrap_opens_only_with_the_password() {
+        let password = crate::test_secrets::letters(24);
         let (_, gate, lease) = fixture();
         let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
         // A new vault has no local way in until a password is bound.
         assert!(manifest.password_wrap.is_none());
         assert!(manifest.windows_dpapi_wrapped_dek_b64.is_none());
-        assert!(CryptoVault::restore_with_password(&gate, lease, &manifest, PASSWORD).is_err());
-        let bound = vault.bind_password(&manifest, PASSWORD).unwrap();
-        let opened = CryptoVault::restore_with_password(&gate, lease, &bound, PASSWORD).unwrap();
+        assert!(CryptoVault::restore_with_password(&gate, lease, &manifest, &password).is_err());
+        let bound = vault.bind_password(&manifest, &password).unwrap();
+        let opened = CryptoVault::restore_with_password(&gate, lease, &bound, &password).unwrap();
         assert_eq!(opened.dek.as_ref(), vault.dek.as_ref());
         assert!(matches!(
-            CryptoVault::restore_with_password(&gate, lease, &bound, b"synthetic wrong one"),
+            CryptoVault::restore_with_password(
+                &gate,
+                lease,
+                &bound,
+                &crate::test_secrets::letters(24)
+            ),
             Err(SecurityError::Crypto)
         ));
     }
 
     #[test]
     fn dpapi_alone_never_yields_the_vault_key() {
+        let password = crate::test_secrets::letters(24);
         let (_, gate, lease) = fixture();
         let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
-        let bound = vault.bind_password(&manifest, PASSWORD).unwrap();
+        let bound = vault.bind_password(&manifest, &password).unwrap();
         let wrap = bound.password_wrap.as_ref().unwrap();
         let protected = STANDARD.decode(&wrap.protected_dek_b64).unwrap();
         // What any program of this Windows account can get out of DPAPI.
@@ -942,12 +948,13 @@ mod tests {
 
     #[test]
     fn changed_parameters_swapped_salt_and_downgrade_fail_closed() {
+        let password = crate::test_secrets::letters(24);
         let (dir, gate, lease) = fixture();
         let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
-        let bound = vault.bind_password(&manifest, PASSWORD).unwrap();
-        let other = vault.bind_password(&manifest, PASSWORD).unwrap();
+        let bound = vault.bind_password(&manifest, &password).unwrap();
+        let other = vault.bind_password(&manifest, &password).unwrap();
         let open = |changed: &VaultManifest| {
-            CryptoVault::restore_with_password(&gate, lease, changed, PASSWORD).map(|_| ())
+            CryptoVault::restore_with_password(&gate, lease, changed, &password).map(|_| ())
         };
         let with = |change: &dyn Fn(&mut PasswordWrap)| {
             let mut changed = bound.clone();
@@ -998,9 +1005,10 @@ mod tests {
 
     #[test]
     fn portable_copy_carries_the_recovery_wrap_and_no_local_wrap() {
+        let password = crate::test_secrets::letters(24);
         let (_, gate, lease) = fixture();
         let (vault, recovery, manifest) = CryptoVault::provision(&gate, lease).unwrap();
-        let bound = vault.bind_password(&manifest, PASSWORD).unwrap();
+        let bound = vault.bind_password(&manifest, &password).unwrap();
         for source in [bound, legacy_manifest(&vault, &manifest)] {
             let json = serde_json::to_string(&source.portable()).unwrap();
             assert!(!json.contains("dpapi") && !json.contains("password_wrap"));

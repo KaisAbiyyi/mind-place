@@ -1,8 +1,17 @@
 use super::*;
+use crate::test_secrets::{accented, letters};
 use crate::vault::legacy_manifest;
+use std::sync::OnceLock;
 
-const OLD: &[u8] = b"synthetic old password";
-const NEW: &[u8] = b"synthetic new password";
+/// The same value for the whole test run.
+fn old() -> &'static [u8] {
+    static OLD: OnceLock<Vec<u8>> = OnceLock::new();
+    OLD.get_or_init(|| letters(22))
+}
+fn new() -> &'static [u8] {
+    static NEW: OnceLock<Vec<u8>> = OnceLock::new();
+    NEW.get_or_init(|| letters(23))
+}
 const STEPS: [Step; 6] = [
     Step::JournalStaged,
     Step::JournalPublished,
@@ -27,10 +36,10 @@ impl Profile {
         let config = home.path().join("security-v1.json");
         let root = home.path().join("encrypted-vault-v1");
         let gate = SecurityGate::open(&config).unwrap();
-        gate.initialize(OLD).unwrap();
+        gate.initialize(old()).unwrap();
         let lease = gate.require_unlocked().unwrap();
         let (vault, recovery, unbound) = CryptoVault::provision(&gate, lease).unwrap();
-        let manifest = vault.bind_password(&unbound, OLD).unwrap();
+        let manifest = vault.bind_password(&unbound, old()).unwrap();
         manifest.persist_new(&root).unwrap();
         Self {
             _home: home,
@@ -46,8 +55,8 @@ impl Profile {
     #[cfg(windows)]
     fn legacy() -> Self {
         let profile = Self::new();
-        let old = legacy_manifest(&profile.vault, &profile.manifest);
-        fs::write(profile.vault_file(), serde_json::to_vec(&old).unwrap()).unwrap();
+        let older = legacy_manifest(&profile.vault, &profile.manifest);
+        fs::write(profile.vault_file(), serde_json::to_vec(&older).unwrap()).unwrap();
         profile
     }
 
@@ -139,10 +148,10 @@ fn a_dpapi_only_vault_is_rewrapped_at_the_next_unlock() {
     // A wrong password re-wraps nothing.
     let before = profile.bytes();
     let gate = profile.gate();
-    assert!(gate.unlock(NEW).is_err());
+    assert!(gate.unlock(new()).is_err());
     assert_eq!(profile.bytes(), before);
 
-    assert!(profile.works(OLD));
+    assert!(profile.works(old()));
     profile.assert_upgraded();
     // No copy of the DPAPI-only wrap remains anywhere in the profile.
     let old_wrap = serde_json::from_slice::<VaultManifest>(&before.1)
@@ -159,12 +168,12 @@ fn a_dpapi_only_vault_is_rewrapped_at_the_next_unlock() {
 fn a_crash_at_every_step_of_the_rewrap_keeps_the_password_working() {
     for step in STEPS {
         let profile = Profile::legacy();
-        let (gate, lease) = profile.unlocked(OLD);
+        let (gate, lease) = profile.unlocked(old());
         assert!(gate
-            .open_vault_with(lease, OLD, &profile.root, &mut crash_at(step))
+            .open_vault_with(lease, old(), &profile.root, &mut crash_at(step))
             .is_err());
-        assert!(profile.works(OLD), "{step:?}");
-        assert!(!profile.works(NEW), "{step:?}");
+        assert!(profile.works(old()), "{step:?}");
+        assert!(!profile.works(new()), "{step:?}");
         profile.assert_upgraded();
     }
 }
@@ -173,14 +182,20 @@ fn a_crash_at_every_step_of_the_rewrap_keeps_the_password_working() {
 fn a_crash_at_every_step_of_a_change_leaves_exactly_one_password() {
     for step in STEPS {
         let profile = Profile::new();
-        let (gate, lease) = profile.unlocked(OLD);
+        let (gate, lease) = profile.unlocked(old());
         assert!(gate
-            .change_password_with(lease, OLD, NEW, Some(&profile.root), &mut crash_at(step))
+            .change_password_with(
+                lease,
+                old(),
+                new(),
+                Some(&profile.root),
+                &mut crash_at(step)
+            )
             .is_err());
         // Only an unpublished journal keeps the old password.
         let decided = step != Step::JournalStaged;
-        assert_eq!(profile.works(NEW), decided, "{step:?}");
-        assert_eq!(profile.works(OLD), !decided, "{step:?}");
+        assert_eq!(profile.works(new()), decided, "{step:?}");
+        assert_eq!(profile.works(old()), !decided, "{step:?}");
     }
 }
 
@@ -190,11 +205,11 @@ fn a_crash_at_every_step_of_a_reset_leaves_exactly_one_password() {
         let profile = Profile::new();
         let gate = profile.gate();
         assert!(gate
-            .reset_password_with(&profile.recovery, NEW, &profile.root, &mut crash_at(step))
+            .reset_password_with(&profile.recovery, new(), &profile.root, &mut crash_at(step))
             .is_err());
         let decided = step != Step::JournalStaged;
-        assert_eq!(profile.works(NEW), decided, "{step:?}");
-        assert_eq!(profile.works(OLD), !decided, "{step:?}");
+        assert_eq!(profile.works(new()), decided, "{step:?}");
+        assert_eq!(profile.works(old()), !decided, "{step:?}");
         assert!(gate.status().locked);
     }
 }
@@ -202,13 +217,13 @@ fn a_crash_at_every_step_of_a_reset_leaves_exactly_one_password() {
 #[test]
 fn an_error_after_the_decision_is_finished_at_once() {
     let profile = Profile::new();
-    let (gate, lease) = profile.unlocked(OLD);
+    let (gate, lease) = profile.unlocked(old());
     let epoch = gate.status().epoch;
     gate.healed(Some(&profile.root), |_| {
         gate.change_password_with(
             lease,
-            OLD,
-            NEW,
+            old(),
+            new(),
             Some(&profile.root),
             &mut crash_at(Step::VaultReplaced),
         )
@@ -216,32 +231,32 @@ fn an_error_after_the_decision_is_finished_at_once() {
     .unwrap();
     assert_no_leftovers(&profile);
     assert_eq!(gate.status().epoch, epoch);
-    assert!(profile.works(NEW) && !profile.works(OLD));
+    assert!(profile.works(new()) && !profile.works(old()));
 }
 
 #[test]
 fn change_password_replaces_both_and_refuses_bad_input() {
     let profile = Profile::new();
-    let (gate, lease) = profile.unlocked(OLD);
+    let (gate, lease) = profile.unlocked(old());
     let before = profile.bytes();
     assert!(matches!(
-        gate.change_password(lease, b"synthetic wrong one", NEW, Some(&profile.root)),
+        gate.change_password(lease, &letters(24), new(), Some(&profile.root)),
         Err(SecurityError::InvalidCredentials)
     ));
     assert!(matches!(
-        gate.change_password(lease, OLD, b"elevenchars", Some(&profile.root)),
+        gate.change_password(lease, old(), &letters(11), Some(&profile.root)),
         Err(SecurityError::WeakSecret)
     ));
     assert_eq!(profile.bytes(), before);
-    gate.change_password(lease, OLD, NEW, Some(&profile.root))
+    gate.change_password(lease, old(), new(), Some(&profile.root))
         .unwrap();
     // The session stays open under the same epoch.
     gate.validate_lease(lease).unwrap();
-    assert!(profile.works(NEW) && !profile.works(OLD));
+    assert!(profile.works(new()) && !profile.works(old()));
     profile.assert_upgraded();
     gate.lock();
     assert!(matches!(
-        gate.change_password(lease, NEW, OLD, Some(&profile.root)),
+        gate.change_password(lease, new(), old(), Some(&profile.root)),
         Err(SecurityError::Locked)
     ));
     assert!(gate.status().locked);
@@ -255,16 +270,16 @@ fn recovery_resets_the_password_on_another_computer() {
     moved.password_wrap.as_mut().unwrap().protected_dek_b64 =
         base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 230]);
     fs::write(profile.vault_file(), serde_json::to_vec(&moved).unwrap()).unwrap();
-    let (gate, lease) = profile.unlocked(OLD);
+    let (gate, lease) = profile.unlocked(old());
     assert!(matches!(
-        gate.open_vault(lease, OLD, &profile.root),
+        gate.open_vault(lease, old(), &profile.root),
         Err(SecurityError::Crypto)
     ));
     let gate = profile.gate();
-    gate.reset_password_with_recovery(&profile.recovery, NEW, &profile.root)
+    gate.reset_password_with_recovery(&profile.recovery, new(), &profile.root)
         .unwrap();
     assert!(gate.status().locked);
-    assert!(profile.works(NEW) && !profile.works(OLD));
+    assert!(profile.works(new()) && !profile.works(old()));
     profile.assert_upgraded();
 }
 
@@ -276,16 +291,16 @@ fn a_wrong_recovery_code_changes_nothing_and_is_limited() {
     let gate = profile.gate();
     for _ in 0..3 {
         assert!(matches!(
-            gate.reset_password_with_recovery(&wrong, NEW, &profile.root),
+            gate.reset_password_with_recovery(&wrong, new(), &profile.root),
             Err(SecurityError::InvalidCredentials)
         ));
     }
     assert!(matches!(
-        gate.reset_password_with_recovery(&profile.recovery, NEW, &profile.root),
+        gate.reset_password_with_recovery(&profile.recovery, new(), &profile.root),
         Err(SecurityError::RateLimited { .. })
     ));
     assert!(matches!(
-        gate.unlock(OLD),
+        gate.unlock(old()),
         Err(SecurityError::RateLimited { .. })
     ));
     assert_eq!(profile.bytes(), before);
@@ -295,17 +310,17 @@ fn a_wrong_recovery_code_changes_nothing_and_is_limited() {
 #[test]
 fn an_older_file_is_refused_once_the_new_format_was_seen() {
     let profile = Profile::new();
-    assert!(profile.works(OLD));
-    let old = legacy_manifest(&profile.vault, &profile.manifest);
-    fs::write(profile.vault_file(), serde_json::to_vec(&old).unwrap()).unwrap();
-    let (gate, lease) = profile.unlocked(OLD);
+    assert!(profile.works(old()));
+    let older = legacy_manifest(&profile.vault, &profile.manifest);
+    fs::write(profile.vault_file(), serde_json::to_vec(&older).unwrap()).unwrap();
+    let (gate, lease) = profile.unlocked(old());
     assert!(matches!(
-        gate.open_vault(lease, OLD, &profile.root),
+        gate.open_vault(lease, old(), &profile.root),
         Err(SecurityError::VaultDowngrade)
     ));
     let gate = profile.gate();
     assert!(matches!(
-        gate.reset_password_with_recovery(&profile.recovery, NEW, &profile.root),
+        gate.reset_password_with_recovery(&profile.recovery, new(), &profile.root),
         Err(SecurityError::VaultDowngrade)
     ));
 }
@@ -318,7 +333,7 @@ fn a_damaged_or_foreign_journal_fails_closed() {
     let journal = profile.gate().journal_path();
     let foreign = serde_json::to_vec(&Journal {
         format_version: JOURNAL_VERSION,
-        security: encrypted_config(NEW).unwrap(),
+        security: encrypted_config(new()).unwrap(),
         vault: other.manifest.clone(),
     })
     .unwrap();
@@ -335,33 +350,34 @@ fn a_damaged_or_foreign_journal_fails_closed() {
 #[test]
 fn an_older_short_password_still_unlocks_but_new_ones_need_twelve() {
     let home = tempfile::tempdir().unwrap();
+    // An old 8-character PIN, and new ones of 11 and 12 characters.
+    let (pin, eleven, twelve) = (letters(8), letters(11), letters(12));
     let config = home.path().join("security-v1.json");
     fs::write(
         &config,
-        serde_json::to_vec(&new_config(b"pin-1234").unwrap()).unwrap(),
+        serde_json::to_vec(&new_config(&pin).unwrap()).unwrap(),
     )
     .unwrap();
     let gate = SecurityGate::open(&config).unwrap();
-    gate.unlock(b"pin-1234").unwrap();
+    gate.unlock(&pin).unwrap();
     let lease = gate.require_unlocked().unwrap();
     assert!(matches!(
-        gate.change_password(lease, b"pin-1234", b"elevenchars", None),
+        gate.change_password(lease, &pin, &eleven, None),
         Err(SecurityError::WeakSecret)
     ));
     // Characters count, not bytes.
     assert!(matches!(
-        gate.change_password(lease, b"pin-1234", "éééééé".as_bytes(), None),
+        gate.change_password(lease, &pin, &accented(6), None),
         Err(SecurityError::WeakSecret)
     ));
-    gate.change_password(lease, b"pin-1234", b"twelve chars", None)
-        .unwrap();
+    gate.change_password(lease, &pin, &twelve, None).unwrap();
     gate.lock();
-    assert!(gate.unlock(b"pin-1234").is_err());
-    gate.unlock(b"twelve chars").unwrap();
+    assert!(gate.unlock(&pin).is_err());
+    gate.unlock(&twelve).unwrap();
     assert!(matches!(
         SecurityGate::open(home.path().join("other.json"))
             .unwrap()
-            .initialize(b"elevenchars"),
+            .initialize(&eleven),
         Err(SecurityError::WeakSecret)
     ));
 }
@@ -371,7 +387,7 @@ fn use_postpones_idleness_only_while_unlocked() {
     let profile = Profile::new();
     let gate = profile.gate();
     assert_eq!(gate.idle_for(std::time::Instant::now()), None);
-    gate.unlock(OLD).unwrap();
+    gate.unlock(old()).unwrap();
     let later = std::time::Instant::now() + Duration::from_secs(3600);
     assert!(gate.idle_for(later).unwrap() > Duration::from_secs(3500));
     std::thread::sleep(Duration::from_millis(30));

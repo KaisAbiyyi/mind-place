@@ -876,7 +876,7 @@ mod tests {
         // The live vault has a password wrap; neither copy may carry it.
         let manifest = VaultManifest::read(&root).unwrap();
         let bound = vault
-            .bind_password(&manifest, b"synthetic backup password")
+            .bind_password(&manifest, &crate::test_secrets::letters(24))
             .unwrap();
         fs::write(
             root.join("vault-v1.json"),
