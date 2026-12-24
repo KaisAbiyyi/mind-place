@@ -273,6 +273,197 @@ pub(super) async fn list_local_mcp_client_sources(
     .await
 }
 
+// MP-ADR-018 Amendment 2 (MP-R1-WP09.9): what web apps read. Owner-only
+// desktop commands; MCP clients can never reach them. One private list is
+// shared by every web app, and an app reads by default only after the owner
+// finished its sharing step.
+
+#[derive(Serialize)]
+pub struct WebSharingStatus {
+    /// Web apps whose sharing step the owner finished.
+    confirmed: Vec<String>,
+    /// Private chats that still exist.
+    private: usize,
+}
+
+#[tauri::command]
+pub(super) async fn get_web_sharing(
+    state: State<'_, AppState>,
+    client_ids: Vec<String>,
+) -> Result<WebSharingStatus, String> {
+    let lease = begin_unlocked(&state)?;
+    with_owner_authority(&state, lease, move |authority, security| {
+        let authority = ClientAuthority::new(authority, security);
+        let unreadable = |_| "MP_MCP_GRANT:Could not list read access".to_string();
+        let mut confirmed = Vec::new();
+        for id in client_ids {
+            if authority.web_sharing_confirmed(&id).map_err(unreadable)? {
+                confirmed.push(id);
+            }
+        }
+        Ok(WebSharingStatus {
+            confirmed,
+            private: authority.private_source_count().map_err(unreadable)?,
+        })
+    })
+    .await
+}
+
+/// One saved chat as the private-chats screen needs it. `source_id` is the
+/// opaque handle sent back to the commands below; it is never displayed.
+#[derive(Serialize)]
+pub struct SharingChat {
+    source_id: String,
+    title: String,
+    provider: String,
+    captured_at: String,
+    private: bool,
+}
+
+#[derive(Serialize)]
+pub struct SharingChats {
+    total: usize,
+    /// How many of the `total` chats are private.
+    private: usize,
+    rows: Vec<SharingChat>,
+}
+
+/// Saved chats (filtered like the Archive list) with whether each one is
+/// private. Paged; at most 100 rows per call.
+#[tauri::command]
+pub(super) async fn list_web_sharing_chats(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<SharingChats, String> {
+    let q = query.unwrap_or_default();
+    let vault_query = q.clone();
+    let conversations = if let Some(list) =
+        super::vaulted_blocking(&state, move |vault| vault.list(&vault_query)).await?
+    {
+        list
+    } else {
+        let store = legacy_archive(&state)?;
+        super::gated_blocking(&state, move || store.list(&q)).await?
+    };
+    let lease = begin_unlocked(&state)?;
+    let private = with_owner_authority(&state, lease, |authority, security| {
+        ClientAuthority::new(authority, security)
+            .private_sources()
+            .map_err(|_| "MP_MCP_GRANT:Could not list read access".to_string())
+    })
+    .await?;
+    let chats: Vec<SharingChat> = conversations
+        .iter()
+        .filter_map(|summary| {
+            let source_id = mind_place_index::conversation_source_id(
+                &summary.provider,
+                &summary.conversation_id,
+            )?;
+            Some(SharingChat {
+                private: private.contains(&source_id),
+                source_id,
+                title: summary.title.clone(),
+                provider: summary.provider.clone(),
+                captured_at: summary.captured_at.clone(),
+            })
+        })
+        .collect();
+    let total = chats.len();
+    let private = chats.iter().filter(|chat| chat.private).count();
+    let rows = chats
+        .into_iter()
+        .skip(offset.unwrap_or(0))
+        .take(limit.unwrap_or(25).clamp(1, GRANTABLE_PAGE_MAX))
+        .collect();
+    Ok(SharingChats {
+        total,
+        private,
+        rows,
+    })
+}
+
+/// The owner finished the sharing step: the chosen private-list changes and the
+/// confirmation are saved together.
+#[tauri::command]
+pub(super) async fn confirm_web_sharing(
+    state: State<'_, AppState>,
+    client_id: String,
+    add_private: Vec<String>,
+    remove_private: Vec<String>,
+) -> Result<(), String> {
+    let lease = begin_unlocked(&state)?;
+    with_owner_authority(&state, lease, move |authority, security| {
+        ClientAuthority::new(authority, security)
+            .confirm_web_sharing(&client_id, &add_private, &remove_private)
+            .map_err(|_| "MP_MCP_GRANT:Cannot grant read access".to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn set_private_chats(
+    state: State<'_, AppState>,
+    add_private: Vec<String>,
+    remove_private: Vec<String>,
+) -> Result<usize, String> {
+    let lease = begin_unlocked(&state)?;
+    with_owner_authority(&state, lease, move |authority, security| {
+        ClientAuthority::new(authority, security)
+            .set_private_sources(&add_private, &remove_private)
+            .map_err(|_| "MP_MCP_GRANT:Cannot change private chats".to_string())
+    })
+    .await
+}
+
+/// Archive Info: whether one saved chat is private. `None` when the chat has no
+/// source id, so no app can read it at all.
+#[tauri::command]
+pub(super) async fn get_chat_private(
+    state: State<'_, AppState>,
+    provider: String,
+    conversation_id: String,
+) -> Result<Option<bool>, String> {
+    let Some(source_id) = mind_place_index::conversation_source_id(&provider, &conversation_id)
+    else {
+        return Ok(None);
+    };
+    let lease = begin_unlocked(&state)?;
+    with_owner_authority(&state, lease, move |authority, security| {
+        ClientAuthority::new(authority, security)
+            .private_sources()
+            .map(|private| Some(private.contains(&source_id)))
+            .map_err(|_| "MP_MCP_GRANT:Could not list read access".to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn set_chat_private(
+    state: State<'_, AppState>,
+    provider: String,
+    conversation_id: String,
+    private: bool,
+) -> Result<(), String> {
+    let source_id = mind_place_index::conversation_source_id(&provider, &conversation_id)
+        .ok_or("MP_MCP_GRANT:Cannot change private chats")?;
+    let lease = begin_unlocked(&state)?;
+    with_owner_authority(&state, lease, move |authority, security| {
+        let authority = ClientAuthority::new(authority, security);
+        let list = [source_id];
+        let changed = if private {
+            authority.set_private_sources(&list, &[])
+        } else {
+            authority.set_private_sources(&[], &list)
+        };
+        changed
+            .map(|_| ())
+            .map_err(|_| "MP_MCP_GRANT:Cannot change private chats".to_string())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +612,8 @@ pub struct GrantableChat {
     provider: String,
     captured_at: String,
     granted: bool,
+    /// On the private list of web apps (always false for an app on this computer).
+    private: bool,
 }
 
 #[derive(Serialize)]
@@ -454,13 +647,21 @@ pub(super) async fn list_local_mcp_grantable_chats(
         super::gated_blocking(&state, move || store.list(&q)).await?
     };
     let lease = begin_unlocked(&state)?;
-    let granted: std::collections::HashSet<String> =
+    let (granted, private): (std::collections::HashSet<String>, _) =
         with_owner_authority(&state, lease, move |authority, security| {
-            Ok(ClientAuthority::new(authority, security)
+            let authority = ClientAuthority::new(authority, security);
+            let unreadable = |_| "MP_MCP_GRANT:Could not list read access".to_string();
+            let private = if mind_place_integration::clients::is_cloud_client_id(&client_id) {
+                authority.private_sources().map_err(unreadable)?
+            } else {
+                Default::default()
+            };
+            let granted = authority
                 .read_sources(&client_id)
-                .map_err(|_| "MP_MCP_GRANT:Could not list read access".to_string())?
+                .map_err(unreadable)?
                 .into_iter()
-                .collect())
+                .collect();
+            Ok((granted, private))
         })
         .await?;
     let limit = limit.unwrap_or(25).clamp(1, GRANTABLE_PAGE_MAX);
@@ -476,6 +677,7 @@ pub(super) async fn list_local_mcp_grantable_chats(
         };
         chats.push(GrantableChat {
             granted: granted.contains(&source_id),
+            private: private.contains(&source_id),
             source_id,
             title: summary.title.clone(),
             provider: summary.provider.clone(),
