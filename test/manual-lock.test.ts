@@ -148,3 +148,35 @@ test("index refresh still starts after a bounded fallback when no page lists the
     assert.equal(commands.filter(command => command === "refresh_archive_index").length, 1);
   } finally { dom.window.close(); }
 });
+
+test("a desktop auto-lock removes the shell; activity is reported only while it is open", async () => {
+  const { dom, root } = fixture();
+  let isLocked = false;
+  const calls: string[] = [];
+  let autoLock: () => void = () => assert.fail("no listener");
+  const invoke: Invoke = async <T>(command: string) => {
+    calls.push(command);
+    if (command === "get_security_status") return (isLocked ? locked : unlocked) as T;
+    if (command === "lock_security") return locked as T;
+    if (command === "note_user_activity") return undefined as T;
+    throw new Error("synthetic page call");
+  };
+  await mountApplication({
+    root, invoke, clipboard: { writeText: async () => {} }, indexRefreshFallbackMs: 60_000,
+    autoLocks: (listener) => { autoLock = listener; return () => {}; },
+  });
+  for (let i = 0; i < 10 && !root.querySelector(".ui2-shell"); i++) await delay(10);
+  const press = () => dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "a" }));
+  press();
+  press();
+  await delay(0);
+  assert.equal(calls.filter((command) => command === "note_user_activity").length, 1, "throttled");
+  isLocked = true;
+  autoLock();
+  await delay(10);
+  assert.equal(root.querySelector(".ui2-shell"), null);
+  assert.ok(root.querySelector("#security-form"), "the locked gate is shown");
+  const sent = calls.length;
+  press();
+  assert.equal(calls.length, sent, "nothing is reported from the locked gate");
+});

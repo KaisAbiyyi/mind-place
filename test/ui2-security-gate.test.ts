@@ -180,7 +180,7 @@ test("recovery form: Escape closes it, clears both secrets and returns focus", a
   const form = root.querySelector<HTMLFormElement>("#vault-recover-form")!;
   assert.equal(form.hidden, false);
   assert.equal(root.querySelector<HTMLFormElement>("#security-form")!.hidden, true);
-  assert.equal(dom.window.document.activeElement?.id, "vault-recover-password");
+  assert.equal(dom.window.document.activeElement?.id, "vault-recover-code");
   root.querySelector<HTMLInputElement>("#vault-recover-password")!.value = "secret";
   root.querySelector<HTMLInputElement>("#vault-recover-code")!.value = "code";
   form.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
@@ -195,11 +195,12 @@ test("recovery failure shows plain words and keeps the vault locked", async () =
   let opened = 0;
   const invoke: Invoke = async <T>(command: string) => {
     if (command === "get_security_status") return lockedEncrypted as T;
-    throw new Error("MP_VAULT_RECOVERY_REJECTED rev_0123abc");
+    throw new Error("MP_SECURITY_INVALID_CREDENTIALS rev_0123abc");
   };
   await mountSecurityGate({ root, invoke, onUnlocked: () => { opened++; } });
   root.querySelector<HTMLButtonElement>("#vault-recover-open")!.click();
   root.querySelector<HTMLInputElement>("#vault-recover-password")!.value = "a-correct-length-secret";
+  root.querySelector<HTMLInputElement>("#vault-recover-password-again")!.value = "a-correct-length-secret";
   root.querySelector<HTMLInputElement>("#vault-recover-code")!.value = "synthetic-offline-code";
   submit(dom, root.querySelector<HTMLFormElement>("#vault-recover-form")!);
   await delay(0);
@@ -207,6 +208,79 @@ test("recovery failure shows plain words and keeps the vault locked", async () =
   assert.equal(root.querySelector("#vault-recover-error")?.textContent, ID_CATALOG["gate.recover.err"]);
   assert.equal(root.querySelector<HTMLInputElement>("#vault-recover-code")!.value, "");
   assert.doesNotMatch(root.textContent ?? "", RAW_ID);
+});
+
+function recover(root: HTMLElement, dom: JSDOM, password: string, again = password) {
+  root.querySelector<HTMLButtonElement>("#vault-recover-open")!.click();
+  root.querySelector<HTMLInputElement>("#vault-recover-code")!.value = "synthetic-offline-code";
+  root.querySelector<HTMLInputElement>("#vault-recover-password")!.value = password;
+  root.querySelector<HTMLInputElement>("#vault-recover-password-again")!.value = again;
+  submit(dom, root.querySelector<HTMLFormElement>("#vault-recover-form")!);
+}
+
+test("the recovery code sets a new password, then that password unlocks", async () => {
+  const { dom, root } = domRoot("en");
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  const invoke: Invoke = async <T>(command: string, args?: Record<string, unknown>) => {
+    calls.push([command, args]);
+    if (command === "get_security_status") return lockedEncrypted as T;
+    if (command === "unlock_security") return unlocked as T;
+    return undefined as T;
+  };
+  let opened = 0;
+  await mountSecurityGate({ root, invoke, onUnlocked: () => { opened++; } });
+  recover(root, dom, "a brand new password");
+  await delay(0);
+  assert.deepEqual(calls.slice(1), [
+    ["reset_password_with_recovery", { code: "synthetic-offline-code", newPassword: "a brand new password" }],
+    ["unlock_security", { secret: "a brand new password" }],
+  ]);
+  assert.equal(opened, 1);
+});
+
+test("a short or mistyped new password never reaches the backend", async () => {
+  for (const [password, again, key] of [
+    ["elevenchars", "elevenchars", "gate.err.weak"],
+    ["a brand new password", "a brand new passwort", "gate.err.mismatch"],
+  ] as const) {
+    const { dom, root } = domRoot("en");
+    const calls: string[] = [];
+    const invoke: Invoke = async <T>(command: string) => { calls.push(command); return lockedEncrypted as T; };
+    await mountSecurityGate({ root, invoke, onUnlocked() {} });
+    recover(root, dom, password, again);
+    await delay(0);
+    assert.deepEqual(calls, ["get_security_status"]);
+    assert.equal(root.querySelector("#vault-recover-error")?.textContent, EN_CATALOG[key]);
+  }
+});
+
+test("first run asks for twelve characters and says how long the entry is", async () => {
+  const { dom, root } = domRoot("en");
+  const calls: string[] = [];
+  const invoke: Invoke = async <T>(command: string) => {
+    calls.push(command);
+    return { configured: false, locked: true, epoch: 0, retry_after_ms: 0 } as T;
+  };
+  await mountSecurityGate({ root, invoke, onUnlocked() {} });
+  const secret = root.querySelector<HTMLInputElement>("#security-secret")!;
+  const hint = root.querySelector<HTMLElement>("[data-ui2-strength]")!;
+  for (const [value, key] of [["elevenchars", "gate.strength.short"], ["twelve chars", "gate.strength.ok"], ["sixteen or more!", "gate.strength.strong"]] as const) {
+    secret.value = value;
+    secret.dispatchEvent(new dom.window.Event("input"));
+    assert.equal(hint.textContent, EN_CATALOG[key]);
+  }
+  secret.value = "elevenchars";
+  root.querySelector<HTMLInputElement>("#security-secret-confirm")!.value = "elevenchars";
+  submit(dom, root.querySelector<HTMLFormElement>("#security-form")!);
+  await delay(0);
+  assert.deepEqual(calls, ["get_security_status"]);
+  assert.equal(root.querySelector("#security-error")?.textContent, EN_CATALOG["gate.err.weak"]);
+});
+
+test("an archive that cannot be opened here points to the recovery code", async () => {
+  assert.equal(securityErrorKey(new Error("MP_SECURITY_CRYPTO")), "gate.err.cannotOpen");
+  assert.equal(securityErrorKey(new Error("MP_SECURITY_VAULT_DOWNGRADE")), "gate.err.oldFile");
+  assert.equal(securityErrorKey(new Error("MP_SECURITY_CHANGE_PENDING")), "gate.err.changePending");
 });
 
 test("lock-unconfirmed retry and fail-closed startup screens are localized", () => {
