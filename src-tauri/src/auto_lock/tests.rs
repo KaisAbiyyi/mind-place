@@ -95,8 +95,36 @@ fn the_idle_lock_waits_for_an_import_or_a_backup() {
 
 #[test]
 fn a_late_clock_tick_counts_as_sleep() {
-    assert_eq!(tick_trigger(TICK), Trigger::Idle);
-    assert_eq!(tick_trigger(SLEEP_GAP + TICK), Trigger::Sleep);
+    let last = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let woken = last + SLEEP_GAP + TICK;
+    assert_eq!(tick_trigger(last, last + TICK, None), Trigger::Idle);
+    assert_eq!(tick_trigger(last, woken, None), Trigger::Sleep);
+    // A notification of an earlier sleep says nothing about this one.
+    let earlier = last - Duration::from_secs(3600);
+    assert_eq!(tick_trigger(last, woken, Some(earlier)), Trigger::Sleep);
+}
+
+#[test]
+fn a_late_tick_after_a_notified_sleep_leaves_the_new_session_open() {
+    let _serial = IDLE.lock().unwrap_or_else(|error| error.into_inner());
+    // Unlocked again after the wake-up, before the first late tick.
+    let fixture = open_session();
+    let last = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let woken = last + Duration::from_secs(3600);
+    // Notified just after the last tick, and just before it.
+    for suspended in [last + Duration::from_secs(5), last - Duration::from_secs(1)] {
+        let trigger = tick_trigger(last, woken, Some(suspended));
+        assert_eq!(trigger, Trigger::Idle);
+        assert!(!handle(&fixture.state, trigger, Instant::now()));
+        assert_open(&fixture);
+    }
+    // Without a notification the session was open before the gap.
+    assert!(handle(
+        &fixture.state,
+        tick_trigger(last, woken, None),
+        Instant::now()
+    ));
+    assert_closed(&fixture);
 }
 
 #[cfg(windows)]

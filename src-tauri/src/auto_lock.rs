@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::Write,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tauri::{Emitter, Manager, State};
@@ -110,8 +113,18 @@ pub(crate) fn handle(state: &AppState, trigger: Trigger, now: Instant) -> bool {
     due
 }
 
-fn tick_trigger(since_last_tick: Duration) -> Trigger {
-    if since_last_tick > SLEEP_GAP {
+/// A late tick stands in for a suspend notification that never came. When one
+/// did come for this gap, it has locked already, and a session opened since the
+/// PC woke up must stay open. `suspended_at` is the last notification.
+fn tick_trigger(
+    last_tick: SystemTime,
+    now: SystemTime,
+    suspended_at: Option<SystemTime>,
+) -> Trigger {
+    let gap = now.duration_since(last_tick).unwrap_or_default();
+    // A tick can still run between the notification and the sleep itself.
+    let notified = suspended_at.is_some_and(|at| at + 2 * TICK >= last_tick);
+    if gap > SLEEP_GAP && !notified {
         Trigger::Sleep
     } else {
         Trigger::Idle
@@ -128,10 +141,20 @@ fn lock_from_system(app: &tauri::AppHandle, trigger: Trigger) {
 
 /// Watch Windows and the clock for as long as the app runs.
 pub(crate) fn start(app: &tauri::AppHandle) {
+    let suspended_at = Arc::new(Mutex::new(None));
     #[cfg(windows)]
     {
         let handle = app.clone();
-        if events::watch(move |trigger| lock_from_system(&handle, trigger)).is_none() {
+        let suspended_at = Arc::clone(&suspended_at);
+        let sink = move |trigger| {
+            if trigger == Trigger::Sleep {
+                *suspended_at
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(SystemTime::now());
+            }
+            lock_from_system(&handle, trigger);
+        };
+        if events::watch(sink).is_none() {
             crate::app_log::record("MP_AUTO_LOCK_UNAVAILABLE", "MP_AUTO_LOCK_EVENTS");
         }
     }
@@ -141,9 +164,12 @@ pub(crate) fn start(app: &tauri::AppHandle) {
         loop {
             std::thread::sleep(TICK);
             let now = SystemTime::now();
-            let gap = now.duration_since(last).unwrap_or_default();
+            let suspended = *suspended_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let trigger = tick_trigger(last, now, suspended);
             last = now;
-            lock_from_system(&handle, tick_trigger(gap));
+            lock_from_system(&handle, trigger);
         }
     });
 }
