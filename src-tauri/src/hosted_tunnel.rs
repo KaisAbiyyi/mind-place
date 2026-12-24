@@ -159,6 +159,21 @@ pub(super) struct HostedTunnelStatus {
     running: bool,
     tunnel_id: Option<String>,
     connection_verified: bool,
+    /// Whether this build ships the helper. Release 1 does not, and then the
+    /// Connections page has nothing to offer here.
+    packaged: bool,
+}
+
+/// Presence only. Its identity is checked when it is started.
+fn helper_is_packaged() -> bool {
+    std::env::current_exe().is_ok_and(|app| {
+        app.with_file_name(if cfg!(windows) {
+            "tunnel-client.exe"
+        } else {
+            "tunnel-client"
+        })
+        .is_file()
+    })
 }
 
 fn stopped() -> HostedTunnelStatus {
@@ -166,6 +181,7 @@ fn stopped() -> HostedTunnelStatus {
         running: false,
         tunnel_id: None,
         connection_verified: false,
+        packaged: helper_is_packaged(),
     }
 }
 
@@ -193,7 +209,7 @@ fn valid_runtime_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_graphic())
 }
 
-fn data_dir_from_state(state: &AppState) -> &Path {
+pub(super) fn data_dir_from_state(state: &AppState) -> &Path {
     state.archive_root.parent().unwrap_or(&state.archive_root)
 }
 
@@ -1217,6 +1233,7 @@ pub(super) fn get_hosted_tunnel_status(state: State<'_, AppState>) -> HostedTunn
                 running: true,
                 tunnel_id: Some(tunnel.tunnel_id.clone()),
                 connection_verified: false,
+                packaged: true,
             };
         }
     }
@@ -1311,6 +1328,7 @@ pub(super) fn start_hosted_tunnel(
         running: true,
         tunnel_id: Some(tunnel_id),
         connection_verified: false,
+        packaged: true,
     })
 }
 

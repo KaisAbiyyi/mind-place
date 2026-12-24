@@ -1,11 +1,10 @@
 {
   "bundle": {
-    "externalBin": ["binaries/mind-place-capture-host", "binaries/tunnel-client"],
+    "externalBin": ["binaries/mind-place-capture-host"],
     "resources": {
       "../extension/": "extension/",
       "../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt",
-      "../LICENSE": "LICENSE",
-      "../target/tunnel-helper/windows-x64/resources/": "tunnel/"
+      "../LICENSE": "LICENSE"
     }
   }
 }

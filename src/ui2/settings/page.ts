@@ -22,10 +22,12 @@ import {
   asHelperStatus,
   asIndexStats,
   asListenerStatus,
+  asStorageUse,
   asVaultMode,
   type HelperStatus,
   type IndexStats,
   type ListenerStatus,
+  type StorageUse,
   type VaultMode,
 } from "./types.js";
 
@@ -57,7 +59,9 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
   let listener: Loaded<ListenerStatus> = { state: "loading" };
   let helper: Loaded<HelperStatus> = { state: "loading" };
   let migration: Loaded<MigrationView> = { state: "loading" };
+  let storage: Loaded<StorageUse> = { state: "loading" };
   let rebuilding = false;
+  let clearing = false;
   let notice: { kind: "ok" | "warn"; text: () => string } | null = null;
   let techOpen = false;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -309,6 +313,33 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     };
   }
 
+  /** Sizes in the units people know; an exact byte count helps nobody here. */
+  function sizeText(bytes: number): string {
+    const mega = bytes / 1_000_000;
+    if (mega < 1) return i18n.t("set.space.small");
+    if (mega < 1000) return i18n.t("set.space.mb", { n: i18n.formatNumber(Math.round(mega)) });
+    return i18n.t("set.space.gb", { n: i18n.formatNumber(Math.round(mega / 100) / 10) });
+  }
+
+  function spaceRow(): Ui2SettingsRowOptions {
+    const description = storage.state === "loading" ? i18n.t("set.checking")
+      : storage.state === "failed" ? i18n.t("set.unknownV")
+        : i18n.t("set.spaceV", {
+          archive: sizeText(storage.value.archive),
+          search: sizeText(storage.value.search),
+          cache: sizeText(storage.value.cache),
+        });
+    return {
+      title: i18n.t("set.space"),
+      description,
+      control: control(createUi2Button(doc, {
+        label: i18n.t(clearing ? "set.space.clearing" : "set.space.clear"),
+        disabled: clearing || storage.state !== "ready",
+        onClick: () => void clearCache(),
+      }), "clear-cache"),
+    };
+  }
+
   function maintenanceRows(): Ui2SettingsRowOptions[] {
     const search = searchSentence();
     search.tag.dataset.ui2Control = "search-status";
@@ -356,6 +387,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
       { title: i18n.t("set.search"), description: search.text, control: search.tag },
       upgradeRow(),
       { title: i18n.t("set.rebuild"), description: i18n.t("set.rebuildV"), control: rebuildControl },
+      spaceRow(),
       {
         title: i18n.t("set.recovery"),
         description: vault.state === "loading" ? i18n.t("set.checking") : encrypted ? i18n.t("set.recoveryV") : i18n.t("set.backupV"),
@@ -444,6 +476,25 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     helper = nextHelper;
     paint();
     followSearchUpdate();
+    // Adding up a large archive can take a moment, so the rest does not wait for it.
+    storage = await load("get_storage_use", asStorageUse);
+    if (alive) paint();
+  }
+
+  async function clearCache(): Promise<void> {
+    if (clearing || !alive) return;
+    clearing = true;
+    notice = null;
+    paint();
+    let cleared = true;
+    try { await invoke<unknown>("clear_app_cache"); } catch { cleared = false; }
+    const next = await load("get_storage_use", asStorageUse);
+    if (!alive) return;
+    storage = next;
+    clearing = false;
+    notice = { kind: cleared ? "ok" : "warn", text: () => i18n.t(cleared ? "set.space.cleared" : "set.space.failed") };
+    paint();
+    refocus("clear-cache");
   }
 
   /** While search is being updated, ask again until it says how that ended. */

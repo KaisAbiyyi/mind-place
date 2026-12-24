@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
-import { prepareTunnelHelper, readVerifiedHelperBundle, verifyHelperBundle, writeVerifiedFileAtomically } from './tunnel-helper.mjs';
+import { readVerifiedHelperBundle, verifyHelperBundle, writeVerifiedFileAtomically } from './tunnel-helper.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 function run(command,args){return new Promise((resolve,reject)=>{
@@ -28,7 +28,9 @@ function ensureRealDirectory(dir){
 
 export function stageProduct(source,output,extension,notices,license,helper,options={}){
  const{onBeforeStageVerify}=options;
- if(process.platform==='win32'&&!helper)throw new Error('Missing verified tunnel helper for Windows package');
+ // The hosted tunnel helper is not part of the product (MP-R1-WP09.8, O4). Its
+ // verified staging stays for a later return; main() passes no helper, and then
+ // any helper file in the package is refused below.
  const verifiedBundle=helper?readVerifiedHelperBundle(helper.directory,helper.pin):null;
  fs.mkdirSync(output,{recursive:true});
  const exe=process.platform==='win32'?'.exe':'';
@@ -62,7 +64,7 @@ export function stageProduct(source,output,extension,notices,license,helper,opti
  function walk(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const file=path.join(dir,entry.name);if(entry.isDirectory())walk(file);else if(entry.isFile())files.push({path:path.relative(output,file).replaceAll('\\','/'),bytes:fs.statSync(file).size});else throw new Error('Unexpected package link or special file');}}
  walk(output);
  const helperFiles=new Set(helper?['tunnel-client.exe',...Object.keys(helper.pin.resources).map(name=>`tunnel/${name}`),'tunnel/receipt.json']:[]);
- if(files.some(f=>!helperFiles.has(f.path)&&(/app\.asar|cloudflared|tunnel-client|node_modules|node-pty|koffi|tree-sitter|pets\//i.test(f.path)||f.path.startsWith('tunnel/'))))throw new Error('Unexpected legacy payload found in reader package');
+ if(files.some(f=>!helperFiles.has(f.path)&&(/app\.asar|cloudflared|tunnel-client|node_modules|node-pty|koffi|tree-sitter|pets\//i.test(f.path)||f.path.startsWith('tunnel/'))))throw new Error('Unexpected legacy payload found in reader package. Delete the old output folder and build again.');
  const receipt={date:new Date().toISOString(),platform:process.platform,arch:process.arch,bytes:files.reduce((n,f)=>n+f.bytes,0),files};
  fs.mkdirSync(path.join(root,'outputs'),{recursive:true});fs.writeFileSync(path.join(root,'outputs/lean-package-footprint.json'),JSON.stringify(receipt,null,2)+'\n');
  console.log(`Reader payload: ${(receipt.bytes/1e6).toFixed(2)} MB (${(receipt.bytes/1048576).toFixed(2)} MiB); ${files.length} files`);
@@ -79,10 +81,9 @@ async function main(){
  await run('cargo',['build','-p','mind-place-capture-host',...(profile==='release'?['--release']:[])]);
  const exe=process.platform==='win32'?'.exe':'';
  const source=path.join(root,'target',profile);fs.mkdirSync(path.join(root,'src-tauri/binaries'),{recursive:true});
- const helper=await prepareTunnelHelper(triple,source);
  fs.copyFileSync(path.join(source,`mind-place-capture-host${exe}`),path.join(root,'src-tauri/binaries',`mind-place-capture-host-${triple}${exe}`));
  await run(process.execPath,[path.join(root,'scripts/generate-notices.mjs')]);
  await run(process.execPath,[path.join(root,'node_modules/@tauri-apps/cli/tauri.js'),operation,...args]);
- if(operation==='build')stageProduct(source,path.join(root,'release',`${process.platform}-${process.arch}`),path.join(root,'extension'),path.join(root,'THIRD-PARTY-NOTICES.txt'),path.join(root,'LICENSE'),helper);
+ if(operation==='build')stageProduct(source,path.join(root,'release',`${process.platform}-${process.arch}`),path.join(root,'extension'),path.join(root,'THIRD-PARTY-NOTICES.txt'),path.join(root,'LICENSE'));
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url))main().catch(error=>{console.error(error.message);process.exitCode=1;});

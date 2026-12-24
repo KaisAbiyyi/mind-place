@@ -60,6 +60,20 @@ export function asHelperStatus(value: unknown): HelperStatus | null {
   return { running: raw.running, verified: raw.connection_verified === true };
 }
 
+/** Bytes on disk (MP-R1-WP09.8, D3). */
+export interface StorageUse {
+  archive: number;
+  search: number;
+  cache: number;
+}
+
+export function asStorageUse(value: unknown): StorageUse | null {
+  const raw = record(value);
+  const size = (item: unknown): item is number => typeof item === "number" && Number.isFinite(item) && item >= 0;
+  if (!raw || !size(raw.archive) || !size(raw.search) || !size(raw.cache)) return null;
+  return { archive: raw.archive, search: raw.search, cache: raw.cache };
+}
+
 /** A backup error becomes one fixed sentence. Native text (which can echo a path) is never shown. */
 export function backupErrorKey(error: unknown): Ui2TranslationKey {
   const text = error instanceof Error ? error.message : typeof error === "string" ? error : "";

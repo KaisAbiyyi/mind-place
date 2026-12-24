@@ -18,6 +18,8 @@ const GENERATION = 987654;
 
 interface RigOptions {
   update?: () => string;
+  storage?: () => unknown;
+  clear?: () => unknown;
   mode?: "encrypted" | "legacy";
   fail?: readonly string[];
   backup?: (args: Record<string, unknown>) => unknown;
@@ -57,6 +59,13 @@ function rig(options: RigOptions = {}) {
       }
       case "get_vault_state_migration_status":
         return { current_version: 10, target_version: 10, migration_required: false } as T;
+      case "get_storage_use":
+        return (options.storage ? options.storage() : { archive: 1_240_000_000, search: 84_400_000, cache: 79_800_000 }) as T;
+      case "clear_app_cache": {
+        const value = options.clear?.();
+        if (value instanceof Error) throw value;
+        return undefined as T;
+      }
       case "get_local_mcp_status":
         return { running: true } as T;
       case "get_hosted_tunnel_status":
@@ -314,6 +323,36 @@ test("search says when it is updating and when the last update failed, and follo
   busy.page.destroy();
 });
 
+test("Space used shows three plain sizes, and Clear cache reports what really happened", async () => {
+  let cache = 79_800_000;
+  const r = rig({ storage: () => ({ archive: 1_240_000_000, search: 84_400_000, cache }), clear: () => { cache = 0; } });
+  await r.settle();
+  assert.match(r.rowText("Space used"), /Archive 1\.2 GB, search 84 MB, cache 80 MB\. The archive keeps every older copy/);
+  r.control("clear-cache")!.click();
+  assert.equal(r.control("clear-cache")!.disabled, true, "one click at a time");
+  await r.settle();
+  assert.match(r.rowText("Space used"), /cache under 1 MB/);
+  assert.match(r.page.element.textContent ?? "", /The cache was cleared\. Your archive was not touched\./);
+  assert.deepEqual(r.calls.filter((call) => call.command === "clear_app_cache").map((call) => call.args), [{}], "no path is ever sent");
+  assertNoRaw(defaultView(r.page.element));
+  r.i18n.setLocale("id");
+  assert.match(r.rowText("Ruang terpakai"), /Arsip 1,2 GB, pencarian 84 MB, cache di bawah 1 MB/);
+  r.page.destroy();
+
+  const failed = rig({ clear: () => new Error("MP_CACHE_CLEAR") });
+  await failed.settle();
+  failed.control("clear-cache")!.click();
+  await failed.settle();
+  assert.match(failed.page.element.textContent ?? "", /Could not clear the cache\. Nothing in your archive was changed\./);
+  failed.page.destroy();
+
+  const unknown = rig({ storage: () => ({ archive: -1 }) });
+  await unknown.settle();
+  assert.match(unknown.rowText("Space used"), /Could not check this right now\./);
+  assert.equal(unknown.control("clear-cache")!.disabled, true);
+  unknown.page.destroy();
+});
+
 test("backend failures and malformed answers show Unknown, never a guess", async () => {
   const r = rig({ fail: ["get_security_status", "get_archive_index_stats", "get_local_mcp_status", "get_hosted_tunnel_status"] });
   await r.settle();
@@ -329,12 +368,12 @@ test("every call goes through the injected, epoch-fenced invoke; a lock stops la
   let current = true;
   const r = rig({ invokeWrap: (invoke) => fenceUi2EpochInvoke(invoke, () => current) });
   await r.settle();
-  assert.equal(r.calls.length, 5);
+  assert.equal(r.calls.length, 6);
   current = false; // the owner locks
   r.control("rebuild")!.click();
   [...r.page.element.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].find((b) => b.textContent?.trim() === "Rebuild")!.click();
   await r.settle();
-  assert.equal(r.calls.length, 5, "nothing reaches the backend after the lock");
+  assert.equal(r.calls.length, 6, "nothing reaches the backend after the lock");
   assert.match(r.page.element.textContent ?? "", /Could not rebuild search/);
   assertNoRaw(defaultView(r.page.element));
   r.page.destroy();
@@ -383,7 +422,7 @@ test("the shell mounts /settings, uses the chosen map name and passes its lock",
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(doc.documentElement.hasAttribute("data-theme"), false, "System preference applied while the shell lives");
   assert.ok(doc.querySelector('[data-ui2-page="settings"]'));
-  assert.deepEqual([...seen].sort(), ["get_archive_index_stats", "get_hosted_tunnel_status", "get_local_mcp_status", "get_security_status", "get_vault_state_migration_status"]);
+  assert.deepEqual([...seen].sort(), ["get_archive_index_stats", "get_hosted_tunnel_status", "get_local_mcp_status", "get_security_status", "get_storage_use", "get_vault_state_migration_status"]);
   preferences.set({ mapName: "Synapse" });
   assert.match(doc.querySelector(".ui2-shell-nav")?.textContent ?? doc.body.textContent ?? "", /Synapse/);
   assert.doesNotMatch(doc.querySelector(".ui2-shell-nav")?.textContent ?? "", /Constellation/);

@@ -92,7 +92,7 @@ npm run dist:win
 
 Generated output is written under `target/`, `release/`, `dist/`, and `outputs/`; these paths are intentionally not versioned. Third-party license notices are regenerated as part of the build.
 
-Windows x64 builds include the official OpenAI tunnel helper for optional hosted ChatGPT access. The build downloads a pinned release, verifies its archive/executable/notices against `scripts/tunnel-client.lock.json`, and stages the helper in both the NSIS installer and portable payload. Later builds revalidate and reuse the local cache. The installed app verifies the executable before launch; users do not download or copy a helper themselves. The helper is never downloaded at runtime. Tunnel/workspace setup, unlock and explicit remote-access consent are still required.
+The optional hosted ChatGPT tunnel helper (`tunnel-client.exe`) is not part of the package (MP-R1-WP09.8, decision O4), and Connections does not offer it when it is absent. Its code, pinned verification (`scripts/tunnel-helper.mjs`) and tests stay in the repository. The packaging checks fail if the helper is present.
 
 The GitHub `Release build` workflow repeats the release checks on Windows and uploads the installer, portable ZIP, and SHA-256 checksums as workflow artifacts. Tag names must match the desktop version, for example `v0.2.5`.
 
@@ -145,4 +145,4 @@ Mind Place builds on lessons from the open-source AI tooling ecosystem, especial
 
 ## License
 
-Mind Place's rights-cleared first-party code in this revision is licensed under the [MIT License](./LICENSE). You may fork, modify, and distribute proprietary variants subject to the MIT notice and copyright conditions. Separate third-party components, including the bundled tunnel helper and dependencies, retain their own licenses and notices. See [license transition and provenance](./docs/licensing/MIT-TRANSITION.md). Earlier AGPL-licensed distributions remain available under their historical AGPL grants; this revision does not retroactively change those grants.
+Mind Place's rights-cleared first-party code in this revision is licensed under the [MIT License](./LICENSE). You may fork, modify, and distribute proprietary variants subject to the MIT notice and copyright conditions. Separate third-party components retain their own licenses and notices. See [license transition and provenance](./docs/licensing/MIT-TRANSITION.md). Earlier AGPL-licensed distributions remain available under their historical AGPL grants; this revision does not retroactively change those grants.

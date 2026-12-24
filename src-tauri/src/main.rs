@@ -16,6 +16,7 @@ mod search_state;
 mod sign_in_notice;
 mod startup;
 mod state_migration_commands;
+mod storage_use;
 mod vault_commands;
 
 use document_refresh::DocumentRefreshRegistry;
@@ -2055,6 +2056,8 @@ fn main() {
             refresh_archive_index,
             rebuild_archive_index,
             get_archive_index_stats,
+            storage_use::get_storage_use,
+            storage_use::clear_app_cache,
             read_archive_hive,
             search_archive_index,
             search_retrieval,

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { spawnSync } from 'node:child_process';
+import { assertNoTunnelHelper } from '../scripts/notice-coverage.mjs';
 import { stageProduct } from '../scripts/tauri.mjs';
 import {
   downloadPinnedAsset,
@@ -77,7 +78,46 @@ test('descriptor-bound verification enforces regular files, size bounds and non-
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('Windows portable payload includes the verified helper, notices and receipt', { skip: process.platform !== 'win32' }, () => {
+test('the product package has no tunnel helper, and one that appears is refused', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-no-helper-'));
+  try {
+    const source = path.join(root, 'source');
+    const extension = path.join(root, 'extension');
+    for (const dir of [source, extension]) fs.mkdirSync(dir);
+    const exe = process.platform === 'win32' ? '.exe' : '';
+    for (const name of ['mind-place', 'mind-place-capture-host']) fs.writeFileSync(path.join(source, name + exe), 'app fixture');
+    fs.writeFileSync(path.join(source, 'tunnel-client.exe'), 'left in the build folder');
+    fs.writeFileSync(path.join(extension, 'manifest.json'), JSON.stringify({
+      permissions: ['activeTab', 'scripting', 'nativeMessaging', 'storage'],
+      optional_host_permissions: ['https://chatgpt.com/*', 'https://claude.ai/*', 'https://gemini.google.com/*'],
+      background: { service_worker: 'worker.mjs', type: 'module' },
+    }));
+    fs.writeFileSync(path.join(root, 'notices'), 'product notices');
+    fs.writeFileSync(path.join(root, 'license'), 'MIT License');
+    const output = path.join(root, 'output');
+    const stage = () => stageProduct(source, output, extension, path.join(root, 'notices'), path.join(root, 'license'));
+    stage();
+    assert.equal(fs.existsSync(path.join(output, 'tunnel-client.exe')), false);
+    assertNoTunnelHelper(output, 'product notices');
+    assert.throws(() => assertNoTunnelHelper(output, 'OpenAI tunnel-client 0.0.16'), /not packaged/);
+    fs.writeFileSync(path.join(output, 'tunnel-client.exe'), 'left by an older build');
+    assert.throws(stage, /Unexpected legacy payload/);
+    assert.throws(() => assertNoTunnelHelper(output, ''), /must not be packaged/);
+    fs.unlinkSync(path.join(output, 'tunnel-client.exe'));
+    fs.mkdirSync(path.join(output, 'tunnel'));
+    fs.writeFileSync(path.join(output, 'tunnel', 'receipt.json'), '{}');
+    assert.throws(stage, /Unexpected legacy payload/);
+    assert.throws(() => assertNoTunnelHelper(output, ''), /must not be packaged/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the packaging settings name no tunnel helper', () => {
+  for (const file of ['../src-tauri/tauri.conf.json', '../src-tauri/tauri.windows.conf.json']) {
+    assert.doesNotMatch(fs.readFileSync(new URL(file, import.meta.url), 'utf8'), /tunnel/);
+  }
+});
+
+test('stageProduct can still stage the verified helper, notices and receipt', { skip: process.platform !== 'win32' }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-package-'));
   try {
     const source = path.join(root, 'source');
