@@ -1564,23 +1564,24 @@ fn a_private_chat_looks_exactly_like_an_unknown_one() {
     let nowhere = raw_call(&h, &cloud, "memory_search", json!({"queries":["zyzzyva"]}));
     assert_eq!(only_private, nowhere);
     // A shared word answers as in an archive that never held the private
-    // chat: same hits, count and truncation. Scores are left out: bm25
-    // statistics cover the whole index, private chats included.
+    // chat: the whole reply is the same. It carries no score numbers, which
+    // would follow bm25 statistics of the whole index, private chats included.
     let never = Harness::new();
     let never_cloud = never.new_web_app();
     never.confirm(&never_cloud, &[]);
     let search = |harness: &Harness, app: &CloudClient, limit: u32| {
-        let mut found = content(
+        let found = content(
             harness,
             app,
             "memory_search",
             json!({"queries":["conversation", "rate limiting"], "limit": limit}),
         );
-        for hit in found["hits"].as_array_mut().unwrap() {
-            let hit = hit.as_object_mut().unwrap();
-            assert_eq!(hit["source_id"], h.source.as_str(), "{hit:?}");
-            hit.remove("score");
-            hit.remove("score_contributions");
+        let hits = found["hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "{found}");
+        for hit in hits {
+            assert_eq!(hit["source_id"], h.source.as_str(), "{hit}");
+            assert!(hit.get("score").is_none(), "{hit}");
+            assert!(hit.get("score_contributions").is_none(), "{hit}");
         }
         found
     };
@@ -1592,6 +1593,19 @@ fn a_private_chat_looks_exactly_like_an_unknown_one() {
         );
     }
     let shared = search(&h, &cloud, 1);
+    // The owner's own apps on this computer keep the numbers.
+    let curator = h.local_curator();
+    let local = h.call(
+        Tier::Local,
+        curator.credential(),
+        true,
+        "tools/call",
+        json!({"name":"memory_search","arguments":{"queries":["rate limiting"]}}),
+    );
+    let local = local.body.unwrap();
+    let hit = &local["result"]["structuredContent"]["hits"][0];
+    assert!(hit["score"].is_number(), "{local}");
+    assert!(hit["score_contributions"].is_array(), "{local}");
     let filtered = |source: &str| {
         raw_call(
             &h,
@@ -1958,7 +1972,7 @@ fn private_list_search_timing() {
     let h = Harness::new();
     let ids: Vec<String> = (0..5_100)
         .map(|n| {
-            let conversation = format!("timing-{n}");
+            let conversation = format!("{n:08}-0000-4000-8000-000000000000");
             h.archive
                 .save(Capture {
                     schema_version: 1,
@@ -1970,7 +1984,7 @@ fn private_list_search_timing() {
                     conversation_updated_at: None,
                     captured_at: "2026-12-05T10:10:00Z".into(),
                     capture_method: "manual-dom".into(),
-                    completeness: "complete".into(),
+                    completeness: "partial".into(),
                     warnings: vec![],
                     messages: vec![Message {
                         id: format!("msg-{n}"),
@@ -1998,13 +2012,15 @@ fn private_list_search_timing() {
         let mut times: Vec<_> = (0..7)
             .map(|_| {
                 let start = std::time::Instant::now();
-                content(
+                let found = content(
                     &h,
                     &cloud,
                     "memory_search",
-                    json!({"query": "coffee grinder"}),
+                    json!({"queries": ["coffee grinder"]}),
                 );
-                start.elapsed()
+                let taken = start.elapsed();
+                assert!(!found["hits"].as_array().unwrap().is_empty(), "{found}");
+                taken
             })
             .collect();
         times.sort();

@@ -7,6 +7,7 @@
 //! * `memory_fetch` is bounded more tightly than on the local tier
 //!   ([`check_cloud_fetch`]): no whole-revision reads and at most
 //!   [`CLOUD_MAX_FETCH_BYTES`] of text per call.
+//! * `memory_search` hits carry no score numbers ([`strip_scores`]).
 //!
 //! Masking itself lives in [`crate::secret_shield`]; the owner's per-client
 //! read grants remain the real boundary.
@@ -33,6 +34,19 @@ pub(crate) fn check_cloud_fetch(request: &FetchRequest) -> Result<()> {
         return Err(IntegrationError::InvalidArguments);
     }
     Ok(())
+}
+
+/// Removes the ranking numbers from a cloud search reply. `bm25` is computed
+/// over the whole index, so an exact score would tell how common a word is
+/// across every chat, private ones included.
+pub(crate) fn strip_scores(reply: &mut serde_json::Value) {
+    let Some(hits) = reply["hits"].as_array_mut() else {
+        return;
+    };
+    for hit in hits.iter_mut().filter_map(serde_json::Value::as_object_mut) {
+        hit.remove("score");
+        hit.remove("score_contributions");
+    }
 }
 
 /// A snippet for a cloud search hit, cut from `masked` (the whole message

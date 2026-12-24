@@ -247,7 +247,8 @@ impl IndexStore {
     /// outside it can neither appear nor displace hits in scope; it is never
     /// taken from the request. An empty `Only` is deny-all and returns an
     /// empty, ordinary result. Residual: `bm25` uses corpus-wide statistics,
-    /// so scores are computed over the whole projection (not only the scope).
+    /// so scores, and with them the order of hits, are computed over the whole
+    /// projection (not only the scope). Remote replies drop the numbers.
     pub fn retrieve_scoped(
         &self,
         request: &RetrievalRequest,

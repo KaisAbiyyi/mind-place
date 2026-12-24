@@ -585,6 +585,10 @@ impl<'a> IntegrationCore<'a> {
                         serde_json::to_value(found).map_err(|_| IntegrationError::Serialization)?;
                     if let Some(masked) = shielded {
                         value["secret_shield"] = serde_json::json!({"masked": masked});
+                        // bm25 statistics cover the whole index, private
+                        // chats included, so no score number leaves a remote
+                        // reply (MP-ADR-018 Amendment 2). Hit order stays.
+                        remote_read::strip_scores(&mut value);
                     }
                     value
                 }
