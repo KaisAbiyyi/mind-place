@@ -3,7 +3,7 @@
 use crate::{IndexError, IndexStore, Result};
 use rusqlite::{params, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_GRAPH_ITEMS: usize = 100_000;
 const MAX_GRAPH_FIELD_BYTES: usize = 4096;
@@ -267,7 +267,27 @@ pub(crate) fn replace_tx(
     let (nodes, edges) = checked_projection(scope, projection)?;
     tx.execute("DELETE FROM graph_edges WHERE scope=?1", [scope])?;
     tx.execute("DELETE FROM graph_scope_nodes WHERE scope=?1", [scope])?;
-    for (id, node) in &nodes {
+    insert_tx(tx, scope, &nodes, &edges)?;
+    // A node can be shared by multiple scopes. Only remove when all scopes release it.
+    tx.execute(
+        "DELETE FROM graph_nodes
+         WHERE NOT EXISTS (SELECT 1 FROM graph_scope_nodes m WHERE m.node_id=graph_nodes.id)",
+        [],
+    )?;
+    Ok(GraphProjectionStats {
+        nodes: nodes.len() as i64,
+        edges: edges.len() as i64,
+    })
+}
+
+/// Add checked nodes and edges to a scope that holds none of them yet.
+fn insert_tx(
+    tx: &Transaction<'_>,
+    scope: &str,
+    nodes: &BTreeMap<String, &GraphNode>,
+    edges: &BTreeMap<String, &GraphEdge>,
+) -> Result<()> {
+    for (id, node) in nodes {
         // Shared global identity must not allow one scope to overwrite another
         // scope's label or source pointer silently.
         let conflict: bool = tx.query_row(
@@ -300,7 +320,7 @@ pub(crate) fn replace_tx(
             params![scope, id],
         )?;
     }
-    for (id, edge) in &edges {
+    for (id, edge) in edges {
         tx.execute(
             "INSERT INTO graph_edges(id,scope,from_node,to_node,relation,origin,confidence_bps,
                  source_ref,source_revision,locator)
@@ -319,16 +339,7 @@ pub(crate) fn replace_tx(
             ],
         )?;
     }
-    // A node can be shared by multiple scopes. Only remove when all scopes release it.
-    tx.execute(
-        "DELETE FROM graph_nodes
-         WHERE NOT EXISTS (SELECT 1 FROM graph_scope_nodes m WHERE m.node_id=graph_nodes.id)",
-        [],
-    )?;
-    Ok(GraphProjectionStats {
-        nodes: nodes.len() as i64,
-        edges: edges.len() as i64,
-    })
+    Ok(())
 }
 
 impl IndexStore {
@@ -390,11 +401,87 @@ impl IndexStore {
 /// Purely structural relationships proven by verified archive revision metadata.
 /// Called inside the same transaction as FTS sync and its last security check.
 pub(crate) fn refresh_archive_graph(tx: &Transaction<'_>) -> Result<()> {
+    let projection = archive_projection(tx, None)?;
+    replace_tx(tx, ARCHIVE_SCOPE, &projection)?;
+    Ok(())
+}
+
+/// The same result as `refresh_archive_graph`, touching only `changed` chats.
+/// An archive scope that does not fit the indexed copies (for example after a
+/// schema upgrade that created the graph empty) is refreshed in full.
+pub(crate) fn update_archive_graph(tx: &Transaction<'_>, changed: &BTreeSet<String>) -> Result<()> {
+    if !changed.is_empty() {
+        let mut released = BTreeSet::new();
+        for source_id in changed {
+            // Every archive node and edge of a chat starts at its conversation:
+            // conversation -> revision -> import.
+            let conversation =
+                GraphNodeRef::new(GraphKind::Conversation, source_id.as_str()).id()?;
+            released.insert(conversation.clone());
+            let mut revisions = tx.prepare_cached(
+                "SELECT to_node FROM graph_edges WHERE from_node=?1 AND scope=?2",
+            )?;
+            let revisions = revisions
+                .query_map([&conversation, ARCHIVE_SCOPE], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            for revision in &revisions {
+                let mut imports = tx.prepare_cached(
+                    "SELECT to_node FROM graph_edges WHERE from_node=?1 AND scope=?2",
+                )?;
+                let imports = imports
+                    .query_map([revision.as_str(), ARCHIVE_SCOPE], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                released.extend(imports);
+            }
+            released.extend(revisions);
+        }
+        for node in &released {
+            tx.prepare_cached("DELETE FROM graph_edges WHERE from_node=?1 AND scope=?2")?
+                .execute([node.as_str(), ARCHIVE_SCOPE])?;
+            tx.prepare_cached("DELETE FROM graph_scope_nodes WHERE node_id=?1 AND scope=?2")?
+                .execute([node.as_str(), ARCHIVE_SCOPE])?;
+        }
+        let projection = archive_projection(tx, Some(changed))?;
+        let (nodes, edges) = checked_projection(ARCHIVE_SCOPE, &projection)?;
+        insert_tx(tx, ARCHIVE_SCOPE, &nodes, &edges)?;
+        for node in &released {
+            tx.prepare_cached(
+                "DELETE FROM graph_nodes WHERE id=?1 AND NOT EXISTS (
+                    SELECT 1 FROM graph_scope_nodes m WHERE m.node_id=graph_nodes.id)",
+            )?
+            .execute([node.as_str()])?;
+        }
+    }
+    let complete: bool = tx.query_row(
+        "SELECT (SELECT COUNT(*) FROM graph_edges WHERE scope=?1)
+                =2*(SELECT COUNT(*) FROM revisions)
+            AND (SELECT COUNT(*) FROM graph_scope_nodes WHERE scope=?1)
+                =(SELECT COUNT(*)+COUNT(DISTINCT source_id)+COUNT(DISTINCT archive_id)
+                  FROM revisions)",
+        [ARCHIVE_SCOPE],
+        |row| row.get(0),
+    )?;
+    if !complete {
+        refresh_archive_graph(tx)?;
+    }
+    Ok(())
+}
+
+fn archive_projection(
+    tx: &Transaction<'_>,
+    only: Option<&BTreeSet<String>>,
+) -> Result<GraphProjection> {
+    let only = only
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| IndexError::InvalidQuery)?;
     let mut stmt = tx.prepare(
         "SELECT source_id,archive_id,snapshot_id,title
-         FROM revisions ORDER BY source_id,is_current DESC,snapshot_id",
+         FROM revisions
+         WHERE ?1 IS NULL OR source_id IN (SELECT value FROM json_each(?1))
+         ORDER BY source_id,is_current DESC,snapshot_id",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([only])?;
     let mut nodes = BTreeMap::<GraphNodeRef, GraphNode>::new();
     let mut edges = Vec::new();
     while let Some(row) = rows.next()? {
@@ -449,15 +536,8 @@ pub(crate) fn refresh_archive_graph(tx: &Transaction<'_>) -> Result<()> {
             evidence,
         });
     }
-    drop(rows);
-    drop(stmt);
-    replace_tx(
-        tx,
-        ARCHIVE_SCOPE,
-        &GraphProjection {
-            nodes: nodes.into_values().collect(),
-            edges,
-        },
-    )?;
-    Ok(())
+    Ok(GraphProjection {
+        nodes: nodes.into_values().collect(),
+        edges,
+    })
 }

@@ -142,7 +142,7 @@ pub enum StateError {
     #[error("state I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("state SQLite: {0}")]
-    Sql(#[from] rusqlite::Error),
+    Sql(#[source] rusqlite::Error),
     #[error("unsafe state path")]
     UnsafePath,
     #[error("refusing to adopt foreign SQLite file")]
@@ -167,6 +167,23 @@ pub enum StateError {
     TopicSlugConflict,
     #[error("encrypted authoritative state schema v{current} requires explicit backed-up migration to v{target}")]
     MigrationRequired { current: i64, target: i64 },
+}
+impl From<rusqlite::Error> for StateError {
+    fn from(error: rusqlite::Error) -> Self {
+        report_damage(&error);
+        Self::Sql(error)
+    }
+}
+/// An SQLite error that can mean a damaged file ends the trust in every earlier
+/// health scan, so the next open scans in full again.
+pub fn report_damage(error: &rusqlite::Error) {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, SystemIoFailure};
+    if matches!(
+        error.sqlite_error_code(),
+        Some(DatabaseCorrupt | NotADatabase | SystemIoFailure)
+    ) {
+        mind_place_security::report_database_damage();
+    }
 }
 impl StateError {
     pub fn code(&self) -> &'static str {
@@ -312,6 +329,20 @@ impl StateStore {
         path: impl AsRef<Path>,
         cipher_key: Option<std::sync::Arc<CipherKey>>,
     ) -> Result<Self> {
+        let opened = Self::open_checked(path, cipher_key);
+        if matches!(
+            opened,
+            Err(StateError::Corrupt | StateError::ForeignDatabase | StateError::FutureSchema(_))
+        ) {
+            mind_place_security::report_database_damage();
+        }
+        opened
+    }
+    fn open_checked(
+        path: impl AsRef<Path>,
+        cipher_key: Option<std::sync::Arc<CipherKey>>,
+    ) -> Result<Self> {
+        let reports = mind_place_security::database_damage_reports();
         if rusqlite::version_number() < MIN_SQLITE_NUMBER {
             return Err(StateError::SqliteTooOld);
         }
@@ -358,6 +389,17 @@ impl StateStore {
             }
             if version == 0 {
                 health(&ro)?;
+            } else if version == SCHEMA_VERSION
+                && cipher_key
+                    .as_ref()
+                    .is_some_and(|key| key.scan_passed(&path))
+            {
+                // Scanned in full earlier in this unlock: key, application ID,
+                // version and migration checksums are still checked here.
+                validate_migrations(&ro, version)?;
+                drop(ro);
+                FileExt::unlock(&lock)?;
+                return Ok(Self { path, cipher_key });
             } else {
                 validate_version(&ro, version)?;
             }
@@ -417,6 +459,9 @@ impl StateStore {
             validate(&db)?;
         }
         drop(db);
+        if let Some(key) = cipher_key.as_ref() {
+            key.record_scan(&path, reports);
+        }
         FileExt::unlock(&lock)?;
         Ok(Self { path, cipher_key })
     }
@@ -704,6 +749,16 @@ impl StateStore {
             return Err(StateError::Corrupt);
         }
         Ok(db)
+    }
+    /// Every registered source ID, read once, so a caller that knows many
+    /// sources only registers the missing ones.
+    pub fn registered_source_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let db = self.read_connection()?;
+        let mut statement = db.prepare("SELECT id FROM source_identities")?;
+        let ids = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(ids)
     }
     /// Idempotent, durable registration; no derived/index identifier is an input.
     pub fn register_source(&self, source: &SourceDescriptor<'_>) -> Result<String> {
@@ -1044,6 +1099,11 @@ fn validate(db: &Connection) -> Result<()> {
 fn validate_version(db: &Connection, version: i64) -> Result<()> {
     identity(db)?;
     health(db)?;
+    validate_migrations(db, version)?;
+    validate_content(db, version)
+}
+/// Cheap: runs on every open.
+fn validate_migrations(db: &Connection, version: i64) -> Result<()> {
     if !(1..=SCHEMA_VERSION).contains(&version) || user_version(db)? != version {
         return Err(StateError::Corrupt);
     }
@@ -1075,6 +1135,10 @@ fn validate_version(db: &Connection, version: i64) -> Result<()> {
             return Err(StateError::Corrupt);
         }
     }
+    Ok(())
+}
+/// Reads every relation and identity: part of the full scan.
+fn validate_content(db: &Connection, version: i64) -> Result<()> {
     let bad: Option<i64> = db
         .query_row("SELECT 1 FROM pragma_foreign_key_check LIMIT 1", [], |r| {
             r.get(0)

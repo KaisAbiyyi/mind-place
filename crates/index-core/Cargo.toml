@@ -16,6 +16,10 @@ required-features = ["sqlcipher-preview"]
 name = "import_trio_local_vault"
 required-features = ["sqlcipher-preview"]
 
+[[example]]
+name = "audit_benchmark"
+required-features = ["sqlcipher-preview"]
+
 [dependencies]
 mind-place-archive = { path = "../archive-core" }
 mind-place-state = { path = "../state-core" }

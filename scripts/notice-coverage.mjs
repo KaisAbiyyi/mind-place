@@ -238,3 +238,11 @@ export function assertMplSourceNotices(noticesText) {
   }
   return checked;
 }
+
+/** The hosted tunnel helper must not be in the package, nor in its notices (MP-R1-WP09.8, O4). */
+export function assertNoTunnelHelper(portable, notices) {
+  for (const name of ['tunnel-client.exe', 'tunnel-client', 'tunnel']) {
+    if (fs.existsSync(path.join(portable, name))) throw new Error(`The tunnel helper must not be packaged: ${name}`);
+  }
+  if (notices.includes('OpenAI tunnel-client')) throw new Error('Notices list a tunnel helper that is not packaged');
+}

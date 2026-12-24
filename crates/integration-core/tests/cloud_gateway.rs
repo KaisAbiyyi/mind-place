@@ -1014,3 +1014,47 @@ async fn c12_no_secret_in_urls_logs_audit_or_files() {
         assert!(!argv.contains(secret.as_str()));
     }
 }
+
+/// MP-R1-WP09.8 S5: clients that connect and never finish their request head
+/// fill every slot, but only until the header deadline. A real client is then
+/// served, long before the connection deadline of the sign-in page.
+#[tokio::test]
+async fn silent_clients_cannot_hold_the_gateway_past_the_header_deadline() {
+    let f = Fixture::new();
+    let server = f.start(None).await;
+    let addr = server.local_addr();
+    let mut silent = Vec::new();
+    for index in 0..24 {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        // Half never send a byte; half stop in the middle of a header.
+        if index % 2 == 0 {
+            stream
+                .write_all(b"GET /mcp HTTP/1.1\r\nHost: slow")
+                .unwrap();
+        }
+        silent.push(stream);
+    }
+    let started = Instant::now();
+    let path = "/.well-known/oauth-protected-resource/mcp";
+    let mut refused = 0;
+    let served = loop {
+        let raw = get(path);
+        let reply = tokio::task::spawn_blocking(move || send(addr, raw))
+            .await
+            .unwrap();
+        match reply {
+            Ok(reply) => break reply,
+            Err(_) => refused += 1,
+        }
+        assert!(
+            started.elapsed()
+                < mind_place_integration::cloud_transport::HEADER_DEADLINE + Duration::from_secs(5),
+            "silent clients still hold every slot"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(served.status, 200);
+    assert!(refused > 0, "the silent clients did fill every slot");
+    drop(silent);
+    server.stop();
+}

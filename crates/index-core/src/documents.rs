@@ -279,6 +279,7 @@ impl DocumentIndex {
         path: impl AsRef<Path>,
         cipher_key: Option<std::sync::Arc<CipherKey>>,
     ) -> Result<Self> {
+        let reports = mind_place_security::database_damage_reports();
         let path = path.as_ref().to_owned();
         let parent = path.parent().ok_or(IndexError::UnsafePath)?;
         safe_path(parent)?;
@@ -310,7 +311,10 @@ impl DocumentIndex {
                 return Err(IndexError::InvalidIndex);
             }
             if version == SCHEMA_VERSION {
-                verify_document_database(&ro, true)?;
+                let scanned = cipher_key
+                    .as_ref()
+                    .is_some_and(|key| key.scan_passed(&path));
+                verify_document_database(&ro, !scanned)?;
             } else {
                 let health: String = ro.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
                 if health != "ok" {
@@ -347,6 +351,9 @@ impl DocumentIndex {
             tx.commit()?;
         }
         verify_document_database(&db, false)?;
+        if let Some(key) = cipher_key.as_ref() {
+            key.record_scan(&path, reports);
+        }
         Ok(Self {
             path,
             cipher_key,

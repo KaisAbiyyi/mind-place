@@ -21,7 +21,7 @@ interface Client {
 
 const HOSTED_TUNNEL_NAME = "Mind Place hosted tunnel (ephemeral read-only)";
 
-function rig(options: { running?: boolean; failShare?: boolean; failIssue?: boolean; failRegister?: boolean; registered?: string[]; tunnelError?: string; clipboard?: "ok" | "missing" | "reject"; clientReload?: Promise<void>; grantCount?: Promise<void>; includeTunnelClient?: boolean; tunnelSources?: string[] } = {}) {
+function rig(options: { running?: boolean; failShare?: boolean; failIssue?: boolean; failRegister?: boolean; registered?: string[]; tunnelError?: string; packaged?: boolean; clipboard?: "ok" | "missing" | "reject"; clientReload?: Promise<void>; grantCount?: Promise<void>; includeTunnelClient?: boolean; tunnelSources?: string[] } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { pretendToBeVisual: true });
   const doc = dom.window.document;
   Object.assign(globalThis, { document: doc, window: dom.window });
@@ -77,7 +77,7 @@ function rig(options: { running?: boolean; failShare?: boolean; failIssue?: bool
         registered = [...registered, String(args.browser)];
         return { registered_browsers: registered } as T;
       case "get_hosted_tunnel_status":
-        return { running: tunnelRunning, tunnel_id: tunnelRunning ? "tunnel_secret_id" : null, connection_verified: false } as T;
+        return { running: tunnelRunning, tunnel_id: tunnelRunning ? "tunnel_secret_id" : null, connection_verified: false, packaged: options.packaged ?? true } as T;
       case "start_hosted_tunnel":
         if (options.tunnelError) throw new Error(options.tunnelError);
         tunnelRunning = true;
@@ -440,6 +440,20 @@ test("hosted connection is collapsed, needs explicit consent, clears the key whe
   await r.settle();
   assert.ok(r.calls.some((call) => call.command === "stop_hosted_tunnel"));
   assert.match(r.page.element.textContent ?? "", /The hosted connection is off\./);
+});
+
+test("the hosted card is absent when this build has no helper", async () => {
+  const without = rig({ packaged: false });
+  await without.settle();
+  const title = without.i18n.t("conn.advH");
+  assert.equal(without.page.element.textContent?.includes(title), false);
+  without.i18n.setLocale("id");
+  assert.equal(without.page.element.textContent?.includes(without.i18n.t("conn.advH")), false);
+  without.page.destroy();
+  const withHelper = rig();
+  await withHelper.settle();
+  assert.equal(withHelper.page.element.textContent?.includes(title), true);
+  withHelper.page.destroy();
 });
 
 test("hosted start errors are plain, and a damaged helper gets repair guidance; destroy drops secrets", async () => {

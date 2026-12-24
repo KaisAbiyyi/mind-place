@@ -8,7 +8,11 @@ export interface IndexStats {
   revisions: number;
   chunks: number;
   generation: number;
+  /** What search is doing: a failed update stays "attention" until a complete one succeeds. */
+  update: SearchUpdate;
 }
+
+export type SearchUpdate = "ready" | "updating" | "attention";
 
 export interface ListenerStatus {
   running: boolean;
@@ -40,7 +44,9 @@ export function asIndexStats(value: unknown): IndexStats | null {
   const chunks = count(raw.chunks);
   const generation = count(raw.generation);
   if (sources === null || revisions === null || chunks === null || generation === null) return null;
-  return { sources, revisions, chunks, generation };
+  // A rebuild answers with counts only, and only after it succeeded.
+  const update = raw.update === "updating" || raw.update === "attention" ? raw.update : "ready";
+  return { sources, revisions, chunks, generation, update };
 }
 
 export function asListenerStatus(value: unknown): ListenerStatus | null {
@@ -52,6 +58,20 @@ export function asHelperStatus(value: unknown): HelperStatus | null {
   const raw = record(value);
   if (!raw || typeof raw.running !== "boolean") return null;
   return { running: raw.running, verified: raw.connection_verified === true };
+}
+
+/** Bytes on disk (MP-R1-WP09.8, D3). */
+export interface StorageUse {
+  archive: number;
+  search: number;
+  cache: number;
+}
+
+export function asStorageUse(value: unknown): StorageUse | null {
+  const raw = record(value);
+  const size = (item: unknown): item is number => typeof item === "number" && Number.isFinite(item) && item >= 0;
+  if (!raw || !size(raw.archive) || !size(raw.search) || !size(raw.cache)) return null;
+  return { archive: raw.archive, search: raw.search, cache: raw.cache };
 }
 
 /** A backup error becomes one fixed sentence. Native text (which can echo a path) is never shown. */

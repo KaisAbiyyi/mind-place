@@ -180,10 +180,7 @@ test('acceptance: a clean report stays PASS and malformed documents fail closed'
     assert.throws(() => validateAcceptances(bad), /NPM_ACCEPTANCE_INVALID/);
   }
 });
-test('acceptance: the committed file is valid, scoped to the one advisory and carries an expiry', () => {
-  const accepted = validateAcceptances(JSON.parse(readFileSync(acceptanceFile, 'utf8')));
-  assert.equal(accepted.length, 1);
-  assert.equal(accepted[0].url, PICO_URL);
-  assert.equal(accepted[0].package, 'picomatch');
-  assert.equal(accepted[0].expires, '2026-12-18');
+test('acceptance: the committed file is valid and accepts no advisory', () => {
+  // The picomatch entry expired on 2026-12-18 and npm no longer reports it. A new entry needs an owner decision.
+  assert.deepEqual(validateAcceptances(JSON.parse(readFileSync(acceptanceFile, 'utf8'))), []);
 });

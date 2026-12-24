@@ -164,13 +164,39 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sha256_hex(value: &str) -> String {
-    hex(&Sha256::digest(value.as_bytes()))
+/// Lookup key of a bearer value this process issued (authorization code,
+/// access token, refresh token, notification ticket).
+///
+/// Plain SHA-256 is the right function here, and a password hash would not be:
+/// every accepted value is `prefix` + 64 hex digits, 256 bits taken from the
+/// operating system's random generator by [`random_token`], so there is nothing
+/// to guess offline. No password, PIN, name or other owner-chosen text can get
+/// here: any other shape is refused before hashing. The owner password is
+/// handled only by `mind-place-security` (Argon2id).
+fn random_token_hash(prefix: &str, token: &str) -> Option<String> {
+    let digits = token.strip_prefix(prefix)?;
+    if digits.len() != 64
+        || !digits
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some(hex(&Sha256::digest(token.as_bytes())))
 }
 
 fn random_token(prefix: &str) -> Result<Zeroizing<String>> {
+    random_token_from(prefix, |bytes| getrandom::fill(bytes).map_err(|_| ()))
+}
+
+/// The generator is a parameter only so a test can prove that a token is
+/// exactly its output and that a failing generator issues nothing.
+fn random_token_from(
+    prefix: &str,
+    fill: impl FnOnce(&mut [u8]) -> std::result::Result<(), ()>,
+) -> Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new([0u8; 32]);
-    getrandom::fill(bytes.as_mut()).map_err(|_| IntegrationError::CredentialGeneration)?;
+    fill(bytes.as_mut()).map_err(|_| IntegrationError::CredentialGeneration)?;
     Ok(Zeroizing::new(format!("{prefix}{}", hex(bytes.as_ref()))))
 }
 
@@ -1028,7 +1054,8 @@ impl OAuthCore {
         }
         let code = random_token(AUTH_CODE_PREFIX)?;
         inner.codes.insert(
-            sha256_hex(&code),
+            random_token_hash(AUTH_CODE_PREFIX, &code)
+                .ok_or(IntegrationError::CredentialGeneration)?,
             Code {
                 client_state_id: pending.client_state_id.clone(),
                 redirect_uri: pending.redirect_uri.clone(),
@@ -1072,7 +1099,10 @@ impl OAuthCore {
         if pending.notice_ticket.is_some() || pending.epoch != lease.epoch() {
             return Err(IntegrationError::AccessDenied);
         }
-        pending.notice_ticket = Some(sha256_hex(&ticket));
+        pending.notice_ticket = Some(
+            random_token_hash(CONSENT_NOTICE_PREFIX, &ticket)
+                .ok_or(IntegrationError::CredentialGeneration)?,
+        );
         let notice = ConsentNotice {
             app_name: pending.client_name.clone(),
             expires_in_ms: pending
@@ -1101,10 +1131,8 @@ impl OAuthCore {
     ) -> Result<()> {
         let lease = security.require_unlocked()?;
         let now = self.now();
-        if !ticket.starts_with(CONSENT_NOTICE_PREFIX) {
-            return Err(IntegrationError::AccessDenied);
-        }
-        let hash = sha256_hex(ticket);
+        let hash = random_token_hash(CONSENT_NOTICE_PREFIX, ticket)
+            .ok_or(IntegrationError::AccessDenied)?;
         let mut inner = self.inner()?;
         inner.purge(now, Some(lease.epoch()));
         let epoch = lease.epoch();
@@ -1233,7 +1261,7 @@ impl OAuthCore {
         }
         let access = random_token(ACCESS_TOKEN_PREFIX).map_err(|_| TokenError::ServerError)?;
         inner.access.insert(
-            sha256_hex(&access),
+            random_token_hash(ACCESS_TOKEN_PREFIX, &access).ok_or(TokenError::ServerError)?,
             Access {
                 client_state_id: client.state_id.clone(),
                 credential_hash: client.credential_hash.clone(),
@@ -1248,7 +1276,8 @@ impl OAuthCore {
                 let fresh =
                     random_token(REFRESH_TOKEN_PREFIX).map_err(|_| TokenError::ServerError)?;
                 inner.refresh.insert(
-                    sha256_hex(&fresh),
+                    random_token_hash(REFRESH_TOKEN_PREFIX, &fresh)
+                        .ok_or(TokenError::ServerError)?,
                     Refresh {
                         client_state_id: client.state_id.clone(),
                         class: client.class,
@@ -1352,7 +1381,9 @@ impl OAuthCore {
                 ) else {
                     return Err(TokenError::InvalidRequest);
                 };
-                let key = sha256_hex(code);
+                let Some(key) = random_token_hash(AUTH_CODE_PREFIX, code) else {
+                    return Err(TokenError::InvalidGrant);
+                };
                 let Some(record) = inner.codes.get(&key) else {
                     return Err(TokenError::InvalidGrant);
                 };
@@ -1383,7 +1414,9 @@ impl OAuthCore {
                 let Some(presented) = request.refresh_token.as_ref() else {
                     return Err(TokenError::InvalidRequest);
                 };
-                let key = sha256_hex(presented);
+                let Some(key) = random_token_hash(REFRESH_TOKEN_PREFIX, presented) else {
+                    return Err(TokenError::InvalidGrant);
+                };
                 let Some(record) = inner.refresh.get(&key) else {
                     return Err(TokenError::InvalidGrant);
                 };
@@ -1448,16 +1481,12 @@ impl OAuthCore {
         security: &SecurityGate,
         bearer: &str,
     ) -> Option<AccessGrant> {
-        if !bearer.starts_with(ACCESS_TOKEN_PREFIX)
-            || bearer.len() != ACCESS_TOKEN_PREFIX.len() + 64
-        {
-            return None;
-        }
+        let key = random_token_hash(ACCESS_TOKEN_PREFIX, bearer)?;
         let lease = security.require_unlocked().ok()?;
         let now = self.now();
         let mut inner = self.inner().ok()?;
         inner.purge(now, Some(lease.epoch()));
-        let record = inner.access.get(&sha256_hex(bearer))?;
+        let record = inner.access.get(&key)?;
         let grant = AccessGrant {
             client_id: record.client_state_id.clone(),
             principal: CloudPrincipal::new(record.credential_hash.clone()),
@@ -1502,6 +1531,48 @@ mod tests {
         assert!(pkce_s256("short").is_none());
         assert!(pkce_s256(&"a".repeat(129)).is_none());
         assert!(pkce_s256(&format!("{}+", "a".repeat(43))).is_none());
+    }
+
+    #[test]
+    fn hashed_tokens_are_exactly_the_random_generators_output() {
+        for prefix in [
+            ACCESS_TOKEN_PREFIX,
+            REFRESH_TOKEN_PREFIX,
+            AUTH_CODE_PREFIX,
+            CONSENT_NOTICE_PREFIX,
+        ] {
+            // The token is the generator's 32 bytes and nothing else.
+            let token = random_token_from(prefix, |bytes| {
+                assert_eq!(bytes.len(), 32);
+                bytes.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
+                Ok(())
+            })
+            .unwrap();
+            let digits: String = (0u8..32).map(|b| format!("{b:02x}")).collect();
+            assert_eq!(*token, format!("{prefix}{digits}"));
+            // No generator output, no token.
+            assert!(random_token_from(prefix, |_| Err(())).is_err());
+            // The operating system's generator: accepted, and never repeated.
+            let issued: std::collections::HashSet<String> = (0..64)
+                .map(|_| {
+                    random_token_hash(prefix, &random_token(prefix).unwrap())
+                        .expect("an issued token has the hashed shape")
+                })
+                .collect();
+            assert_eq!(issued.len(), 64);
+            // Anything a person could choose is refused before hashing.
+            for chosen in [
+                "correct horse battery staple".to_owned(),
+                "12345678".to_owned(),
+                prefix.to_owned(),
+                format!("{prefix}hunter2"),
+                format!("{prefix}{}", "A".repeat(64)),
+                format!("{prefix}{}", "a".repeat(63)),
+                "a".repeat(64),
+            ] {
+                assert!(random_token_hash(prefix, &chosen).is_none(), "{chosen}");
+            }
+        }
     }
 
     #[test]

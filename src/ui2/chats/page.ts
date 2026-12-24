@@ -88,6 +88,9 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
   let reader: ChatReaderHandle | undefined;
   let openedId: string | null = null;
 
+  /** The chat chosen in Search or on Home, opened once the list is known. */
+  let toOpen = deps.open?.kind === "chat" ? deps.open.id : null;
+
   async function loadList(): Promise<void> {
     loaded = false;
     list.setLoading();
@@ -105,6 +108,9 @@ export function createArchivePage(deps: ArchivePageDeps): Ui2PageHandle {
       if (!alive || version !== listVersion) return;
       list.setSummaries(result, loaded);
       loaded = true;
+      const wanted = toOpen === null ? undefined : result.find((item) => item.id === toOpen);
+      toOpen = null;
+      if (wanted) openChat(wanted);
     } catch {
       if (!alive || version !== listVersion) return;
       if (reportFailure || !loaded) {

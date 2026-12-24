@@ -22,10 +22,12 @@ import {
   asHelperStatus,
   asIndexStats,
   asListenerStatus,
+  asStorageUse,
   asVaultMode,
   type HelperStatus,
   type IndexStats,
   type ListenerStatus,
+  type StorageUse,
   type VaultMode,
 } from "./types.js";
 
@@ -38,6 +40,7 @@ export interface SettingsPageDeps extends Ui2PageContext {
 type Loaded<T> = { state: "loading" } | { state: "ready"; value: T } | { state: "failed" };
 
 const LOCALES = ["en", "id"] as const;
+const SEARCH_POLL_MS = 1500;
 
 /** Legacy (unencrypted) vaults upgrade by themselves; only encrypted ones need the owner. */
 type MigrationView = MigrationStatus | { kind: "notNeeded" };
@@ -56,9 +59,12 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
   let listener: Loaded<ListenerStatus> = { state: "loading" };
   let helper: Loaded<HelperStatus> = { state: "loading" };
   let migration: Loaded<MigrationView> = { state: "loading" };
+  let storage: Loaded<StorageUse> = { state: "loading" };
   let rebuilding = false;
+  let clearing = false;
   let notice: { kind: "ok" | "warn"; text: () => string } | null = null;
   let techOpen = false;
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
   let rebuildConfirm: Ui2InlineConfirmHandle | null = null;
   let recoveryConfirm: Ui2InlineConfirmHandle | null = null;
 
@@ -264,6 +270,12 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     if (stats.state === "failed") {
       return { tag: createUi2Tag(doc, { label: i18n.t("state.unknown"), tone: "muted" }), text: i18n.t("set.searchUnknown") };
     }
+    if (stats.value.update === "attention") {
+      return { tag: createUi2Tag(doc, { label: i18n.t("set.searchAttention"), tone: "warn" }), text: i18n.t("set.searchAttentionV") };
+    }
+    if (stats.value.update === "updating") {
+      return { tag: createUi2Tag(doc, { label: i18n.t("set.searchUpdating"), tone: "muted" }), text: i18n.t("set.searchUpdatingV") };
+    }
     return {
       tag: createUi2Tag(doc, { label: i18n.t("set.ready"), tone: "ok" }),
       text: i18n.t("set.searchReady", { chats: i18n.tPlural("count.chats", stats.value.sources) }),
@@ -298,6 +310,33 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
       title,
       description: i18n.t(view.kind === "notNeeded" ? "set.mig.notNeededV" : view.kind === "none" ? "set.mig.noneV" : "set.mig.currentV"),
       control: tag,
+    };
+  }
+
+  /** Sizes in the units people know; an exact byte count helps nobody here. */
+  function sizeText(bytes: number): string {
+    const mega = bytes / 1_000_000;
+    if (mega < 1) return i18n.t("set.space.small");
+    if (mega < 1000) return i18n.t("set.space.mb", { n: i18n.formatNumber(Math.round(mega)) });
+    return i18n.t("set.space.gb", { n: i18n.formatNumber(Math.round(mega / 100) / 10) });
+  }
+
+  function spaceRow(): Ui2SettingsRowOptions {
+    const description = storage.state === "loading" ? i18n.t("set.checking")
+      : storage.state === "failed" ? i18n.t("set.unknownV")
+        : i18n.t("set.spaceV", {
+          archive: sizeText(storage.value.archive),
+          search: sizeText(storage.value.search),
+          cache: sizeText(storage.value.cache),
+        });
+    return {
+      title: i18n.t("set.space"),
+      description,
+      control: control(createUi2Button(doc, {
+        label: i18n.t(clearing ? "set.space.clearing" : "set.space.clear"),
+        disabled: clearing || storage.state !== "ready",
+        onClick: () => void clearCache(),
+      }), "clear-cache"),
     };
   }
 
@@ -348,6 +387,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
       { title: i18n.t("set.search"), description: search.text, control: search.tag },
       upgradeRow(),
       { title: i18n.t("set.rebuild"), description: i18n.t("set.rebuildV"), control: rebuildControl },
+      spaceRow(),
       {
         title: i18n.t("set.recovery"),
         description: vault.state === "loading" ? i18n.t("set.checking") : encrypted ? i18n.t("set.recoveryV") : i18n.t("set.backupV"),
@@ -435,6 +475,41 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     listener = nextListener;
     helper = nextHelper;
     paint();
+    followSearchUpdate();
+    // Adding up a large archive can take a moment, so the rest does not wait for it.
+    storage = await load("get_storage_use", asStorageUse);
+    if (alive) paint();
+  }
+
+  async function clearCache(): Promise<void> {
+    if (clearing || !alive) return;
+    clearing = true;
+    notice = null;
+    paint();
+    let cleared = true;
+    try { await invoke<unknown>("clear_app_cache"); } catch { cleared = false; }
+    const next = await load("get_storage_use", asStorageUse);
+    if (!alive) return;
+    storage = next;
+    clearing = false;
+    notice = { kind: cleared ? "ok" : "warn", text: () => i18n.t(cleared ? "set.space.cleared" : "set.space.failed") };
+    paint();
+    refocus("clear-cache");
+  }
+
+  /** While search is being updated, ask again until it says how that ended. */
+  function followSearchUpdate(): void {
+    clearTimeout(searchTimer);
+    if (!alive || stats.state !== "ready" || stats.value.update !== "updating") return;
+    searchTimer = setTimeout(() => {
+      void load("get_archive_index_stats", asIndexStats).then((next) => {
+        if (!alive || rebuilding) return;
+        const same = stats.state === "ready" && next.state === "ready" && stats.value.update === next.value.update;
+        stats = next;
+        if (!same) paint();
+        followSearchUpdate();
+      });
+    }, SEARCH_POLL_MS);
   }
 
   /** A legacy vault is never asked; everything else shows only what the backend answered. */
@@ -487,6 +562,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     destroy() {
       if (!alive) return;
       alive = false;
+      clearTimeout(searchTimer);
       unsubscribeLocale();
       unsubscribePreferences();
       backup.destroy();

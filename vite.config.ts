@@ -1,6 +1,17 @@
 import { defineConfig } from 'vite';
 
+/** WebView2 reads woff2, so KaTeX's older font formats are never used. */
+const woff2Only = {
+  name: 'woff2-only',
+  enforce: 'pre' as const,
+  transform(code: string, id: string) {
+    if (!/katex[^?]*\.css/.test(id)) return null;
+    return code.replace(/,\s*url\([^)]*\.(?:woff|ttf)\)\s*format\((['"]?)(?:woff|truetype)\1\)/g, '');
+  }
+};
+
 export default defineConfig({
+  plugins: [woff2Only],
   clearScreen: false,
   server: {
     host: '127.0.0.1',

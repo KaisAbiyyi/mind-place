@@ -89,8 +89,15 @@ impl IssuedClient {
 }
 
 fn new_credential() -> Result<Zeroizing<String>> {
+    new_credential_from(|bytes| getrandom::fill(bytes).map_err(|_| ()))
+}
+/// The generator is a parameter only so a test can prove that a credential is
+/// exactly its output and that a failing generator issues nothing.
+fn new_credential_from(
+    fill: impl FnOnce(&mut [u8]) -> std::result::Result<(), ()>,
+) -> Result<Zeroizing<String>> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|_| IntegrationError::CredentialGeneration)?;
+    fill(&mut bytes).map_err(|_| IntegrationError::CredentialGeneration)?;
     let credential = format!(
         "{CREDENTIAL_PREFIX}{}",
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
@@ -98,6 +105,14 @@ fn new_credential() -> Result<Zeroizing<String>> {
     bytes.fill(0);
     Ok(Zeroizing::new(credential))
 }
+/// Stored form of an access key.
+///
+/// Plain SHA-256 is the right function here, and a password hash would not be:
+/// the key is 256 bits from the operating system's random generator
+/// ([`new_credential`]), so there is nothing to guess offline. No password, PIN
+/// or other owner-chosen text can get here: any other shape is refused before
+/// hashing. The owner password is handled only by `mind-place-security`
+/// (Argon2id).
 pub(crate) fn credential_hash(token: &str) -> Result<String> {
     if token.len() != CREDENTIAL_PREFIX.len() + 64
         || !token.starts_with(CREDENTIAL_PREFIX)
@@ -500,5 +515,39 @@ impl IntegrationCore<'_> {
             },
         )?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashed_credentials_are_exactly_the_random_generators_output() {
+        let credential = new_credential_from(|bytes| {
+            assert_eq!(bytes.len(), 32);
+            bytes.iter_mut().enumerate().for_each(|(i, b)| *b = i as u8);
+            Ok(())
+        })
+        .unwrap();
+        let digits: String = (0u8..32).map(|b| format!("{b:02x}")).collect();
+        assert_eq!(*credential, format!("{CREDENTIAL_PREFIX}{digits}"));
+        assert!(new_credential_from(|_| Err(())).is_err());
+
+        let issued: std::collections::HashSet<String> = (0..64)
+            .map(|_| credential_hash(&new_credential().unwrap()).unwrap())
+            .collect();
+        assert_eq!(issued.len(), 64);
+
+        for chosen in [
+            "correct horse battery staple".to_owned(),
+            "12345678".to_owned(),
+            CREDENTIAL_PREFIX.to_owned(),
+            format!("{CREDENTIAL_PREFIX}hunter2"),
+            format!("{CREDENTIAL_PREFIX}{}", "A".repeat(64)),
+            "a".repeat(64),
+        ] {
+            assert!(credential_hash(&chosen).is_err(), "{chosen}");
+        }
     }
 }

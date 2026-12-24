@@ -2,11 +2,12 @@ import type { Ui2TranslationKey } from "../i18n/index.js";
 
 /**
  * MP-UI2-11: the little Home needs from existing owner commands. Guards keep
- * only display fields; IDs, paths and scores are dropped here so they can never
- * reach the page.
+ * only display fields; paths and scores are dropped here so they can never reach
+ * the page. The ID is kept only to open the row (MP-R1-WP09.8, U6), never shown.
  */
 
 export interface RecentChat {
+  id?: string;
   title: string;
   provider: string;
   capturedAt: string;
@@ -14,6 +15,7 @@ export interface RecentChat {
 }
 
 export interface LatestMemory {
+  key?: string;
   statement: string;
   recordedAt: number;
   topicName?: string;
@@ -43,6 +45,7 @@ export function asRecentChats(value: unknown, limit: number): RecentChat[] | nul
     const row = record(item);
     if (!row || typeof row.captured_at !== "string") continue;
     out.push({
+      ...(typeof row.id === "string" && row.id ? { id: row.id } : {}),
       title: typeof row.title === "string" ? row.title.trim() : "",
       provider: typeof row.provider === "string" ? row.provider : "",
       capturedAt: row.captured_at,
@@ -62,6 +65,7 @@ export function asMemories(value: unknown): LatestMemoriesSummary | null {
     if (!row || typeof row.title !== "string" || !Number.isFinite(row.updated_at_ms)) continue;
     const topicName = typeof row.topic_name === "string" ? row.topic_name.trim() : "";
     out.push({
+      ...(typeof row.key === "string" && row.key ? { key: row.key } : {}),
       statement: row.title.trim(),
       recordedAt: row.updated_at_ms as number,
       ...(topicName ? { topicName } : {}),

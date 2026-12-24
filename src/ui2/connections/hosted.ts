@@ -14,6 +14,8 @@ interface HostedStatus {
   running: boolean;
   tunnel_id: string | null;
   connection_verified: boolean;
+  /** False when this build does not include the helper. */
+  packaged?: boolean;
 }
 
 export interface HostedDeps {
@@ -41,6 +43,7 @@ export function createHostedSection(deps: HostedDeps): ConnectionsSection {
   let alive = true;
   let open = false;
   let status: HostedStatus | null = null;
+  let answered = false;
   let busy = false;
   let message: string | null = null;
   let tunnelId = "";
@@ -49,6 +52,11 @@ export function createHostedSection(deps: HostedDeps): ConnectionsSection {
 
   function render(): void {
     if (!alive) return;
+    // Nothing to offer without the helper, and nothing is shown before that is known.
+    if (!answered || (status?.packaged === false && !status.running)) {
+      root.replaceChildren();
+      return;
+    }
     const body = doc.createElement("div");
     body.className = "ui2-stack";
 
@@ -153,6 +161,7 @@ export function createHostedSection(deps: HostedDeps): ConnectionsSection {
     } catch {
       status = null;
     }
+    answered = true;
     render();
   }
 

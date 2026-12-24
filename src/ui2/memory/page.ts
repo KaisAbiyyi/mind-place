@@ -4,13 +4,13 @@ import { asCuratedMemoryList, type CuratedMemoryItem, type CuratedMemoryList } f
 import type { Ui2PageContext, Ui2PageHandle } from "../shell/page.js";
 import {
   createUi2Banner,
-  createUi2ChipGroup,
   createUi2EmptyState,
   createUi2Field,
   createUi2ListCard,
   createUi2ListRow,
   createUi2LoadingSkeleton,
 } from "../ui-kit/index.js";
+import { createTopicChips } from "../constellation/topic-chips.js";
 import { createMemoryDetail, type MemoryDetailHandle } from "./detail.js";
 
 /** Matches the shell's optional detail hook (PR #215); used only when the shell provides it. */
@@ -23,14 +23,12 @@ export interface MemoryPageDeps extends Ui2PageContext {
   /** The shell's epoch-fenced invoke. */
   invoke: Invoke;
   setDetail?: (detail: MemoryPageDetail | null) => void;
-  navigate?: (path: string) => void;
   /** Delay before a typed search is sent (tests use 0). */
   findDelayMs?: number;
 }
 
 const CONNECTIONS_PATH = "/connections";
 const MAX_FIND_CHARS = 128;
-const MAX_TOPIC_CHIPS = 8;
 const MAX_SUMMARY_CHARS = 140;
 
 function clipSummary(text: string): string {
@@ -67,6 +65,7 @@ export function createMemoryPage(deps: MemoryPageDeps): Ui2PageHandle {
   let state: "loading" | "ready" | "error" = "loading";
   let listData: CuratedMemoryList | null = null;
   let topic: string | null = null;
+  let allTopics = false;
   let query = "";
   let listToken = 0;
   let findTimer: ReturnType<typeof setTimeout> | undefined;
@@ -96,16 +95,20 @@ export function createMemoryPage(deps: MemoryPageDeps): Ui2PageHandle {
       return;
     }
     topicsSlot.replaceChildren(
-      createUi2ChipGroup(doc, {
-        ariaLabel: i18n.t("mem.topics.label"),
-        activeId: topic ?? "",
-        items: [
-          { id: "", label: i18n.t("mem.topics.all") },
-          ...listData.topics.slice(0, MAX_TOPIC_CHIPS).map((entry) => ({ id: entry.slug, label: entry.name })),
-        ],
-        onChange: (id) => {
-          topic = id === "" ? null : id;
+      createTopicChips({
+        doc,
+        i18n,
+        topics: listData.topics,
+        active: topic,
+        expanded: allTopics,
+        onPick: (slug) => {
+          topic = slug;
           void loadList();
+        },
+        onExpand: (expanded) => {
+          allTopics = expanded;
+          paintTopics();
+          topicsSlot.querySelector<HTMLElement>("[data-ui2-topics-more]")?.focus();
         },
       }),
     );
@@ -241,6 +244,9 @@ export function createMemoryPage(deps: MemoryPageDeps): Ui2PageHandle {
     detail?.rebuild();
   });
   void loadList();
+  // Opened after the shell has put this page in place, so its title can take focus.
+  const wanted = deps.open?.kind === "memory" ? deps.open.id : null;
+  if (wanted) queueMicrotask(() => { if (alive && !detail) openMemory(wanted); });
 
   return {
     element: root,

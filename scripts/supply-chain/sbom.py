@@ -40,25 +40,13 @@ def main():
     npm_file = output / "npm.cdx.json"
     npm_file.write_text(npm.stdout)
     files.append(npm_file)
-    pin = json.loads((root / "scripts/tunnel-client.lock.json").read_text())
-    helper = {"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
-              "metadata": {"component": {"type": "application", "name": "mind-place-bundled-helper", "version": metadata["packages"][0]["version"]}},
-              "components": [{"type": "application", "name": "openai/tunnel-client", "version": pin["version"],
-                              "hashes": [{"alg": "SHA-256", "content": pin["executable"]["sha256"]}],
-                              "licenses": [{"license": {"id": "Apache-2.0"}}],
-                              "externalReferences": [{"type": "distribution", "url": pin["repository"] + "/releases/tag/v" + pin["version"]}],
-                              "properties": [{"name": "mind-place:upstream-spdx-resource", "value": json.dumps({k: v for k, v in pin["resources"].items() if k.endswith(".spdx.json")}, sort_keys=True)},
-                                             {"name": "mind-place:excluded-archive-members", "value": json.dumps(pin["excluded_archive_members"]) }]}]}
-    helper_file = output / "bundled-helper.cdx.json"
-    helper_file.write_text(json.dumps(helper, indent=2) + "\n")
-    files.append(helper_file)
     for name, before in original_locks.items():
         if (root / name).read_bytes() != before:
             raise ValueError(f"SBOM generator modified {name}")
     manifest = {"schema": 1, "sourceSha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                 "ref": subprocess.check_output(["git", "describe", "--always", "--tags"], text=True).strip(),
                 "target": "x86_64-pc-windows-msvc", "rustFeatures": "workspace defaults, matching release manifests",
-                "scope": "Source dependency inventories, including npm development/build tooling. Helper is a pinned binary component; its transitive dependencies remain in the upstream SPDX resource already shipped by existing packaging. OS/WebView2 and final installer bytes are not inventoried/attested here.",
+                "scope": "Source dependency inventories, including npm development/build tooling. The hosted tunnel helper is not packaged. OS/WebView2 and final installer bytes are not inventoried/attested here.",
                 "lockfiles": {name: hashlib.sha256(data).hexdigest() for name, data in original_locks.items()},
                 "tools": json.loads((root / "scripts/supply-chain/tools.json").read_text()),
                 "documents": [{"file": file.name, "sha256": hashlib.sha256(file.read_bytes()).hexdigest(), "components": validate_bom(json.loads(file.read_text()))} for file in files]}

@@ -4,7 +4,6 @@ import { ui2HashForPath } from "../shell/routes.js";
 import {
   createUi2Banner,
   createUi2Card,
-  createUi2ChipGroup,
   createUi2EmptyState,
   createUi2Field,
   createUi2LoadingSkeleton,
@@ -13,6 +12,7 @@ import {
 import { createListView, createMapView, type GraphView } from "./graph-view.js";
 import { loadEvidenceChats } from "../memory/evidence-chats.js";
 import type { EvidenceChat } from "../memory/types.js";
+import { createTopicChips } from "./topic-chips.js";
 import { createNodeAside, type NodeAside } from "./node-aside.js";
 import { createReviewView, type ReviewView } from "./review.js";
 import { asGraph, asNodeDetail, type ConstellationGraph, type GraphNode, type NodeDetail, type StagedSummary } from "./types.js";
@@ -24,7 +24,6 @@ export interface ConstellationPageDeps extends Ui2PageContext {
 }
 
 type ViewMode = "map" | "list";
-const MAX_TOPIC_CHIPS = 8;
 
 function asStaged(value: unknown): StagedSummary[] {
   return Array.isArray(value)
@@ -50,6 +49,9 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
   let graph: ConstellationGraph | null = null;
   let staged: StagedSummary[] = [];
   let topic: string | null = null;
+  let allTopics = false;
+  /** The item chosen in Search, opened once the map is known. */
+  let toOpen = deps.open?.kind === "map" ? deps.open.id : null;
   let find = "";
   // A phone-sized window cannot read a map: start from the list there (Map stays one tap away).
   let viewMode: ViewMode = doc.defaultView?.matchMedia?.("(max-width: 780px)").matches ? "list" : "map";
@@ -87,6 +89,10 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
     loading = false;
     if (selectedKey && !graph?.nodes.some((n) => n.key === selectedKey)) closeSelection();
     render();
+    const wanted = toOpen;
+    toOpen = null;
+    // An item outside the part of the map that is drawn still opens beside it.
+    if (wanted && graph && graph.nodes.length > 0) void openNode(wanted);
   }
 
   async function loadStaged(): Promise<void> {
@@ -296,17 +302,21 @@ export function createConstellationPage(deps: ConstellationPageDeps): Ui2PageHan
     controls.body.append(field.element);
     if (data.topics.length > 1) {
       controls.body.append(
-        createUi2ChipGroup(doc, {
-          ariaLabel: i18n.t("constellation.topics.label"),
-          activeId: topic ?? "",
-          items: [
-            { id: "", label: i18n.t("constellation.topics.all") },
-            ...data.topics.slice(0, MAX_TOPIC_CHIPS).map((entry) => ({ id: entry.slug, label: entry.name })),
-          ],
-          onChange: (id) => {
-            topic = id === "" ? null : id;
+        createTopicChips({
+          doc,
+          i18n,
+          topics: data.topics,
+          active: topic,
+          expanded: allTopics,
+          onPick: (slug) => {
+            topic = slug;
             find = "";
             void loadGraph();
+          },
+          onExpand: (expanded) => {
+            allTopics = expanded;
+            render();
+            root.querySelector<HTMLElement>("[data-ui2-topics-more]")?.focus();
           },
         }),
       );

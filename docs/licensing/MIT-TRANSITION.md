@@ -9,7 +9,7 @@ Status: **first-party MIT source transition proposed in PR #34; effective on the
 - **Influence versus copying:** [ACKNOWLEDGEMENTS.md](../../ACKNOWLEDGEMENTS.md) attributes architectural influence to Chat On Steroids and explicitly says its application source tree is not vendored here. That statement is not a line-by-line similarity or legal source audit.
 - **Frontend lockfile:** `package-lock.json` at baseline includes 138 third-party package records. Declared SPDX/license counts (including dev packages): MIT 108, MIT-0 2, Apache-2.0 5, Apache-2.0 OR MIT 13, (MPL-2.0 OR Apache-2.0) 1, BSD-2-Clause 3, BSD-3-Clause 2, ISC 2, BlueOak-1.0.0 1, CC0-1.0 1; only the first-party root declared AGPL. No AGPL/GPL npm dependency declaration was found in this inventory. This is not a substituted audit of bundled artifacts.
 - **Rust lockfile:** `Cargo.lock` contains 446 crate/version entries but does not itself declare all licenses. Windows CI runs `scripts/generate-notices.mjs` using target `cargo metadata` and emits third-party license texts into the package. **Review generated Windows third-party notices and dual-license selections before clearing this gate.** In particular, account for separately licensed dependencies and platform libraries.
-- **Bundled binary:** Windows builds download a pinned, SHA-verified OpenAI `tunnel-client.exe` helper and stage upstream `tunnel/` notice files plus `THIRD-PARTY-NOTICES.txt`. The root MIT license never supersedes third-party notices.
+- **Bundled binary:** Since MP-R1-WP09.8 (2026-12-24) Windows packages no longer contain the OpenAI `tunnel-client.exe` helper or its `tunnel/` notices, and the packaging check fails if they are present. Earlier builds shipped it under its own Apache-2.0 license. The root MIT license never supersedes third-party notices.
 
 ## Ownership, compatibility and release record
 
@@ -26,4 +26,4 @@ Status: **first-party MIT source transition proposed in PR #34; effective on the
 
 MIT applies only to rights-cleared Mind Place first-party material in revisions intentionally offered under the new license. Existing AGPL distributions keep the AGPL rights their recipients already obtained. Do not replace third-party licenses with MIT or retroactively relabel older tags/releases. A preexisting AGPL copy with a later permissive fork is still licensed according to the notices provided with that copy.
 
-The bundled portable distribution must include matching first-party `LICENSE` and separate `THIRD-PARTY-NOTICES.txt`; Windows tunnel-helper notices remain under `tunnel/`. Refer to the release workflow, which validates portable assets after packaging.
+The bundled portable distribution must include matching first-party `LICENSE` and separate `THIRD-PARTY-NOTICES.txt`. Refer to the release workflow, which validates portable assets after packaging.

@@ -32,15 +32,20 @@ winreg = "0.56"
 # MP-R1-WP09 sign-in notification (Allow/Deny toast). Same version as the
 # copy already in Cargo.lock through the WebView2 stack.
 windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
+# Clearing the disk cache (MP-R1-WP09.8). Same version as the WebView2 stack.
+webview2-com = "0.39.1"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_Com",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]

@@ -130,6 +130,7 @@ interface RigOptions {
   gone?: boolean;
   nodeDetail?: unknown;
   withHooks?: boolean;
+  open?: { kind: "chat" | "memory" | "map"; id: string };
   locale?: "en" | "id";
   invokeWrap?: (invoke: Invoke) => Invoke;
 }
@@ -171,6 +172,7 @@ function rig(options: RigOptions = {}) {
   const navigated: string[] = [];
   const page = createMemoryPage({
     doc, i18n, invoke, findDelayMs: 0,
+    ...(options.open ? { open: options.open } : {}),
     ...(options.withHooks === false ? {} : {
       setDetail: (d: MemoryPageDetail | null) => { details.push(d); },
       navigate: (p: string) => { navigated.push(p); },
@@ -321,6 +323,48 @@ test("a related memory opens in place; Back returns to the list with focus on th
   assert.equal(r.rows().length, 2);
   assert.equal(r.doc.activeElement, r.rows()[1], "focus returns to the memory that was open");
   assert.equal(r.details.at(-1), null, "the breadcrumb detail is cleared");
+  r.page.destroy();
+});
+
+test("a memory chosen elsewhere opens at once; Back leads to the list", async () => {
+  const item = LIST.items[0]!;
+  const r = rig({ open: { kind: "memory", id: item.key } });
+  await r.settle();
+  assert.deepEqual(r.calls.filter((call) => call.command === "read_constellation_node").map((call) => call.args.key), [item.key]);
+  assert.ok(r.page.element.querySelector(".ui2-mem-detail"));
+  assert.doesNotMatch(r.visibleText(), RAW_ID);
+  r.details.at(-1)!.onBack();
+  assert.equal(r.page.element.querySelector(".ui2-mem-detail"), null);
+  assert.equal(r.rows().length, LIST.items.length);
+  r.page.destroy();
+  const other = rig({ open: { kind: "chat", id: "src:v1:x" } });
+  await other.settle();
+  assert.equal(other.page.element.querySelector(".ui2-mem-detail"), null, "a request for another page is ignored");
+  other.page.destroy();
+});
+
+test("every topic can be reached, and the chosen one stays visible", async () => {
+  const topics = Array.from({ length: 20 }, (_, n) => ({ slug: `t${n}`, name: `Topic ${n}`, is_project: false, node_count: 1 }));
+  const r = rig({ list: { ...LIST, topics } });
+  await r.settle();
+  const chips = () => [...r.page.element.querySelectorAll<HTMLButtonElement>("[data-ui2-chip]")].map((chip) => chip.textContent);
+  const more = () => r.page.element.querySelector<HTMLButtonElement>("[data-ui2-topics-more]")!;
+  assert.equal(chips().length, 9, "All topics and the first eight");
+  assert.equal(more().textContent, "12 more topics");
+  assert.equal(more().getAttribute("aria-expanded"), "false");
+  more().click();
+  assert.equal(chips().length, 21);
+  assert.equal(more().textContent, "Fewer topics");
+  assert.equal(r.doc.activeElement, more(), "focus stays on the control that was used");
+  r.page.element.querySelector<HTMLButtonElement>('[data-ui2-chip="t19"]')!.click();
+  await r.settle();
+  assert.equal(r.calls.at(-1)?.args.topic, "t19");
+  more().click();
+  assert.deepEqual(chips().at(-1), "Topic 19");
+  assert.equal(chips().length, 10);
+  assert.equal(more().textContent, "11 more topics");
+  r.i18n.setLocale("id");
+  assert.equal(more().textContent, "11 topik lagi");
   r.page.destroy();
 });
 

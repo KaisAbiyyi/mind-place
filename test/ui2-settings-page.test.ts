@@ -17,6 +17,9 @@ const EPOCH = 424242;
 const GENERATION = 987654;
 
 interface RigOptions {
+  update?: () => string;
+  storage?: () => unknown;
+  clear?: () => unknown;
   mode?: "encrypted" | "legacy";
   fail?: readonly string[];
   backup?: (args: Record<string, unknown>) => unknown;
@@ -43,7 +46,7 @@ function rig(options: RigOptions = {}) {
       case "get_security_status":
         return { configured: true, locked: false, epoch: EPOCH, retry_after_ms: 0, vault_mode: options.mode ?? "encrypted" } as T;
       case "get_archive_index_stats":
-        return { sources: 3, revisions: 55555, chunks: 77777, generation: GENERATION, inserted_revisions: 0 } as T;
+        return { sources: 3, revisions: 55555, chunks: 77777, generation: GENERATION, inserted_revisions: 0, update: options.update?.() ?? "ready" } as T;
       case "rebuild_archive_index": {
         const value = options.rebuild ? options.rebuild() : { sources: 4, revisions: 55556, chunks: 77778, generation: GENERATION + 1, inserted_revisions: 1 };
         if (value instanceof Error) throw value;
@@ -56,6 +59,13 @@ function rig(options: RigOptions = {}) {
       }
       case "get_vault_state_migration_status":
         return { current_version: 10, target_version: 10, migration_required: false } as T;
+      case "get_storage_use":
+        return (options.storage ? options.storage() : { archive: 1_240_000_000, search: 84_400_000, cache: 79_800_000 }) as T;
+      case "clear_app_cache": {
+        const value = options.clear?.();
+        if (value instanceof Error) throw value;
+        return undefined as T;
+      }
       case "get_local_mcp_status":
         return { running: true } as T;
       case "get_hosted_tunnel_status":
@@ -127,7 +137,7 @@ test("default view: three cards, plain words, nothing technical outside the coll
   await r.settle();
   const titles = [...r.page.element.querySelectorAll(".ui2-settings-card h3")].map((h) => h.textContent);
   assert.deepEqual(titles, ["Preferences", "Privacy & lock", "Storage & maintenance"]);
-  assert.match(r.rowText("Encryption"), /Your archive is encrypted on this computer.*On/);
+  assert.match(r.rowText("Encryption"), /Your archive is encrypted for this Windows account.*On/);
   assert.match(r.rowText("Search"), /Search covers 3 chats\..*Ready/);
   assert.match(r.rowText("Restore from a backup"), /Restore \(coming later\)/);
   assert.equal(r.control("restore")!.disabled, true, "restore is not faked");
@@ -210,8 +220,8 @@ test("Lock and Start recovery use the shell's lock; recovery asks first", async 
   await legacy.settle();
   assert.equal(legacy.control("recovery")!.disabled, true);
   assert.equal(legacy.control("backup")!.disabled, true);
-  assert.match(legacy.rowText("Encryption"), /not yet encrypted.*Off/);
-  assert.match(legacy.rowText("Backup"), /Available after encryption is turned on/);
+  assert.match(legacy.rowText("Encryption"), /is not encrypted.*Off/);
+  assert.match(legacy.rowText("Backup"), /Only for an encrypted archive/);
   legacy.page.destroy();
 });
 
@@ -244,7 +254,7 @@ test("Back up: Choose, Review, then one call into a new folder; the path is neve
 
 test("Back up errors become fixed sentences and never echo native text", async () => {
   for (const [error, sentence] of [
-    [new Error("MP_VAULT_ENCRYPTED_OWNER_ONLY"), /Backup needs encryption to be turned on\./],
+    [new Error("MP_VAULT_ENCRYPTED_OWNER_ONLY"), /Backup needs an encrypted archive\./],
     [new Error(`MP_INDEX_UNSAFE_PATH:${PARENT}\\Mind Place backup exists`), /Could not save the backup there\./],
     [new Error("MP_VAULT_BACKUP_ABSOLUTE_DESTINATION_REQUIRED"), /Type the full folder path/],
   ] as const) {
@@ -291,6 +301,58 @@ test("Rebuild search is a two-step and reports the result in words", async () =>
   failed.page.destroy();
 });
 
+test("search says when it is updating and when the last update failed, and follows it to the end", async () => {
+  const failed = rig({ update: () => "attention" });
+  await failed.settle();
+  assert.match(failed.rowText("Search"), /The last update failed, so new chats may be missing\. Rebuild search below\..*Needs attention/);
+  assert.equal(failed.control("rebuild")!.disabled, false);
+  failed.control("rebuild")!.click();
+  [...failed.page.element.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].find((b) => b.textContent?.trim() === "Rebuild")!.click();
+  await failed.settle();
+  assert.match(failed.rowText("Search"), /Search covers 4 chats\..*Ready/);
+  failed.page.destroy();
+
+  let now = "updating";
+  const busy = rig({ update: () => now });
+  await busy.settle();
+  assert.match(busy.rowText("Search"), /Adding your latest chats to search\..*Updating/);
+  now = "ready";
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+  await busy.settle();
+  assert.match(busy.rowText("Search"), /Search covers 3 chats\..*Ready/);
+  busy.page.destroy();
+});
+
+test("Space used shows three plain sizes, and Clear cache reports what really happened", async () => {
+  let cache = 79_800_000;
+  const r = rig({ storage: () => ({ archive: 1_240_000_000, search: 84_400_000, cache }), clear: () => { cache = 0; } });
+  await r.settle();
+  assert.match(r.rowText("Space used"), /Archive 1\.2 GB, search 84 MB, cache 80 MB\. The archive keeps every older copy/);
+  r.control("clear-cache")!.click();
+  assert.equal(r.control("clear-cache")!.disabled, true, "one click at a time");
+  await r.settle();
+  assert.match(r.rowText("Space used"), /cache under 1 MB/);
+  assert.match(r.page.element.textContent ?? "", /The cache was cleared\. Your archive was not touched\./);
+  assert.deepEqual(r.calls.filter((call) => call.command === "clear_app_cache").map((call) => call.args), [{}], "no path is ever sent");
+  assertNoRaw(defaultView(r.page.element));
+  r.i18n.setLocale("id");
+  assert.match(r.rowText("Ruang terpakai"), /Arsip 1,2 GB, pencarian 84 MB, cache di bawah 1 MB/);
+  r.page.destroy();
+
+  const failed = rig({ clear: () => new Error("MP_CACHE_CLEAR") });
+  await failed.settle();
+  failed.control("clear-cache")!.click();
+  await failed.settle();
+  assert.match(failed.page.element.textContent ?? "", /Could not clear the cache\. Nothing in your archive was changed\./);
+  failed.page.destroy();
+
+  const unknown = rig({ storage: () => ({ archive: -1 }) });
+  await unknown.settle();
+  assert.match(unknown.rowText("Space used"), /Could not check this right now\./);
+  assert.equal(unknown.control("clear-cache")!.disabled, true);
+  unknown.page.destroy();
+});
+
 test("backend failures and malformed answers show Unknown, never a guess", async () => {
   const r = rig({ fail: ["get_security_status", "get_archive_index_stats", "get_local_mcp_status", "get_hosted_tunnel_status"] });
   await r.settle();
@@ -306,12 +368,12 @@ test("every call goes through the injected, epoch-fenced invoke; a lock stops la
   let current = true;
   const r = rig({ invokeWrap: (invoke) => fenceUi2EpochInvoke(invoke, () => current) });
   await r.settle();
-  assert.equal(r.calls.length, 5);
+  assert.equal(r.calls.length, 6);
   current = false; // the owner locks
   r.control("rebuild")!.click();
   [...r.page.element.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].find((b) => b.textContent?.trim() === "Rebuild")!.click();
   await r.settle();
-  assert.equal(r.calls.length, 5, "nothing reaches the backend after the lock");
+  assert.equal(r.calls.length, 6, "nothing reaches the backend after the lock");
   assert.match(r.page.element.textContent ?? "", /Could not rebuild search/);
   assertNoRaw(defaultView(r.page.element));
   r.page.destroy();
@@ -360,7 +422,7 @@ test("the shell mounts /settings, uses the chosen map name and passes its lock",
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(doc.documentElement.hasAttribute("data-theme"), false, "System preference applied while the shell lives");
   assert.ok(doc.querySelector('[data-ui2-page="settings"]'));
-  assert.deepEqual([...seen].sort(), ["get_archive_index_stats", "get_hosted_tunnel_status", "get_local_mcp_status", "get_security_status", "get_vault_state_migration_status"]);
+  assert.deepEqual([...seen].sort(), ["get_archive_index_stats", "get_hosted_tunnel_status", "get_local_mcp_status", "get_security_status", "get_storage_use", "get_vault_state_migration_status"]);
   preferences.set({ mapName: "Synapse" });
   assert.match(doc.querySelector(".ui2-shell-nav")?.textContent ?? doc.body.textContent ?? "", /Synapse/);
   assert.doesNotMatch(doc.querySelector(".ui2-shell-nav")?.textContent ?? "", /Constellation/);

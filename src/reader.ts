@@ -1,7 +1,7 @@
 import createDOMPurify from "dompurify";
-import { marked } from "marked";
 import renderMathInElement from "katex/contrib/auto-render";
 import type { Message } from "./contracts.js";
+import { parseChatMarkdown } from "./math-markdown.js";
 
 /**
  * Shared helpers for the UI2 interface. Since the MP-UI2-12 hard cutover the
@@ -27,11 +27,11 @@ export function renderMessageContent(document: Document, message: Pick<Message, 
     return content;
   }
 
-  const html = marked.parse(message.text, { async: false, gfm: true });
+  const html = parseChatMarkdown(message.text);
   const browserWindow = document.defaultView;
   if (!browserWindow) throw new Error("Transcript rendering requires a browser document.");
   const purifier = createDOMPurify(browserWindow);
-  const safeHtml = purifier.sanitize(typeof html === "string" ? html : "", {
+  const safeHtml = purifier.sanitize(html, {
     ALLOWED_TAGS: [
       "a", "blockquote", "br", "code", "del", "div", "em", "h1", "h2", "h3", "h4", "h5", "h6",
       "hr", "li", "ol", "p", "pre", "strong", "sub", "sup", "table", "tbody", "td", "th", "thead",
@@ -46,6 +46,15 @@ export function renderMessageContent(document: Document, message: Pick<Message, 
   template.innerHTML = safeHtml;
   content.append(template.content.cloneNode(true));
 
+  // A saved chat may carry any class name, also one of this app's own (a fixed
+  // backdrop would cover the window). Only the code language is kept. This runs
+  // before formulas are typeset, which add their own classes afterwards.
+  for (const element of content.querySelectorAll("[class]")) {
+    const kept = [...element.classList].filter((name) => /^language-[\w+#.-]+$/.test(name));
+    if (kept.length > 0) element.className = kept.join(" ");
+    else element.removeAttribute("class");
+  }
+
   for (const link of content.querySelectorAll<HTMLAnchorElement>("a[href]")) {
     const rawHref = link.getAttribute("href") ?? "";
     let parsed: URL | undefined;
@@ -54,15 +63,15 @@ export function renderMessageContent(document: Document, message: Pick<Message, 
     } catch {
       // Relative and malformed destinations do not have a useful archive target.
     }
-    if (!parsed || !["http:", "https:", "mailto:"].includes(parsed.protocol)) {
+    // The desktop opens only http and https links, in the default browser. Any
+    // other address would be a link that does nothing, so it stays plain text.
+    if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
       link.removeAttribute("href");
       continue;
     }
     link.href = parsed.href;
-    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-    }
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
   }
 
   try {
@@ -70,8 +79,8 @@ export function renderMessageContent(document: Document, message: Pick<Message, 
       delimiters: [
         { left: "$$", right: "$$", display: true },
         { left: "\\[", right: "\\]", display: true },
+        // No single `$`: math-markdown.ts already turned real `$…$` formulas into this form.
         { left: "\\(", right: "\\)", display: false },
-        { left: "$", right: "$", display: false },
       ],
       throwOnError: false,
       strict: "ignore",

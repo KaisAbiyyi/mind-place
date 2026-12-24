@@ -172,7 +172,7 @@ test("card: no database yet, a legacy vault and an unanswered check are each tol
 
   const legacy = rig({ mode: "legacy", statusFail: true });
   await legacy.settle();
-  assert.match(legacy.rowText("Upgrade your saved data"), /upgrades by itself when needed\..*Not needed/);
+  assert.match(legacy.rowText("Upgrade your saved data"), /does not turn on encryption\..*Not needed/);
   assert.equal(legacy.control("upgrade"), null);
   legacy.page.destroy();
 

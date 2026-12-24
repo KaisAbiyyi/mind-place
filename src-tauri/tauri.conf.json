@@ -20,7 +20,7 @@
     "targets": ["nsis"],
     "category": "Productivity",
     "shortDescription": "A private AI conversation archive.",
-    "longDescription": "Save ChatGPT conversations manually or opt into automatic loaded-message saving without scrolling, then read, search and export your local archive offline.",
+    "longDescription": "Save your ChatGPT, Claude and Gemini conversations by hand, or turn on automatic saving for each one (it never scrolls). Then read, search and export your archive offline, and let AI tools you approve read it.",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
     "externalBin": ["binaries/mind-place-capture-host"],
     "resources": { "../extension/": "extension/", "../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt", "../LICENSE": "LICENSE" },

@@ -12,4 +12,12 @@ For ordinary bugs that do not expose sensitive information, open a regular GitHu
 
 ## Security model
 
-Mind Place stores archives locally, renders saved content through a restricted desktop Content Security Policy, sanitizes rendered Markdown/HTML, and uses a browser extension with minimal permissions. Automatic capture requires explicit opt-in to ChatGPT origin access and does not scroll or load additional history.
+Mind Place stores archives locally, renders saved content through a restricted desktop Content Security Policy, sanitizes rendered Markdown/HTML, and uses a browser extension with minimal permissions. Automatic capture is off by default and turned on separately for ChatGPT, Claude and Gemini. Each one asks only for access to its own site, reads only the messages that are already loaded, and does not scroll or load additional history.
+
+A new archive is encrypted on disk. Its key is protected by the Windows account (DPAPI), and the password locks the app. The password does not yet protect the key itself: a program that runs as the same Windows user can obtain it (`MP-SEC-13`). The recovery code opens the archive on another computer together with the password; it does not reset a password. An archive made by an older version stays unencrypted.
+
+AI tools can read the archive only after the owner approves each one. Tools on this computer use a local connection. Web tools use an optional remote connection that is off by default and closes when the app locks. They read what the owner allowed, and obvious secrets are masked before an answer leaves the computer. Masking recognizes common shapes only; it is not a guarantee.
+
+A link in a saved chat opens in the default browser, and only for `http` and `https`. The local log `mind-place.log` holds times and error codes, never chat text, titles, passwords or keys.
+
+Mind Place does not protect against malware that runs while the archive is unlocked.
