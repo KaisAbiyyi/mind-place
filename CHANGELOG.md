@@ -2,9 +2,46 @@
 
 All notable user-facing changes to Mind Place are documented here.
 
-The project follows Semantic Versioning while the desktop app remains pre-1.0. The browser extension has an independent version because Chrome extension updates may ship without changing the desktop binary.
+The project follows Semantic Versioning. The browser extension has an independent version because Chrome extension updates may ship without changing the desktop binary.
 
-## Unreleased — first rights-cleared MIT distribution (pending release gate)
+## 1.0.0 — Release 1 candidate (not published)
+
+Release 1 is accepted only after the owner's Gate L, the 100K qualification and the final review. Until then this version exists only as a workflow artifact.
+
+### Added
+
+- **Save from ChatGPT, Claude and Gemini.** Manual saving loads older messages within limits and says when it stopped early. Automatic saving is off by default, is turned on per service and never scrolls.
+- **Import** ChatGPT, Claude and Gemini (Google Takeout) exports into the encrypted archive.
+- **Curated memory by topic.** An AI app on this computer can draft notes about a topic, with quotes from your chats. Nothing is published until you publish it. Constellation shows the notes and their links.
+- **Claude and Gemini on the web can read your memory** through Tailscale Funnel, read-only and only after you allow each sign-in. After you confirm the sharing step they can read every chat except the ones you keep private. Recognized passwords, keys and private links are masked, best-effort.
+- **Password change**, and a new password with the recovery code.
+- **Automatic lock** when the PC sleeps, when Windows locks (can be turned off) and after 30 minutes without use.
+- A new interface in English and Indonesian, with light and dark themes.
+
+### Changed
+
+- **The password now protects the archive key.** Unlocking needs the password and this Windows account, or the recovery code. New passwords need at least 12 characters; older, shorter ones still unlock.
+- Local AI apps you add can read all saved chats. Remove apps you no longer use in Connections.
+- Mind Place is a single window: opening it twice brings the first window forward.
+- Extension version 1.4.2. Load it again from the folder shown in Connections.
+
+### Removed
+
+- The hosted ChatGPT tunnel helper is no longer in the Windows package.
+
+### Before you upgrade
+
+- Older versions cannot open an archive after this version has upgraded it. Keep a copy first.
+- An existing unencrypted archive stays unencrypted. There is no in-app conversion in this release.
+
+### Known limits
+
+- The installer is not code-signed, so Windows SmartScreen may warn. Check the SHA-256 value.
+- Restoring a backup is not available in the app yet.
+- Search uses the original text: a web app can learn that a masked word exists from whether a search finds it.
+- Recovery and the password do not protect against malware that runs while the archive is open.
+
+## 1.0.0 details — first rights-cleared MIT distribution (pending release gate)
 
 ### License and attribution
 

@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Mind Place is pre-1.0. Security fixes are applied to the latest release line.
+Security fixes are applied to the latest release line.
 
 ## Reporting a vulnerability
 

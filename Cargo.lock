@@ -1957,7 +1957,7 @@ checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
 name = "mind-place"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "mind-place-archive"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "mind-place-capture-host"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -2018,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "mind-place-documents"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "mind-place-index"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "mind-place-integration"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "mind-place-security"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "mind-place-state"
-version = "0.2.5"
+version = "1.0.0"
 dependencies = [
  "fs2",
  "getrandom 0.4.3",
