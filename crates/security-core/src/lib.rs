@@ -20,7 +20,10 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -155,6 +158,23 @@ pub(crate) struct Inner {
     pub(crate) config_path: PathBuf,
     pub(crate) instance_id: [u8; 16],
     pub(crate) state: Mutex<RuntimeState>,
+    /// Databases whose full health scan passed: path -> (unlock epoch, damage
+    /// reports seen when the scan began). See `database_scan_passed`.
+    pub(crate) scanned: Mutex<HashMap<PathBuf, (u64, u64)>>,
+}
+
+/// Damage reports in this process, from any database. Every report makes every
+/// earlier scan result worthless: the next open of each database scans again.
+static DAMAGE_REPORTS: AtomicU64 = AtomicU64::new(0);
+
+/// A database read failed in a way that can mean damage, or a check failed.
+pub fn report_database_damage() {
+    DAMAGE_REPORTS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Take this BEFORE a scan, so damage found meanwhile is never overlooked.
+pub fn database_damage_reports() -> u64 {
+    DAMAGE_REPORTS.load(Ordering::SeqCst)
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +207,7 @@ impl SecurityGate {
                     blocked_until: None,
                     active_imports: HashMap::new(),
                 }),
+                scanned: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -295,6 +316,34 @@ impl SecurityGate {
             return Err(SecurityError::Locked);
         }
         Ok(())
+    }
+
+    /// True when the full health scan of `path` already passed under this same
+    /// unlock and nothing has reported damage since. This only avoids repeating
+    /// a scan: it grants no access, and the caller still validates the lease,
+    /// the key and the identity of the database on every open. The result lives
+    /// in memory, so a crash or a restart always means a new scan.
+    pub fn database_scan_passed(&self, lease: UnlockLease, path: &Path) -> bool {
+        if self.validate_lease(lease).is_err() {
+            return false;
+        }
+        let scanned = self
+            .inner
+            .scanned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        scanned.get(path) == Some(&(lease.epoch, database_damage_reports()))
+    }
+
+    /// Record a passed scan. `reports_before` was read before it started.
+    pub fn record_database_scan(&self, lease: UnlockLease, path: &Path, reports_before: u64) {
+        let mut scanned = self
+            .inner
+            .scanned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        scanned.retain(|_, (epoch, _)| *epoch == lease.epoch);
+        scanned.insert(path.to_owned(), (lease.epoch, reports_before));
     }
 
     /// Run `publish` as one operation with respect to Lock/Unlock.

@@ -12,6 +12,7 @@ mod hosted_tunnel;
 mod import_commands;
 mod mcp_commands;
 mod native_capture_ipc;
+mod search_state;
 mod sign_in_notice;
 mod startup;
 mod state_migration_commands;
@@ -37,7 +38,6 @@ use mind_place_security::{SecurityError, SecurityGate, SecurityStatus, UnlockLea
 use mind_place_state::{DocumentRoot, MemoryInspectionDetail, RankedClaim, StateStore};
 use serde::Serialize;
 use std::{
-    io::Write,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -292,6 +292,8 @@ async fn index_task<T: Send + 'static>(
     Ok(result)
 }
 
+use search_state::SEARCH;
+
 fn serialized_archive_index_writer<T>(
     gate: &Mutex<()>,
     security: &SecurityGate,
@@ -324,10 +326,12 @@ fn read_pruning_stale_projection<T>(
                 let archive = vault.as_ref().ok_or(IndexError::Revoked)?;
                 let authority = open_owner_state(vault, state_path)?;
                 let index = open_owner_index(vault, index_path)?;
-                index.sync_vault_with_check(archive, &authority, || {
-                    security
-                        .validate_lease(lease)
-                        .map_err(|_| IndexError::Revoked)
+                SEARCH.update(true, || {
+                    index.sync_vault_with_check(archive, &authority, || {
+                        security
+                            .validate_lease(lease)
+                            .map_err(|_| IndexError::Revoked)
+                    })
                 })?;
                 Ok(())
             })?;
@@ -525,20 +529,22 @@ async fn refresh_archive_index(state: State<'_, AppState>) -> Result<IndexStats,
     let index_path = state.index_path.clone();
     let write_gate = state.archive_index_write_gate.clone();
     index_task(&state, move |lease, security| {
-        let _privacy = disclosure_fence(&vault)?;
-        serialized_archive_index_writer(&write_gate, &security, lease, || {
-            let authority = open_owner_state(&vault, &state_path)?;
-            let index = open_owner_index(&vault, &index_path)?;
-            let check = || {
-                security
-                    .validate_lease(lease)
-                    .map_err(|_| IndexError::Revoked)
-            };
-            match (vault.as_ref(), archive.as_ref()) {
-                (Some(vault), _) => index.sync_vault_with_check(vault, &authority, check),
-                (None, Some(archive)) => index.sync_with_check(archive, &authority, check),
-                _ => Err(IndexError::Revoked),
-            }
+        SEARCH.update(true, || {
+            let _privacy = disclosure_fence(&vault)?;
+            serialized_archive_index_writer(&write_gate, &security, lease, || {
+                let authority = open_owner_state(&vault, &state_path)?;
+                let index = open_owner_index(&vault, &index_path)?;
+                let check = || {
+                    security
+                        .validate_lease(lease)
+                        .map_err(|_| IndexError::Revoked)
+                };
+                match (vault.as_ref(), archive.as_ref()) {
+                    (Some(vault), _) => index.sync_vault_with_check(vault, &authority, check),
+                    (None, Some(archive)) => index.sync_with_check(archive, &authority, check),
+                    _ => Err(IndexError::Revoked),
+                }
+            })
         })
     })
     .await
@@ -556,20 +562,22 @@ async fn rebuild_archive_index(state: State<'_, AppState>) -> Result<IndexStats,
     let index_path = state.index_path.clone();
     let write_gate = state.archive_index_write_gate.clone();
     index_task(&state, move |lease, security| {
-        let _privacy = disclosure_fence(&vault)?;
-        serialized_archive_index_writer(&write_gate, &security, lease, || {
-            let authority = open_owner_state(&vault, &state_path)?;
-            let index = open_owner_index(&vault, &index_path)?;
-            let check = || {
-                security
-                    .validate_lease(lease)
-                    .map_err(|_| IndexError::Revoked)
-            };
-            match (vault.as_ref(), archive.as_ref()) {
-                (Some(vault), _) => index.rebuild_vault_with_check(vault, &authority, check),
-                (None, Some(archive)) => index.rebuild_with_check(archive, &authority, check),
-                _ => Err(IndexError::Revoked),
-            }
+        SEARCH.update(true, || {
+            let _privacy = disclosure_fence(&vault)?;
+            serialized_archive_index_writer(&write_gate, &security, lease, || {
+                let authority = open_owner_state(&vault, &state_path)?;
+                let index = open_owner_index(&vault, &index_path)?;
+                let check = || {
+                    security
+                        .validate_lease(lease)
+                        .map_err(|_| IndexError::Revoked)
+                };
+                match (vault.as_ref(), archive.as_ref()) {
+                    (Some(vault), _) => index.rebuild_vault_with_check(vault, &authority, check),
+                    (None, Some(archive)) => index.rebuild_with_check(archive, &authority, check),
+                    _ => Err(IndexError::Revoked),
+                }
+            })
         })
     })
     .await
@@ -663,8 +671,17 @@ async fn read_archive_hive(
     .await
 }
 
+/// Counts plus what is happening to search now: `ready`, `updating` or
+/// `attention` (the last update failed and nothing complete ran since).
+#[derive(Serialize)]
+struct ArchiveIndexStatus {
+    #[serde(flatten)]
+    stats: IndexStats,
+    update: &'static str,
+}
+
 #[tauri::command]
-async fn get_archive_index_stats(state: State<'_, AppState>) -> Result<IndexStats, String> {
+async fn get_archive_index_stats(state: State<'_, AppState>) -> Result<ArchiveIndexStatus, String> {
     let index_path = state.index_path.clone();
     let state_path = state.state_path.clone();
     let vault = owner_vault(&state);
@@ -672,8 +689,12 @@ async fn get_archive_index_stats(state: State<'_, AppState>) -> Result<IndexStat
         let _privacy = disclosure_fence(&vault)?;
         // MP-9C: aggregates count visible sources only.
         let authority = open_owner_state(&vault, &state_path)?;
-        open_owner_index(&vault, &index_path)?
-            .stats_visible(&mut mind_place_index::AuthorityVisibility(&authority))
+        let stats = open_owner_index(&vault, &index_path)?
+            .stats_visible(&mut mind_place_index::AuthorityVisibility(&authority))?;
+        Ok(ArchiveIndexStatus {
+            stats,
+            update: SEARCH.label(),
+        })
     })
     .await
 }
@@ -1012,26 +1033,31 @@ fn post_capture_index_sync(
     security: SecurityGate,
     lease: UnlockLease,
 ) -> native_capture_ipc::AfterNewRevision {
-    Arc::new(move || {
+    Arc::new(move |archive_id| {
+        // Only the saved chat, unless an earlier update is still missing.
+        let complete = SEARCH.needs_complete_pass();
+        let check = || {
+            security
+                .validate_lease(lease)
+                .map_err(|_| IndexError::Revoked)
+        };
         // Lock order matches refresh/rebuild_archive_index and
         // sync_index_after_import: disclosure (privacy reader) fence FIRST,
         // archive index write gate SECOND. The reverse order can deadlock
         // (AB-BA) against a queued redaction/forget.
-        let synced = writer.disclosure_fence().and_then(|_privacy| {
+        // A failure is kept in `SEARCH` and in the local log: Settings shows it.
+        let _ = SEARCH.update(complete, || {
+            let _privacy = writer.disclosure_fence()?;
             serialized_archive_index_writer(&index_write_gate, &security, lease, || {
                 let authority = writer.open_state_store()?;
                 let index = writer.open_index_store()?;
-                index.sync_vault_with_check(&writer, &authority, || {
-                    security
-                        .validate_lease(lease)
-                        .map_err(|_| IndexError::Revoked)
-                })?;
-                Ok(())
+                if complete {
+                    index.sync_vault_with_check(&writer, &authority, check)
+                } else {
+                    index.sync_vault_chat_with_check(&writer, &authority, archive_id, check)
+                }
             })
         });
-        if let Err(error) = synced {
-            app_log::record("MP_SEARCH_UPDATE_FAILED", error.code());
-        }
     })
 }
 

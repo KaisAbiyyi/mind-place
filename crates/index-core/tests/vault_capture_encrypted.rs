@@ -725,4 +725,10 @@ fn a_chat_with_a_picture_exports_text_that_says_the_picture_was_left_out() {
         .clone()
         .unwrap();
     assert!(store.asset(&saved.id, &name).is_ok());
+    // MP-R1-WP09.8 PERF-3: another chat that exists cannot open this picture.
+    let other = store
+        .save(parity_capture("gemini", "2026-12-15T04:00:00Z", None))
+        .unwrap();
+    assert_ne!(other.id, saved.id);
+    assert!(store.asset(&other.id, &name).is_err());
 }

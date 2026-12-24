@@ -38,6 +38,7 @@ export interface SettingsPageDeps extends Ui2PageContext {
 type Loaded<T> = { state: "loading" } | { state: "ready"; value: T } | { state: "failed" };
 
 const LOCALES = ["en", "id"] as const;
+const SEARCH_POLL_MS = 1500;
 
 /** Legacy (unencrypted) vaults upgrade by themselves; only encrypted ones need the owner. */
 type MigrationView = MigrationStatus | { kind: "notNeeded" };
@@ -59,6 +60,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
   let rebuilding = false;
   let notice: { kind: "ok" | "warn"; text: () => string } | null = null;
   let techOpen = false;
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
   let rebuildConfirm: Ui2InlineConfirmHandle | null = null;
   let recoveryConfirm: Ui2InlineConfirmHandle | null = null;
 
@@ -264,6 +266,12 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     if (stats.state === "failed") {
       return { tag: createUi2Tag(doc, { label: i18n.t("state.unknown"), tone: "muted" }), text: i18n.t("set.searchUnknown") };
     }
+    if (stats.value.update === "attention") {
+      return { tag: createUi2Tag(doc, { label: i18n.t("set.searchAttention"), tone: "warn" }), text: i18n.t("set.searchAttentionV") };
+    }
+    if (stats.value.update === "updating") {
+      return { tag: createUi2Tag(doc, { label: i18n.t("set.searchUpdating"), tone: "muted" }), text: i18n.t("set.searchUpdatingV") };
+    }
     return {
       tag: createUi2Tag(doc, { label: i18n.t("set.ready"), tone: "ok" }),
       text: i18n.t("set.searchReady", { chats: i18n.tPlural("count.chats", stats.value.sources) }),
@@ -435,6 +443,22 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     listener = nextListener;
     helper = nextHelper;
     paint();
+    followSearchUpdate();
+  }
+
+  /** While search is being updated, ask again until it says how that ended. */
+  function followSearchUpdate(): void {
+    clearTimeout(searchTimer);
+    if (!alive || stats.state !== "ready" || stats.value.update !== "updating") return;
+    searchTimer = setTimeout(() => {
+      void load("get_archive_index_stats", asIndexStats).then((next) => {
+        if (!alive || rebuilding) return;
+        const same = stats.state === "ready" && next.state === "ready" && stats.value.update === next.value.update;
+        stats = next;
+        if (!same) paint();
+        followSearchUpdate();
+      });
+    }, SEARCH_POLL_MS);
   }
 
   /** A legacy vault is never asked; everything else shows only what the backend answered. */
@@ -487,6 +511,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     destroy() {
       if (!alive) return;
       alive = false;
+      clearTimeout(searchTimer);
       unsubscribeLocale();
       unsubscribePreferences();
       backup.destroy();

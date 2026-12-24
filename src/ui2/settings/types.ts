@@ -8,7 +8,11 @@ export interface IndexStats {
   revisions: number;
   chunks: number;
   generation: number;
+  /** What search is doing: a failed update stays "attention" until a complete one succeeds. */
+  update: SearchUpdate;
 }
+
+export type SearchUpdate = "ready" | "updating" | "attention";
 
 export interface ListenerStatus {
   running: boolean;
@@ -40,7 +44,9 @@ export function asIndexStats(value: unknown): IndexStats | null {
   const chunks = count(raw.chunks);
   const generation = count(raw.generation);
   if (sources === null || revisions === null || chunks === null || generation === null) return null;
-  return { sources, revisions, chunks, generation };
+  // A rebuild answers with counts only, and only after it succeeded.
+  const update = raw.update === "updating" || raw.update === "attention" ? raw.update : "ready";
+  return { sources, revisions, chunks, generation, update };
 }
 
 export function asListenerStatus(value: unknown): ListenerStatus | null {

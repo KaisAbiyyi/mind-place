@@ -17,6 +17,7 @@ const EPOCH = 424242;
 const GENERATION = 987654;
 
 interface RigOptions {
+  update?: () => string;
   mode?: "encrypted" | "legacy";
   fail?: readonly string[];
   backup?: (args: Record<string, unknown>) => unknown;
@@ -43,7 +44,7 @@ function rig(options: RigOptions = {}) {
       case "get_security_status":
         return { configured: true, locked: false, epoch: EPOCH, retry_after_ms: 0, vault_mode: options.mode ?? "encrypted" } as T;
       case "get_archive_index_stats":
-        return { sources: 3, revisions: 55555, chunks: 77777, generation: GENERATION, inserted_revisions: 0 } as T;
+        return { sources: 3, revisions: 55555, chunks: 77777, generation: GENERATION, inserted_revisions: 0, update: options.update?.() ?? "ready" } as T;
       case "rebuild_archive_index": {
         const value = options.rebuild ? options.rebuild() : { sources: 4, revisions: 55556, chunks: 77778, generation: GENERATION + 1, inserted_revisions: 1 };
         if (value instanceof Error) throw value;
@@ -289,6 +290,28 @@ test("Rebuild search is a two-step and reports the result in words", async () =>
   assert.match(failed.page.element.textContent ?? "", /Could not rebuild search\. Your saved chats were not changed\./);
   assertNoRaw(defaultView(failed.page.element));
   failed.page.destroy();
+});
+
+test("search says when it is updating and when the last update failed, and follows it to the end", async () => {
+  const failed = rig({ update: () => "attention" });
+  await failed.settle();
+  assert.match(failed.rowText("Search"), /The last update failed, so new chats may be missing\. Rebuild search below\..*Needs attention/);
+  assert.equal(failed.control("rebuild")!.disabled, false);
+  failed.control("rebuild")!.click();
+  [...failed.page.element.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].find((b) => b.textContent?.trim() === "Rebuild")!.click();
+  await failed.settle();
+  assert.match(failed.rowText("Search"), /Search covers 4 chats\..*Ready/);
+  failed.page.destroy();
+
+  let now = "updating";
+  const busy = rig({ update: () => now });
+  await busy.settle();
+  assert.match(busy.rowText("Search"), /Adding your latest chats to search\..*Updating/);
+  now = "ready";
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+  await busy.settle();
+  assert.match(busy.rowText("Search"), /Search covers 3 chats\..*Ready/);
+  busy.page.destroy();
 });
 
 test("backend failures and malformed answers show Unknown, never a guess", async () => {

@@ -366,7 +366,8 @@ fn reclaim_dead_owner_descriptor(archive_root: &std::path::Path, own_port: u16) 
 /// answered (MP-R1-WP09.5 Part E). The desktop wires the incremental search
 /// index sync here. It is best-effort: it never changes the committed raw
 /// capture or its receipt, and it must stop on its own once the lease ends.
-pub(super) type AfterNewRevision = Arc<dyn Fn() + Send + Sync>;
+/// Its argument is the archive id of the chat that was saved.
+pub(super) type AfterNewRevision = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Tells the open window that a browser capture was committed, so the Archive
 /// list can reload. Metadata only: never a title, a message or a path.
@@ -402,7 +403,7 @@ impl NativeCaptureIpc {
             security,
             lease,
             commit_gate,
-            Arc::new(|| {}),
+            Arc::new(|_| {}),
         )
     }
 
@@ -560,7 +561,7 @@ impl NativeCaptureIpc {
                             continue;
                         }
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        let mut new_revision = false;
+                        let mut new_revision = None;
                         let mut committed = None;
                         let result = (|| -> Result<serde_json::Value, ()> {
                             security.validate_lease(lease).map_err(|_| ())?;
@@ -599,7 +600,7 @@ impl NativeCaptureIpc {
                             let provider = capture.provider.clone();
                             let receipt = writer.save(capture).map_err(|_| ())?;
                             security.validate_lease(lease).map_err(|_| ())?;
-                            new_revision = !receipt.unchanged;
+                            new_revision = (!receipt.unchanged).then(|| receipt.id.clone());
                             committed = Some(ArchiveUpdated {
                                 provider,
                                 archive_id: receipt.id.clone(),
@@ -674,11 +675,12 @@ impl NativeCaptureIpc {
                         }
                         // The browser already has its receipt. Index sync runs
                         // outside the commit gate and never on a lock/teardown.
-                        if new_revision
-                            && !terminate.load(Ordering::Acquire)
-                            && security.validate_lease(lease).is_ok()
-                        {
-                            after_new_revision();
+                        if let Some(archive_id) = new_revision {
+                            if !terminate.load(Ordering::Acquire)
+                                && security.validate_lease(lease).is_ok()
+                            {
+                                after_new_revision(&archive_id);
+                            }
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1609,8 +1611,8 @@ mod qualification {
             gate.clone(),
             lease,
             Arc::new(Mutex::new(())),
-            Arc::new(move || {
-                production();
+            Arc::new(move |archive_id| {
+                production(archive_id);
                 counted.fetch_add(1, Ordering::AcqRel);
             }),
         )
@@ -1697,7 +1699,7 @@ mod qualification {
         manifest.persist_new(&vault_root).unwrap();
         let writer = Arc::new(VaultCaptureStore::open(&vault_root, vault, &gate, lease).unwrap());
         // A committed revision so the sync has to read through the fence.
-        writer.save(synthetic_capture()).unwrap();
+        let saved = writer.save(synthetic_capture()).unwrap();
         let index_gate = Arc::new(Mutex::new(()));
         let hook =
             crate::post_capture_index_sync(writer.clone(), index_gate.clone(), gate.clone(), lease);
@@ -1705,7 +1707,7 @@ mod qualification {
         let redaction = VaultWriterFence::privacy(&vault_root).unwrap();
         let (done_tx, done_rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            hook();
+            hook(&saved.id);
             done_tx.send(()).unwrap();
         });
         // The hook is now parked on the disclosure fence.

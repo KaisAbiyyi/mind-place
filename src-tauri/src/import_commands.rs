@@ -731,6 +731,10 @@ fn map_vault_import_result(
     gate: &SecurityGate,
     lease: UnlockLease,
 ) -> Result<VaultImportReceipt, String> {
+    if matches!(&result, Ok(receipt) if receipt.index_sync == IndexSyncOutcome::Failed) {
+        // The chats are saved, but search may miss them. Settings says so.
+        crate::search_state::SEARCH.record_failure("MP_IMPORT_INDEX_SYNC");
+    }
     result.map_err(|error| match error {
         IndexError::Revoked => {
             if gate.validate_lease(lease).is_ok() {

@@ -19,6 +19,14 @@ impl CipherKey {
     pub(crate) fn validate_lease(&self) -> bool {
         self.gate.validate_lease(self.lease).is_ok()
     }
+    /// The full scan of this database already passed under this unlock.
+    pub fn scan_passed(&self, path: &std::path::Path) -> bool {
+        self.gate.database_scan_passed(self.lease, path)
+    }
+    pub fn record_scan(&self, path: &std::path::Path, reports_before: u64) {
+        self.gate
+            .record_database_scan(self.lease, path, reports_before);
+    }
     pub fn new(raw: [u8; 32], gate: &SecurityGate, lease: UnlockLease) -> Arc<Self> {
         Arc::new(Self {
             material: Zeroizing::new(raw),
