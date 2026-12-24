@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_log;
+mod auto_lock;
 #[cfg(windows)]
 mod browser_registration;
 mod cloud_gateway;
@@ -1173,6 +1174,11 @@ async fn unlock_security(
                 return Err("MP_APP_SHUTTING_DOWN".to_owned());
             }
             let secret = Zeroizing::new(secret);
+            // MP-SEC-13: a password change cut short by a crash is finished
+            // before any password is checked.
+            security
+                .finish_password_change(&vault_root)
+                .map_err(security_error)?;
             let status = security.unlock(secret.as_bytes()).map_err(security_error)?;
             let lease = security.require_unlocked().map_err(security_error)?;
             if shutdown_requested.load(Ordering::Acquire) {
@@ -1197,12 +1203,11 @@ async fn unlock_security(
                 return Err("MP_VAULT_INCOMPLETE_FIRST_RUN".to_owned());
             }
             let opened = (|| -> Result<Arc<VaultCaptureStore>, String> {
-                let manifest = mind_place_security::vault::VaultManifest::read(&vault_root)
+                // Needs the password and this Windows account; an older vault
+                // is re-wrapped here.
+                let crypto = security
+                    .open_vault(lease, secret.as_bytes(), &vault_root)
                     .map_err(security_error)?;
-                let crypto = mind_place_security::vault::CryptoVault::restore_with_dpapi(
-                    &security, lease, &manifest,
-                )
-                .map_err(security_error)?;
                 let adapter = VaultCaptureStore::open(&vault_root, crypto, &security, lease)
                     .map_err(|error| format!("{}:{}", error.code(), error))?;
                 Ok(Arc::new(adapter))
@@ -1307,6 +1312,12 @@ fn retire_owner_handles(state: &AppState) {
     // every further publication (E_AUTHORIZATION).
     import_commands::retire(&state.running_import);
     forget_commands::clear_intents(&state.forget_intents);
+    // A first-run setup holds the new vault key in memory.
+    state
+        .pending_vault
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
     state.document_refresh.deactivate_all();
     state
         .vault
@@ -1928,6 +1939,7 @@ fn open_window(app: &mut tauri::App, profile: Profile) -> Result<(), Box<dyn std
                     && url.origin().ascii_serialization() == "http://127.0.0.1:1420")
         })
         .build()?;
+    auto_lock::start(app.handle());
     Ok(())
 }
 
@@ -2006,7 +2018,11 @@ fn main() {
             initialize_security,
             vault_commands::begin_vault_setup,
             vault_commands::resume_vault_setup,
-            vault_commands::unlock_vault_with_recovery,
+            vault_commands::reset_password_with_recovery,
+            vault_commands::change_password,
+            auto_lock::note_user_activity,
+            auto_lock::get_auto_lock_settings,
+            auto_lock::set_lock_with_windows,
             vault_commands::create_vault_online_backup,
             state_migration_commands::get_vault_state_migration_status,
             state_migration_commands::migrate_vault_state_with_backup,
@@ -2191,7 +2207,7 @@ mod document_authority_regression_tests {
 }
 
 #[cfg(test)]
-mod shutdown_race_regression_tests {
+pub(crate) mod shutdown_race_regression_tests {
     use super::*;
     use mind_place_capture_host::ipc::SessionDescriptor;
     use mind_place_security::vault::{CryptoVault, RecoverySecret, VaultManifest};
@@ -2199,8 +2215,8 @@ mod shutdown_race_regression_tests {
 
     const PASSWORD: &[u8] = b"synthetic-shutdown-concurrent-unlock";
 
-    struct Fixture {
-        state: AppState,
+    pub(crate) struct Fixture {
+        pub(crate) state: AppState,
         writer: Arc<VaultCaptureStore>,
         lease: UnlockLease,
         manifest: VaultManifest,
@@ -2209,7 +2225,7 @@ mod shutdown_race_regression_tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let home = tempfile::tempdir().unwrap();
             let archive_root = home.path().join("archive-v1");
             let vault_root = home.path().join("encrypted-vault-v1");
@@ -2258,7 +2274,7 @@ mod shutdown_race_regression_tests {
             }
         }
 
-        fn publish(&self) -> Result<(), String> {
+        pub(crate) fn publish(&self) -> Result<(), String> {
             publish_owner_capture(
                 self.state.archive_root.clone(),
                 self.writer.clone(),
@@ -2273,7 +2289,7 @@ mod shutdown_race_regression_tests {
             )
         }
 
-        fn descriptor_path(&self) -> PathBuf {
+        pub(crate) fn descriptor_path(&self) -> PathBuf {
             self._home.path().join("capture-ipc-v1.json")
         }
 

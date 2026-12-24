@@ -131,6 +131,7 @@ pub(super) async fn migrate_vault_state_with_backup(
     // The outcome is decided under the Lock gate, so no trailing
     // `finish_unlocked` is applied (it could misreport a committed migration).
     tauri::async_runtime::spawn_blocking(move || {
+        let _busy = crate::auto_lock::hold_idle_lock();
         let authority = LockAuthority {
             gate: &gate,
             ready: &ready,

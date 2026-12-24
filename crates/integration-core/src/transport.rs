@@ -527,6 +527,10 @@ async fn dispatch_parsed_request(
         if !active_for_task.load(Ordering::Acquire) || ctx.security.validate_lease(lease).is_err() {
             return error(403);
         }
+        // A connected agent is use: it postpones the idle lock (MP-SEC-13).
+        if matches!(reply.status, 200 | 202) {
+            ctx.security.note_use();
+        }
         wire(reply.status, reply.body)
     });
     match task.await {
@@ -994,6 +998,31 @@ mod tests {
                 "arguments": { "queries": [query] }
             }
         })
+    }
+
+    #[tokio::test]
+    async fn only_an_authenticated_agent_request_counts_as_use() {
+        let f = setup_concurrency_fixture();
+        let ask = |token: String| {
+            dispatch_parsed_request(
+                f.ctx.clone(),
+                Zeroizing::new(token),
+                search_rpc("alpha-secret-phrase"),
+                mcp::CLAUDE_LEGACY.to_string(),
+                None,
+                None,
+            )
+        };
+        let idle = || f.security.idle_for(std::time::Instant::now()).unwrap();
+        let wait = Duration::from_millis(400);
+        std::thread::sleep(wait);
+        let (status, _) = read_wire_body(ask("not-a-token".into()).await).await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(idle() >= wait, "a refused request is not use");
+        let before = idle();
+        let (status, _) = read_wire_body(ask(f.token_a.clone()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(idle() < before);
     }
 
     #[tokio::test]

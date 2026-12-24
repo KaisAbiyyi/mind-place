@@ -773,6 +773,10 @@ async fn mcp_post(ctx: &Ctx, request: Request<Incoming>) -> Wire {
                 )
             }
         };
+        // A connected agent is use: it postpones the idle lock (MP-SEC-13).
+        if matches!(reply.status, 200 | 202) {
+            ctx.security.note_use();
+        }
         if let Some(hook) = &ctx.hook {
             hook();
         }
