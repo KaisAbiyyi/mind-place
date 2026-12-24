@@ -1,5 +1,6 @@
 import type { Invoke } from "../../reader.js";
 import type { Ui2I18nController } from "../i18n/index.js";
+import type { Ui2Navigate, Ui2OpenRequest } from "../shell/page.js";
 import { UI2_SHELL_DESTINATIONS } from "../shell/routes.js";
 import { createUi2ChipGroup, createUi2Dialog, type Ui2DialogHandle } from "../ui-kit/index.js";
 import { MAX_QUERY_CHARS, chatRows, fileRows, mapRows, memoryRows, type SearchGroup, type SearchRow } from "./types.js";
@@ -9,8 +10,8 @@ export interface Ui2GlobalSearchDeps {
   i18n: Ui2I18nController;
   /** Epoch-fenced native call. Without it only the Go to group is offered. */
   invoke?: Invoke;
-  /** Goes to a destination by its static path; records never enter the URL. */
-  navigate(path: string): void;
+  /** Goes to a destination by its static path; a chosen record is handed over in memory, never in the URL. */
+  navigate: Ui2Navigate;
   /** The map page's display name (the shell decides it). */
   mapLabel?: () => string;
   debounceMs?: number;
@@ -33,6 +34,7 @@ interface Option {
   title: string;
   meta: string;
   path: string;
+  open?: Ui2OpenRequest;
 }
 
 /** Backend caps for curated memory (128) and map (64) find text. */
@@ -41,6 +43,9 @@ const MAX_MAP_FIND_CHARS = 64;
 const RESULT_LIMIT = 20;
 const ORDER: readonly SearchGroup[] = ["mem", "chats", "map", "files"];
 const GROUP_PATH: Record<SearchGroup, string> = { mem: "/memory", chats: "/archive", map: "/constellation", files: "/sources" };
+
+/** Shared files have no page of their own, so they open Sources. */
+const GROUP_KIND: Partial<Record<SearchGroup, Ui2OpenRequest["kind"]>> = { mem: "memory", chats: "chat", map: "map" };
 
 let listCounter = 0;
 
@@ -218,7 +223,13 @@ export function createUi2GlobalSearch(deps: Ui2GlobalSearchDeps): Ui2GlobalSearc
         if (result.rows.length === 0) continue;
         anyRows = true;
         const items = result.rows.slice(0, per).map((row) => {
-          const option: Option = { title: row.title || i18n.t("q.untitled"), meta: row.meta, path: GROUP_PATH[group] };
+          const kind = GROUP_KIND[group];
+          const option: Option = {
+            title: row.title || i18n.t("q.untitled"),
+            meta: row.meta,
+            path: GROUP_PATH[group],
+            ...(kind && row.id ? { open: { kind, id: row.id } } : {}),
+          };
           options.push(option);
           return optionElement(option, options.length - 1);
         });
@@ -287,7 +298,8 @@ export function createUi2GlobalSearch(deps: Ui2GlobalSearchDeps): Ui2GlobalSearc
     const option = options[index];
     if (!option) return;
     dialog.close();
-    deps.navigate(option.path);
+    if (option.open) deps.navigate(option.path, option.open);
+    else deps.navigate(option.path);
   }
 
   input.addEventListener("input", () => {

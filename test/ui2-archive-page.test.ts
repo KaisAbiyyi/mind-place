@@ -8,7 +8,7 @@ import { createArchivePage } from "../src/ui2/chats/page.js";
 import { createI18nController } from "../src/ui2/i18n/index.js";
 import { fenceUi2EpochInvoke, mountUi2Shell } from "../src/ui2/shell/shell.js";
 import { createUi2Pages } from "../src/ui2/shell/pages.js";
-import type { Ui2PageDetail } from "../src/ui2/shell/page.js";
+import type { Ui2OpenRequest, Ui2PageDetail } from "../src/ui2/shell/page.js";
 
 const sid = (n: number) => `src:v1:${n.toString(16).padStart(64, "0")}`;
 const snap = (n: number) => n.toString(16).padStart(64, "0");
@@ -69,6 +69,7 @@ interface RigOptions {
   readGate?: Promise<void>;
   clipboard?: "ok" | "reject" | "missing";
   withShellHooks?: boolean;
+  open?: Ui2OpenRequest;
   archiveUpdates?: (listener: () => void) => () => void;
   /** Extra command handlers (import commands and status). */
   extra?: Record<string, (args: Record<string, unknown>) => Promise<unknown> | unknown>;
@@ -128,6 +129,7 @@ function rig(options: RigOptions = {}) {
     i18n,
     invoke,
     ...(options.archiveUpdates ? { archiveUpdates: options.archiveUpdates } : {}),
+    ...(options.open ? { open: options.open } : {}),
     ...(options.clipboard === "missing"
       ? {}
       : {
@@ -196,6 +198,28 @@ test("lists saved chats with provider chips, one calm row each, and no identifie
   assert.equal(r.rows().length, 0);
   assert.match(r.page.element.textContent ?? "", /No chats from Gemini yet/);
   r.page.destroy();
+});
+
+test("a chat chosen elsewhere opens at once, Back leads to the list, and a forgotten one leaves the list", async () => {
+  const { s, conv } = oneChat();
+  const summaries = [summary(2), s];
+  const r = rig({ summaries, conversations: { [s.id]: conv }, open: { kind: "chat", id: s.id } });
+  await r.settle();
+  assert.deepEqual(r.calls.filter((call) => call.command === "read_conversation").map((call) => call.args.id), [s.id]);
+  assert.match(r.page.element.textContent ?? "", /What would you like to try first\?/);
+  r.details.at(-1)!.onBack();
+  await r.settle();
+  assert.equal(r.rows().length, 2);
+  r.button("Refresh")?.click();
+  await r.settle();
+  assert.equal(r.calls.filter((call) => call.command === "read_conversation").length, 1, "reading the list again does not open it again");
+  r.page.destroy();
+
+  const gone = rig({ summaries, open: { kind: "chat", id: sid(9) } });
+  await gone.settle();
+  assert.equal(gone.rows().length, 2);
+  assert.equal(gone.calls.some((call) => call.command === "read_conversation"), false);
+  gone.page.destroy();
 });
 
 test("a provider found only in the archive gets its own chip", async () => {

@@ -1,6 +1,7 @@
 /**
  * MP-UI2-11: Global Search results, reduced to what a row may show. Guards drop
- * IDs, scores, virtual paths and versions here, so they never reach the DOM.
+ * scores, virtual paths and versions here, so they never reach the DOM. The ID of
+ * a chat or memory is kept only to open it (MP-R1-WP09.8, U6).
  */
 
 export type SearchGroup = "mem" | "chats" | "map" | "files";
@@ -8,6 +9,8 @@ export type SearchGroup = "mem" | "chats" | "map" | "files";
 export interface SearchRow {
   title: string;
   meta: string;
+  /** What to open when the row is chosen. It is never shown. */
+  id?: string;
 }
 
 export const MAX_TITLE_CHARS = 120;
@@ -25,6 +28,8 @@ function record(value: unknown): Record<string, unknown> | null {
 
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 
+const identity = (value: unknown): { id?: string } => (text(value) ? { id: text(value) } : {});
+
 /** `list_curated_memories`: one row per curated memory item. */
 export function memoryRows(value: unknown): SearchRow[] | null {
   const items = record(value)?.items;
@@ -39,6 +44,7 @@ export function memoryRows(value: unknown): SearchRow[] | null {
     out.push({
       title: clip(title, MAX_TITLE_CHARS),
       meta: clip(summary || topic, MAX_META_CHARS),
+      ...identity(row?.key),
     });
   }
   return out;
@@ -55,7 +61,7 @@ export function chatRows(value: unknown): SearchRow[] | null {
     const chat = text(hit.archive_id) || text(hit.source_id);
     if (!chat || seen.has(chat)) continue;
     seen.add(chat);
-    out.push({ title: clip(text(hit.title), MAX_TITLE_CHARS), meta: clip(text(hit.snippet), MAX_META_CHARS) });
+    out.push({ title: clip(text(hit.title), MAX_TITLE_CHARS), meta: clip(text(hit.snippet), MAX_META_CHARS), ...identity(hit.archive_id) });
   }
   return out;
 }
@@ -68,7 +74,7 @@ export function mapRows(value: unknown): SearchRow[] | null {
   for (const item of nodes) {
     const node = record(item);
     const title = text(node?.title);
-    if (title.trim()) out.push({ title: clip(title, MAX_TITLE_CHARS), meta: clip(text(node?.topic_name), MAX_META_CHARS) });
+    if (title.trim()) out.push({ title: clip(title, MAX_TITLE_CHARS), meta: clip(text(node?.topic_name), MAX_META_CHARS), ...identity(node?.key) });
   }
   return out;
 }

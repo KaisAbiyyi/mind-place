@@ -28,8 +28,8 @@ export function createUi2Pages(services: Ui2PageServices): Ui2PageMap {
         ...(services.clipboard ? { clipboard: services.clipboard } : {}),
         ...(services.archiveUpdates ? { archiveUpdates: services.archiveUpdates } : {}),
       }),
-    constellation: ({ doc, i18n }) =>
-      createConstellationPage({ doc, i18n, invoke: services.invoke }),
+    constellation: ({ doc, i18n, open }) =>
+      createConstellationPage({ doc, i18n, invoke: services.invoke, ...(open ? { open } : {}) }),
     sources: ({ doc, i18n }) => createSourcesPage({ doc, i18n, invoke: services.invoke }),
     connections: ({ doc, i18n }) =>
       createConnectionsPage({

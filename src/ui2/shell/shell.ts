@@ -5,7 +5,7 @@ import {
   createUi2Icon, createUi2Segmented, ensureUi2IconSprite,
 } from "../ui-kit/index.js";
 import { UI2_SHELL_DESTINATIONS, readUi2Hash, ui2HashForPath, resolveUi2Route, type Ui2ResolvedRoute } from "./routes.js";
-import type { Ui2PageDetail, Ui2PageHandle, Ui2PageMap } from "./page.js";
+import type { Ui2OpenRequest, Ui2PageDetail, Ui2PageHandle, Ui2PageMap } from "./page.js";
 import { createUi2SignInToast, type Ui2SignInToastHandle } from "./sign-in-toast.js";
 import { createUi2Preferences, type Ui2PreferencesController } from "./preferences.js";
 import { createUi2GlobalSearch } from "../search/global-search.js";
@@ -33,7 +33,7 @@ export interface Ui2ShellOptions {
 export interface Ui2ShellHandle {
   readonly i18n: Ui2I18nController;
   getRoute(): Ui2ResolvedRoute;
-  navigate(path: string): void;
+  navigate(path: string, open?: Ui2OpenRequest): void;
   destroy(): void;
 }
 
@@ -72,6 +72,8 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
   // Leaving the destination destroys it, so secrets a page holds never outlive it.
   let livePage: { destination: string; handle: Ui2PageHandle } | undefined;
   let signInToast: Ui2SignInToastHandle | undefined;
+  /** The record the next page opens; taken once when that page is created. */
+  let openRequest: Ui2OpenRequest | undefined;
   // The open record of the live page (a chat, for example), if the page set one.
   let pageDetail: Ui2PageDetail | null = null;
 
@@ -96,9 +98,11 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
     }
     if (livePage && livePage.destination !== route.destination) destroyLivePage();
     if (!livePage) {
+      const open = openRequest;
+      openRequest = undefined;
       livePage = {
         destination: route.destination,
-        handle: factory({ doc, i18n, setDetail: setPageDetail, navigate, preferences, lock: requestLock }),
+        handle: factory({ doc, i18n, setDetail: setPageDetail, navigate, preferences, lock: requestLock, ...(open ? { open } : {}) }),
       };
     }
     return livePage.handle;
@@ -135,13 +139,17 @@ export function mountUi2Shell(root: HTMLElement, options: Ui2ShellOptions): Ui2S
     if (restoreFocus) toggle?.focus();
   }
 
-  function navigate(path: string): void {
+  function navigate(path: string, open?: Ui2OpenRequest): void {
     if (disposed) return;
     const next = resolveUi2Route(path);
     if (!next.recognized) return;
     // Choosing the destination you are already on, while one of its records is
     // open, returns to the destination's own page.
-    if (pageDetail && next.path === route.path) {
+    if (open) {
+      // A chosen record always gets a fresh page, also on its own destination.
+      destroyLivePage();
+      openRequest = open;
+    } else if (pageDetail && next.path === route.path) {
       pageDetail.onBack();
       return;
     }

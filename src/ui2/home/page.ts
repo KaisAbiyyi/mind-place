@@ -50,7 +50,7 @@ function clip(text: string, max: number): string {
  * MP-UI2-11: Home. Memory first, then recent chats, then the setup checklist
  * (hidden once all four steps are done). Every count and step comes from a real
  * answer; a failed answer shows "—" or a retry line, never a guess or demo data.
- * Rows open their destination page; records are never put in the URL.
+ * Rows open the chat or memory itself; records are never put in the URL.
  */
 export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
   const { doc, i18n, invoke } = deps;
@@ -71,6 +71,8 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
   root.dataset.ui2Page = "home";
 
   const go = (path: string) => () => deps.navigate?.(path);
+  const goTo = (path: string, kind: "chat" | "memory", id: string | undefined) => () =>
+    id ? deps.navigate?.(path, { kind, id }) : deps.navigate?.(path);
 
   function control<T extends HTMLElement>(element: T, id: string): T {
     element.dataset.ui2Control = id;
@@ -120,7 +122,7 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
         createUi2ListRow(doc, {
           title: clip(memory.statement, MAX_TITLE_CHARS),
           meta: memory.topicName ? `${memory.topicName} · ${i18n.formatDate(memory.recordedAt)}` : i18n.formatDate(memory.recordedAt),
-          onClick: go("/memory"),
+          onClick: goTo("/memory", "memory", memory.key),
         }))));
     }
     return section;
@@ -151,7 +153,7 @@ export function createHomePage(deps: HomePageDeps): Ui2PageHandle {
             saved: i18n.t("home.chatSaved", { d: i18n.formatDate(chat.capturedAt) }),
           }),
           ...(chat.partial ? { tag: { label: i18n.t("home.partial"), tone: "warn" as const } } : {}),
-          onClick: go("/archive"),
+          onClick: goTo("/archive", "chat", chat.id),
         }))));
     }
     return section;

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 import type { Invoke } from "../src/reader.js";
 import { createI18nController } from "../src/ui2/i18n/index.js";
+import type { Ui2OpenRequest, Ui2PageContext, Ui2PageMap } from "../src/ui2/shell/page.js";
 import { createHomePage } from "../src/ui2/home/page.js";
 import { asMemories, asRecentChats, providerKey } from "../src/ui2/home/types.js";
 import { chatRows, clip, fileName, fileRows, mapRows, memoryRows } from "../src/ui2/search/types.js";
@@ -103,14 +104,15 @@ function homeRig(options: HomeOptions = {}) {
   const invoke = options.invokeWrap ? options.invokeWrap(raw) : raw;
   const i18n = createI18nController({ initialLocale: options.locale ?? "en", storage: { getItem: () => null, setItem: () => {} } });
   const went: string[] = [];
-  const page = createHomePage({ doc, i18n, invoke, navigate: (path) => { went.push(path); } });
+  const opened: Array<Ui2OpenRequest | undefined> = [];
+  const page = createHomePage({ doc, i18n, invoke, navigate: (path, open) => { went.push(path); opened.push(open); } });
   doc.getElementById("root")!.append(page.element);
   const settle = async () => {
     for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
   };
   const section = (name: string) => page.element.querySelector<HTMLElement>(`[data-ui2-section="${name}"]`);
   const control = (name: string) => page.element.querySelector<HTMLButtonElement>(`[data-ui2-control="${name}"]`);
-  return { dom, doc, page, calls, i18n, went, settle, section, control };
+  return { dom, doc, page, calls, i18n, went, opened, settle, section, control };
 }
 
 test("helpers keep only display fields", () => {
@@ -122,11 +124,11 @@ test("helpers keep only display fields", () => {
   assert.deepEqual(chatRows([
     { source_id: "s1", archive_id: "a1", snapshot_id: "x", message_id: "m1", part: 0, kind: "message", role: "user", title: "Capture host", snippet: "Rust gives memory safety", score: 0.912 },
     { source_id: "s1", archive_id: "a1", snapshot_id: "x", message_id: "m2", part: 0, kind: "message", role: "assistant", title: "Capture host", snippet: "again", score: 0.5 },
-  ]), [{ title: "Capture host", meta: "Rust gives memory safety" }], "one row per chat, no IDs or score");
+  ]), [{ title: "Capture host", meta: "Rust gives memory safety", id: "a1" }], "one row per chat, no score");
   assert.deepEqual(fileRows([{ uri: "docs/abc/Papers/notes.md", version_id: "v:1", section: "s", snippet: "the line", score: 1, extractor_revision: "r", warnings: [] }]),
     [{ title: "notes.md", meta: "the line" }]);
-  assert.deepEqual(mapRows({ nodes: [{ key: "node:1", title: "Capture host", topic_name: "Mind Place" }] }), [{ title: "Capture host", meta: "Mind Place" }]);
-  assert.deepEqual(memoryRows(CURATED_LIST([CURATED(1, "Stay local", 1, "Mind Place", "Runs on your device")])), [{ title: "Stay local", meta: "Runs on your device" }]);
+  assert.deepEqual(mapRows({ nodes: [{ key: "node:1", title: "Capture host", topic_name: "Mind Place" }] }), [{ title: "Capture host", meta: "Mind Place", id: "node:1" }]);
+  assert.deepEqual(memoryRows(CURATED_LIST([CURATED(1, "Stay local", 1, "Mind Place", "Runs on your device")])), [{ title: "Stay local", meta: "Runs on your device", id: CURATED(1, "", 1).key }]);
   assert.equal(memoryRows({}), null);
   assert.equal(asRecentChats([CHAT(1, "A", "x", "2026-01-01T00:00:00Z"), CHAT(2, "B", "x", "2026-02-01T00:00:00Z")], 1)?.[0]?.title, "B");
 });
@@ -158,6 +160,12 @@ test("Home: real counts, latest memories first, recent chats, the checklist, and
   r.control("setup-2")!.click();
   (r.section("chats")!.querySelector("button.ui2-list-row") as HTMLButtonElement).click();
   assert.deepEqual(r.went, ["/archive", "/connections", "/memory", "/archive", "/connections", "/archive"]);
+  assert.match(r.opened.at(-1)?.id ?? "", /^archive:/, "a chat row opens that chat");
+  assert.equal(r.opened.at(-1)?.kind, "chat");
+  (r.section("memories")!.querySelector("button.ui2-list-row") as HTMLButtonElement).click();
+  assert.equal(r.went.at(-1), "/memory");
+  assert.match(r.opened.at(-1)?.id ?? "", /^mind-place\/decision/, "a memory row opens that memory");
+  assert.deepEqual(r.opened.slice(0, 5), [undefined, undefined, undefined, undefined, undefined], "the other controls open a page");
   r.page.destroy();
 
   const done = homeRig({ registered: true, mcp: true });
@@ -238,7 +246,7 @@ interface SearchOptions {
   gate?: Promise<void>;
 }
 
-function searchRig(options: SearchOptions = {}) {
+function searchRig(options: SearchOptions = {}, pages: Ui2PageMap = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { pretendToBeVisual: true, url: "http://localhost/#ui2=%2Fconnections" });
   const doc = dom.window.document;
   Object.assign(globalThis, { document: doc, window: dom.window });
@@ -272,7 +280,7 @@ function searchRig(options: SearchOptions = {}) {
   };
   const invoke = fenceUi2EpochInvoke(raw, () => current);
   const i18n = createI18nController({ initialLocale: "en", storage: { getItem: () => null, setItem: () => {} } });
-  const shell = mountUi2Shell(doc.getElementById("root")!, { onLock() {}, i18n, search: invoke, searchDebounceMs: 0, pages: {} });
+  const shell = mountUi2Shell(doc.getElementById("root")!, { onLock() {}, i18n, search: invoke, searchDebounceMs: 0, pages });
   const settle = async () => {
     for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
   };
@@ -351,6 +359,35 @@ test("Search: keyboard moves through results, Enter opens the destination, Escap
   focusables.at(-1)!.focus();
   r.dialog().dispatchEvent(new r.dom.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
   assert.ok(r.dialog().contains(r.doc.activeElement), "focus is trapped");
+  r.shell.destroy();
+});
+
+test("Search opens the exact chat, memory or map item, and no ID enters the URL", async () => {
+  const seen: Array<{ page: string; open: Ui2OpenRequest | undefined }> = [];
+  let destroyed = 0;
+  const page = (name: string) => ({ doc, open }: Ui2PageContext) => {
+    seen.push({ page: name, open });
+    return { element: doc.createElement("div"), destroy() { destroyed += 1; } };
+  };
+  const r = searchRig({}, { memory: page("memory"), archive: page("archive"), constellation: page("map"), sources: page("sources") });
+  const pick = async (label: string) => {
+    r.ctrlK();
+    r.type("rust");
+    await r.settle();
+    const group = [...r.dialog().querySelectorAll(".ui2-search-group")].find((el) => el.querySelector(".ui2-search-group-label")?.textContent === label)!;
+    group.querySelector<HTMLElement>('[role="option"]')!.click();
+    return seen.at(-1);
+  };
+  assert.deepEqual(await pick("Archive"), { page: "archive", open: { kind: "chat", id: `archive:${HEX(1)}` } });
+  assert.deepEqual(await pick("Archive"), { page: "archive", open: { kind: "chat", id: `archive:${HEX(1)}` } });
+  assert.equal(seen.length, 2, "choosing a chat while Archive is open opens it too");
+  assert.equal(destroyed, 1, "and the earlier page is gone");
+  assert.deepEqual(await pick("Memory"), { page: "memory", open: { kind: "memory", id: CURATED(1, "", 1).key } });
+  assert.deepEqual(await pick("Constellation"), { page: "map", open: { kind: "map", id: `node:${HEX(3)}` } });
+  assert.deepEqual(await pick("Files"), { page: "sources", open: undefined });
+  r.shell.navigate("/archive");
+  assert.deepEqual(seen.at(-1), { page: "archive", open: undefined }, "a request is used once");
+  assert.doesNotMatch(r.dom.window.location.href, /archive:|mind-place|node:|[0-9a-f]{16}/);
   r.shell.destroy();
 });
 
