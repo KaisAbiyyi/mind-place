@@ -80,6 +80,9 @@ other high finding, a different advisory, a published fix, an expired or malform
 This is not an independent review and not an assertion that the package is safe; it only lets the unrelated
 supply-chain gate be read for its other findings. Removal on upstream patch or at expiry is required.
 
+**2026-12-24 (MP-R1-WP09.8):** the entry expired on 2026-12-18 and was removed. `npm audit` reports no
+vulnerabilities with the current lock, so no advisory is accepted today.
+
 ## CodeQL — untriaged findings in unchanged source
 
 The first JS/TS `security-extended` scan reported eight findings at checkpoint
