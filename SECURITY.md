@@ -18,7 +18,7 @@ A new archive is encrypted on disk. Its key is wrapped under the owner password 
 
 What this does not stop: malware that runs while the archive is unlocked, or that records the password as it is typed.
 
-AI tools can read the archive only after the owner approves each one. Tools on this computer use a local connection. Web tools use an optional remote connection that is off by default and closes when the app locks. Web tools added that way read every saved chat except the ones the owner keeps private, once the owner confirms sharing for that tool. A hosted ChatGPT connection is separate and reads only the chats the owner chose for it. Obvious secrets are masked before an answer leaves the computer. Masking recognizes common shapes only; it is not a guarantee.
+AI tools can read the archive only after the owner approves each one. Tools on this computer use a local connection. Web tools use an optional remote connection that is off by default and closes when the app locks. Web tools added that way read every saved chat except the ones the owner keeps private, once the owner confirms sharing for that tool. Obvious secrets are masked before an answer leaves the computer that way. Masking recognizes common shapes only; it is not a guarantee. A hosted ChatGPT connection, which the packaged app does not include, is separate: it reads only the chats the owner chose for it, without masking.
 
 A link in a saved chat opens in the default browser, and only for `http` and `https`. The local log `mind-place.log` holds times and error codes, never chat text, titles, passwords or keys.
 
