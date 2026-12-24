@@ -1,8 +1,9 @@
 //! What Settings may truthfully say about search (MP-R1-WP09.8, U8), and
 //! whether the next update may look at one chat only.
 //!
-//! Every update of the archive search index in this process goes through
-//! `update`. A failure is remembered until a complete pass succeeds.
+//! Desktop updates of the archive search index go through `update`. An import
+//! syncs on its own and only reports a failure, with `record_failure`. A failure
+//! is remembered until a complete pass succeeds.
 use mind_place_index::{IndexError, Result};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
