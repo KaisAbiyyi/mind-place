@@ -1563,14 +1563,35 @@ fn a_private_chat_looks_exactly_like_an_unknown_one() {
     );
     let nowhere = raw_call(&h, &cloud, "memory_search", json!({"queries":["zyzzyva"]}));
     assert_eq!(only_private, nowhere);
-    let shared = content(
-        &h,
-        &cloud,
-        "memory_search",
-        json!({"queries":["conversation", "rate limiting"], "limit": 1}),
-    );
-    assert_eq!(shared["candidate_count"], 1, "{shared}");
-    assert_eq!(shared["truncated"], false, "{shared}");
+    // A shared word answers as in an archive that never held the private
+    // chat: same hits, count and truncation. Scores are left out: bm25
+    // statistics cover the whole index, private chats included.
+    let never = Harness::new();
+    let never_cloud = never.new_web_app();
+    never.confirm(&never_cloud, &[]);
+    let search = |harness: &Harness, app: &CloudClient, limit: u32| {
+        let mut found = content(
+            harness,
+            app,
+            "memory_search",
+            json!({"queries":["conversation", "rate limiting"], "limit": limit}),
+        );
+        for hit in found["hits"].as_array_mut().unwrap() {
+            let hit = hit.as_object_mut().unwrap();
+            assert_eq!(hit["source_id"], h.source.as_str(), "{hit:?}");
+            hit.remove("score");
+            hit.remove("score_contributions");
+        }
+        found
+    };
+    for limit in [1, 10] {
+        assert_eq!(
+            search(&h, &cloud, limit),
+            search(&never, &never_cloud, limit),
+            "limit {limit}"
+        );
+    }
+    let shared = search(&h, &cloud, 1);
     let filtered = |source: &str| {
         raw_call(
             &h,
@@ -1927,4 +1948,66 @@ fn a_forgotten_chat_is_unreadable_and_unknown_to_a_confirmed_web_app() {
     let gone = fetch(&source);
     assert_eq!(gone.0, 400, "{:?}", gone.1);
     assert_eq!(gone, fetch(&format!("src:v1:{}", "0".repeat(64))));
+}
+
+/// Search timing with a growing private list (run by hand with `--ignored
+/// --nocapture`; synthetic chats, no assertion on time).
+#[test]
+#[ignore = "timing, run by hand"]
+fn private_list_search_timing() {
+    let h = Harness::new();
+    let ids: Vec<String> = (0..5_100)
+        .map(|n| {
+            let conversation = format!("timing-{n}");
+            h.archive
+                .save(Capture {
+                    schema_version: 1,
+                    provider: "chatgpt".into(),
+                    conversation_id: conversation.clone(),
+                    source_url: format!("https://chatgpt.com/c/{conversation}"),
+                    title: "Synthetic".into(),
+                    conversation_created_at: None,
+                    conversation_updated_at: None,
+                    captured_at: "2026-12-05T10:10:00Z".into(),
+                    capture_method: "manual-dom".into(),
+                    completeness: "complete".into(),
+                    warnings: vec![],
+                    messages: vec![Message {
+                        id: format!("msg-{n}"),
+                        role: "user".into(),
+                        text: format!("coffee grinder setting number {n}"),
+                        format: "plain".into(),
+                        authored_at: None,
+                        model: None,
+                        attachments: vec![],
+                    }],
+                })
+                .unwrap();
+            conversation_source_id("chatgpt", &conversation).unwrap()
+        })
+        .collect();
+    h.index.sync(&h.archive, &h.state).unwrap();
+    let cloud = h.new_web_app();
+    h.confirm(&cloud, &[]);
+    let mut marked = 0;
+    for private in [0, 100, 5_000] {
+        h.owner()
+            .set_private_sources(&ids[marked..private], &[])
+            .unwrap();
+        marked = private;
+        let mut times: Vec<_> = (0..7)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                content(
+                    &h,
+                    &cloud,
+                    "memory_search",
+                    json!({"query": "coffee grinder"}),
+                );
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        println!("private={private} median={:?} max={:?}", times[3], times[6]);
+    }
 }
