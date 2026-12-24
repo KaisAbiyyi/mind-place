@@ -16,6 +16,7 @@
 //! events with capability `read` (the audit CHECK cannot be widened without a
 //! schema change); they carry no source ids.
 use crate::clients::{audit, bump_policy, valid_hash};
+use crate::private_chats::{self, WebSharing, WEB_CLIENT_ID_PREFIX};
 use crate::source_redaction::source_is_redacted;
 use crate::{valid_id, ClientCapability, Result, StateError, StateStore};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -33,9 +34,11 @@ pub struct ClientReadScope {
     pub policy_revision: i64,
     /// Sorted, de-duplicated canonical source ids this client may read.
     pub sources: Vec<String>,
+    /// `Some` only for a web app registration (MP-ADR-018 Amendment 2).
+    pub web: Option<WebSharing>,
 }
 
-fn valid_source(id: &str) -> bool {
+pub(crate) fn valid_source(id: &str) -> bool {
     id.len() == 71
         && id.starts_with("src:v1:")
         && id[7..]
@@ -234,10 +237,21 @@ impl StateStore {
             return Ok(None);
         };
         let sources = read_sources(&tx, &client_id)?;
+        // Same snapshot as the revision. An unreadable list is an error: a web
+        // app then reads nothing at all.
+        let web = if client_id.starts_with(WEB_CLIENT_ID_PREFIX) {
+            Some(WebSharing {
+                confirmed: private_chats::sharing_confirmed(&tx, &client_id)?,
+                private: private_chats::load_private_sources(&tx)?,
+            })
+        } else {
+            None
+        };
         Ok(Some(ClientReadScope {
             client_id,
             policy_revision,
             sources,
+            web,
         }))
     }
 

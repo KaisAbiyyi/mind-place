@@ -30,9 +30,11 @@ mod memory_ranking;
 mod memory_writes;
 mod model_writes;
 mod ntfs;
+mod private_chats;
 mod private_scopes;
 mod source_forget;
 mod source_redaction;
+mod source_scope;
 mod topics;
 #[cfg(feature = "sqlcipher-preview")]
 pub mod vault_bootstrap;
@@ -99,12 +101,14 @@ pub use memory_writes::{MemoryWrite, MemoryWriteReceipt};
 pub use model_writes::{
     quarantine_scope_id, CredentialTier, ModelClaimProposal, QUARANTINE_SCOPE_PREFIX,
 };
+pub use private_chats::{WebSharing, MAX_PRIVATE_SOURCES, WEB_CLIENT_ID_PREFIX};
 pub use private_scopes::PrivateScope;
 pub use source_forget::{
     CuratedForgetImpact, ImportForgetImpact, ImportImpactHook, SourceForgetPreview,
     SourceForgetProgress,
 };
 pub use source_redaction::SourceRedactionReceipt;
+pub use source_scope::SourceScope;
 pub use topics::{
     valid_cnf_slug, AssertionSource, MembershipStatus, NewTopic, NewTopicMembership, Topic,
     TopicLifecycle, TopicMemberKind, TopicMemberRole, TopicMembership, TopicWorkStatus,

@@ -1,3 +1,4 @@
+use mind_place_state::SourceScope;
 use mind_place_state::{
     AssertionSource, AttrValue, CnfRecord, CuratedEdgeRel, CuratedNodeKind, CuratedNodeStatus,
     CurationProfile, EvidenceSpan, NewCurationGeneration, NewTopic, NewTopicMembership,
@@ -5,6 +6,7 @@ use mind_place_state::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 fn setup_store() -> (tempfile::TempDir, StateStore) {
     let dir = tempfile::tempdir().unwrap();
@@ -182,7 +184,7 @@ fn coverage_counts_distinguish_staged_published_retired_and_edges() {
                 offset: 0,
                 limit: 1,
             },
-            None,
+            SourceScope::All,
         )
         .unwrap();
     assert_eq!(page1.total_nodes, 2);
@@ -201,7 +203,7 @@ fn coverage_counts_distinguish_staged_published_retired_and_edges() {
                 offset: 0,
                 limit: 10,
             },
-            None,
+            SourceScope::All,
         )
         .unwrap();
     assert_eq!(page2.total_nodes, 1);
@@ -374,7 +376,7 @@ fn topic_index_and_coverage_hide_out_of_scope_sources_and_load_snapshot() {
                 offset: 0,
                 limit: 50,
             },
-            Some(std::slice::from_ref(&s1)),
+            SourceScope::Only(&BTreeSet::from([s1.clone()])),
         )
         .unwrap();
     assert_eq!(scoped.coverage.total_sources, 1);
@@ -535,7 +537,7 @@ fn topic_index_and_coverage_hide_redacted_sources_in_vault() {
                 offset: 0,
                 limit: 50,
             },
-            None,
+            SourceScope::All,
         )
         .unwrap();
     assert_eq!(index_after.nodes.len(), 1);
