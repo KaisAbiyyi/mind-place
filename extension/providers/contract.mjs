@@ -55,7 +55,9 @@ export function captureMatchesIdentity(adapter, identity, capture, automatic) {
         || Object.hasOwn(a, 'asset_path')
         || !optional(a.source_url, value => text(value, 32768))
         || !optional(a.data_url, value => text(value, 8 * 1024 * 1024 * 4 / 3 + 128))
-        || !optional(a.unavailable_reason, value => text(value, 2048))) return false;
+        || !optional(a.unavailable_reason, value => text(value, 2048))
+        || !optional(a.alt, value => text(value, 2048)) || !optional(a.caption, value => text(value, 2048))
+        || !optional(a.source_domain, value => text(value, 253))) return false;
     }
   }
   try { return bytes(JSON.stringify(c)) <= 31 * 1024 * 1024; }

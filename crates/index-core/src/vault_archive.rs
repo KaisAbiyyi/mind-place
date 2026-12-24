@@ -3,9 +3,9 @@
 //! native-host IPC and derived search indexing are fully ported and qualified.
 use crate::{documents::DocumentIndex, IndexError, IndexStore, Result};
 use mind_place_archive::{
-    archive_id, markdown, snapshot_identity, validate_live_capture, validate_stored_capture,
-    AssetResult, Capture, Conversation, ConversationSummary, ExportResult, SaveReceipt,
-    SnapshotSummary, MAX_CAPTURE_BYTES,
+    archive_id, markdown, original_conversation_date, snapshot_identity, validate_live_capture,
+    validate_stored_capture, AssetResult, Capture, Conversation, ConversationSummary, ExportResult,
+    SaveReceipt, SnapshotSummary, MAX_CAPTURE_BYTES,
 };
 use mind_place_security::{
     vault::{ContentKind, CryptoVault},
@@ -18,12 +18,20 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use zeroize::Zeroize;
+
+/// A chat's own date and its source, as shown in the library list.
+type ChatDate = (Option<String>, Option<String>);
+
+/// How many of a chat's newest stored copies are read to find its date when the
+/// newest one carries none (a partial re-save of an older window).
+const CHAT_DATE_LOOKBACK: i64 = 5;
 
 #[derive(Debug, Default)]
 pub(crate) struct BackupCatalogObjects {
@@ -171,6 +179,244 @@ CREATE TABLE catalog_counters(
 );
 ";
 
+/// How many longer copies a live save may open to find the one to show.
+const FULLER_COPY_LOOKBACK: i64 = 8;
+
+/// Whether `fuller` holds every message of `part`: same identity, role and
+/// normalized content, and no fewer attachments. Only Markdown formatting drift
+/// (block prefixes, list markers, table rules/pipes, emphasis/code wrappers,
+/// link URLs, backslash escapes, and whitespace) is normalized away; digits,
+/// letters, and non-Markdown operators/symbols stay significant.
+fn holds_every_message(fuller: &Capture, part: &Capture) -> bool {
+    let known: std::collections::HashMap<&str, &mind_place_archive::Message> = fuller
+        .messages
+        .iter()
+        .map(|message| (message.id.as_str(), message))
+        .collect();
+    part.messages.iter().all(|message| {
+        known.get(message.id.as_str()).is_some_and(|stored| {
+            stored.role == message.role
+                && stored.attachments.len() >= message.attachments.len()
+                && (stored.text == message.text
+                    || normalize_markdown_for_equivalence(&stored.text)
+                        == normalize_markdown_for_equivalence(&message.text))
+        })
+    })
+}
+
+fn is_markdown_rule_or_table_divider(line: &str) -> bool {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() >= 3 {
+        let mut chars = compact.chars();
+        if let Some(first) = chars.next() {
+            if matches!(first, '-' | '*' | '_') && chars.all(|c| c == first) {
+                return true;
+            }
+        }
+    }
+    compact.contains('|')
+        && compact.contains('-')
+        && compact.chars().all(|c| matches!(c, '|' | '-' | ':'))
+}
+
+fn strip_markdown_block_prefixes(mut line: &str) -> &str {
+    loop {
+        line = line.trim_start();
+        if let Some(fence_char) = line.chars().next().filter(|&c| c == '`' || c == '~') {
+            let count = line.chars().take_while(|&c| c == fence_char).count();
+            if count >= 3 {
+                line = &line[count..];
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest;
+            continue;
+        }
+        let hashes = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = &line[hashes..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                line = rest;
+                continue;
+            }
+        }
+        if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+            .or_else(|| line.strip_prefix("-\t"))
+            .or_else(|| line.strip_prefix("*\t"))
+            .or_else(|| line.strip_prefix("+\t"))
+        {
+            line = rest;
+            continue;
+        }
+        let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits) {
+            let rest = &line[digits..];
+            if let Some(after_dot) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+                if after_dot.starts_with(' ') || after_dot.starts_with('\t') {
+                    line = after_dot;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    line.trim()
+}
+
+fn is_markdown_escapable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\\' | '`'
+            | '*'
+            | '_'
+            | '['
+            | ']'
+            | '<'
+            | '>'
+            | '~'
+            | '|'
+            | '#'
+            | '+'
+            | '-'
+            | '.'
+            | '!'
+            | '('
+            | ')'
+            | '&'
+    )
+}
+
+fn find_markdown_link(chars: &[char], start: usize) -> Option<(usize, usize, usize)> {
+    // Expects chars[start] == '['. Returns (label_end, url_start, close_paren_index).
+    let mut i = start + 1;
+    let mut label_end = None;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '[' {
+            return None;
+        }
+        if chars[i] == ']' {
+            label_end = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let label_end = label_end?;
+    if label_end + 1 >= chars.len() || chars[label_end + 1] != '(' {
+        return None;
+    }
+    let url_start = label_end + 2;
+    let mut j = url_start;
+    while j < chars.len() {
+        if chars[j].is_whitespace() {
+            return None;
+        }
+        if chars[j] == ')' {
+            return (j > url_start).then_some((label_end, url_start, j));
+        }
+        j += 1;
+    }
+    None
+}
+
+fn strip_markdown_inline_formatting(line: &str, is_table_row: bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() && is_markdown_escapable(chars[i + 1]) {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '[' {
+            if let Some((label_end, url_start, close_paren)) = find_markdown_link(&chars, i) {
+                let label: String = chars[i + 1..label_end].iter().collect();
+                let normalized_label = strip_markdown_inline_formatting(&label, is_table_row);
+                if normalized_label.trim().is_empty() {
+                    out.extend(&chars[url_start..close_paren]);
+                } else {
+                    out.push_str(&normalized_label);
+                }
+                i = close_paren + 1;
+                continue;
+            }
+        }
+        if ch == '`' {
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len()
+            && ((ch == '*' && chars[i + 1] == '*')
+                || (ch == '_' && chars[i + 1] == '_')
+                || (ch == '~' && chars[i + 1] == '~'))
+        {
+            i += 2;
+            continue;
+        }
+        if ch == '*' || ch == '_' {
+            let prev = i.checked_sub(1).map(|idx| chars[idx]);
+            let next = chars.get(i + 1).copied();
+            let between_alnum =
+                prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric);
+            let between_space =
+                prev.is_none_or(char::is_whitespace) && next.is_none_or(char::is_whitespace);
+            if !between_alnum && !between_space {
+                i += 1;
+                continue;
+            }
+        }
+        if is_table_row && ch == '|' {
+            let prev = i.checked_sub(1).map(|idx| chars[idx]);
+            let next = chars.get(i + 1).copied();
+            if prev != Some('|') && next != Some('|') {
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn normalize_markdown_for_equivalence(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || is_markdown_rule_or_table_divider(line) {
+            continue;
+        }
+        line = strip_markdown_block_prefixes(line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(stripped) = line.strip_suffix('\\') {
+            if !stripped.ends_with('\\') {
+                line = stripped.trim_end();
+            }
+        }
+        let is_table_row = line.starts_with('|') && line.ends_with('|');
+        let normalized_line = strip_markdown_inline_formatting(line, is_table_row);
+        for word in normalized_line.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
+}
+
 /// Where an archived snapshot came from (design §4.3, §6). `Unknown` (an
 /// object that could not be read during the v3 migration) is protected like
 /// `Live`: it is never displaced as the current revision.
@@ -212,6 +458,10 @@ pub struct VaultCaptureStore {
     pub(crate) gate: SecurityGate,
     pub(crate) lease: UnlockLease,
     cipher: Arc<CipherKey>,
+    /// Chat dates per `(archive_id, current snapshot)`. The catalogue has no
+    /// date column; stored copies are immutable, so each is decrypted once per
+    /// unlock. Held in memory only and dropped with the session at Lock.
+    chat_dates: Mutex<HashMap<(String, String), ChatDate>>,
 }
 
 /// A read may open a writable SQLCipher pager for WAL configuration. Keep
@@ -262,6 +512,7 @@ impl VaultCaptureStore {
             gate: gate.clone(),
             lease,
             cipher,
+            chat_dates: Mutex::new(HashMap::new()),
         };
         {
             let _fence =
@@ -667,6 +918,15 @@ impl VaultCaptureStore {
         format!("capture/{archive_id}/{snapshot_id}")
     }
 
+    /// Identity of one content-addressed inline image of a live capture
+    /// (MP-R1-WP09.5 Part E). Sealed as an `Archive` object whose AEAD binding
+    /// and keyed filename are separated from capture objects by this prefix
+    /// and bound to its conversation, so an asset can never be read through
+    /// another conversation or mistaken for capture evidence.
+    pub(crate) fn asset_identity(archive_id: &str, name: &str) -> String {
+        format!("asset/{archive_id}/{name}")
+    }
+
     /// Map an archive conversation back to its versioned state authority.
     /// Unindexed legacy import types have no provider canonical identity here;
     /// migration/unsupported-provider policy is a separate release gate.
@@ -740,6 +1000,33 @@ impl VaultCaptureStore {
         }
         // One shared identity implementation for both stores (archive-core).
         let id = archive_id(&capture.provider, &capture.conversation_id);
+        // Part E: a live capture's safe inline raster images become encrypted,
+        // content-addressed asset objects, exactly like `ArchiveStore::save`.
+        // Every image is verified before anything is written. The browser never
+        // supplies an archive path. A consented migration stays byte-exact.
+        let mut assets: Vec<(String, Vec<u8>)> = Vec::new();
+        if !migration {
+            let mut total = 0usize;
+            for message in &mut capture.messages {
+                for attachment in &mut message.attachments {
+                    if attachment.asset_path.is_some() {
+                        return Err(IndexError::InvalidEvidence);
+                    }
+                    if let Some(data) = attachment.data_url.take() {
+                        let (name, bytes) =
+                            mind_place_archive::decode_inline_image(&data, &attachment.mime_type)?;
+                        total = total.saturating_add(bytes.len());
+                        if total > mind_place_archive::MAX_INLINE_IMAGE_TOTAL_BYTES {
+                            return Err(IndexError::InvalidEvidence);
+                        }
+                        attachment.asset_path = Some(name.clone());
+                        if !assets.iter().any(|(known, _)| known == &name) {
+                            assets.push((name, bytes));
+                        }
+                    }
+                }
+            }
+        }
         // Observation timestamps do not mint a new immutable revision.
         let mut normalized = capture.clone();
         normalized.captured_at.clear();
@@ -783,12 +1070,15 @@ impl VaultCaptureStore {
             .is_some()
         {
             if !migration {
+                let shown = self
+                    .fuller_live_copy(&db, &id, &capture)?
+                    .unwrap_or_else(|| snapshot_id.clone());
                 let tx = db.transaction()?;
                 tx.execute(
                     "INSERT INTO vault_current_snapshots(archive_id,snapshot_id)
                      VALUES(?1,?2)
                      ON CONFLICT(archive_id) DO UPDATE SET snapshot_id=excluded.snapshot_id",
-                    params![id, snapshot_id],
+                    params![id, shown],
                 )?;
                 self.gate
                     .validate_lease(self.lease)
@@ -810,6 +1100,21 @@ impl VaultCaptureStore {
             return Err(IndexError::InvalidEvidence);
         }
         let storage = self.storage()?;
+        // Assets are published before the capture that references them, so a
+        // committed revision never points at a missing image. Identical bytes
+        // adopt the existing object; a crash leaves only unreferenced
+        // ciphertext that the next identical save adopts.
+        for (name, bytes) in &assets {
+            storage
+                .write_immutable(
+                    &self.gate,
+                    self.lease,
+                    ContentKind::Archive,
+                    Self::asset_identity(&id, name).as_bytes(),
+                    bytes,
+                )
+                .map_err(|_| IndexError::InvalidEvidence)?;
+        }
         let previous_current_identity = if migration {
             db.query_row(
                 "SELECT capture.identity
@@ -888,6 +1193,14 @@ impl VaultCaptureStore {
         } else {
             false
         };
+        // A live save shows the fullest copy that still holds everything just
+        // saved, so a small automatic save never hides a longer manual one.
+        let shown = if migration {
+            snapshot_id.clone()
+        } else {
+            self.fuller_live_copy(&db, &id, &capture)?
+                .unwrap_or_else(|| snapshot_id.clone())
+        };
         let tx = db.transaction()?;
         tx.execute(
             "INSERT INTO vault_captures(
@@ -932,7 +1245,7 @@ impl VaultCaptureStore {
                 "INSERT INTO vault_current_snapshots(archive_id,snapshot_id)
                  VALUES(?1,?2)
                  ON CONFLICT(archive_id) DO UPDATE SET snapshot_id=excluded.snapshot_id",
-                params![id, snapshot_id],
+                params![id, shown],
             )?;
         }
         self.gate
@@ -948,6 +1261,58 @@ impl VaultCaptureStore {
             completeness: capture.completeness,
             warnings: capture.warnings,
         })
+    }
+
+    /// The longest stored copy of this chat that has more messages than
+    /// `incoming` and holds every one of them, or `None` when `incoming` adds
+    /// something no longer copy has. Every copy stays stored either way; this
+    /// only decides which one is shown. Imports are never considered, and a
+    /// copy that cannot be read is skipped rather than failing the save.
+    fn fuller_live_copy(
+        &self,
+        db: &Connection,
+        archive_id: &str,
+        incoming: &Capture,
+    ) -> Result<Option<String>> {
+        let candidates = db
+            .prepare(
+                "SELECT c.snapshot_id,c.identity FROM vault_captures c
+                 JOIN vault_capture_origin o
+                   ON o.archive_id=c.archive_id AND o.snapshot_id=c.snapshot_id
+                 WHERE c.archive_id=?1 AND c.message_count>?2 AND o.origin<>'import'
+                 ORDER BY c.message_count DESC,c.captured_at DESC,c.snapshot_id DESC
+                 LIMIT ?3",
+            )?
+            .query_map(
+                params![
+                    archive_id,
+                    incoming.messages.len() as i64,
+                    FULLER_COPY_LOOKBACK
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let storage = self.storage()?;
+        for (snapshot_id, identity) in candidates {
+            let Ok(bytes) = storage.read(
+                &self.gate,
+                self.lease,
+                ContentKind::Archive,
+                identity.as_bytes(),
+            ) else {
+                continue;
+            };
+            let Ok(stored) = serde_json::from_slice::<Capture>(bytes.as_slice()) else {
+                continue;
+            };
+            if holds_every_message(&stored, incoming) {
+                return Ok(Some(snapshot_id));
+            }
+        }
+        Ok(None)
     }
 
     pub fn read(&self, archive_id: &str, revision: Option<&str>) -> Result<Conversation> {
@@ -1057,11 +1422,8 @@ impl VaultCaptureStore {
             provider: row.2,
             title: row.4,
             source_url: row.5,
-            conversation_date: capture.conversation_created_at.clone(),
-            date_source: capture
-                .conversation_created_at
-                .as_ref()
-                .map(|_| "provider".to_owned()),
+            conversation_date: original_conversation_date(&capture).0,
+            date_source: original_conversation_date(&capture).1,
             captured_at: row.6,
             message_count: capture.messages.len(),
             snapshot_count: snapshot_count as usize,
@@ -1185,6 +1547,32 @@ impl VaultCaptureStore {
             &conversation.capture.conversation_id,
         )?;
         let storage = self.storage()?;
+        // Live captures (Part E) keep their images as vault asset objects;
+        // migrated legacy captures keep them in the raw legacy inventory.
+        let identity = Self::asset_identity(archive_id, name);
+        if storage
+            .contains(
+                &self.gate,
+                self.lease,
+                ContentKind::Archive,
+                identity.as_bytes(),
+            )
+            .map_err(|_| IndexError::InvalidEvidence)?
+        {
+            let bytes = storage
+                .read(
+                    &self.gate,
+                    self.lease,
+                    ContentKind::Archive,
+                    identity.as_bytes(),
+                )
+                .map_err(|_| IndexError::InvalidEvidence)?;
+            let image = mind_place_archive::verified_image_asset(name, &bytes)?;
+            self.gate
+                .validate_lease(self.lease)
+                .map_err(|_| IndexError::Revoked)?;
+            return Ok(image);
+        }
         let inventory = crate::vault_legacy_objects::RawLegacyInventory::read(
             &self.root,
             &self.vault,
@@ -1242,7 +1630,98 @@ impl VaultCaptureStore {
             .validate_lease(self.lease)
             .map_err(|_| IndexError::Revoked)?;
         tx.commit()?;
+        // Only the library list shows chat dates; the index inventory does not.
+        if !complete {
+            let pending = self.pending_chat_dates(&db, &mut filtered)?;
+            // Captures must not wait while older copies are decrypted. The
+            // privacy reader stays held, so none of them can be forgotten here.
+            drop(db);
+            drop(_writer);
+            self.read_chat_dates(pending, &mut filtered)?;
+        }
         Ok(filtered)
+    }
+
+    /// Fill cached dates and return, for every other row, the stored copies
+    /// (current first) that have to be read to find one.
+    fn pending_chat_dates(
+        &self,
+        db: &Connection,
+        rows: &mut [ConversationSummary],
+    ) -> Result<Vec<(usize, String, Vec<String>)>> {
+        let cache = self
+            .chat_dates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut current =
+            db.prepare("SELECT snapshot_id FROM vault_current_snapshots WHERE archive_id=?1")?;
+        let mut copies = db.prepare(
+            "SELECT identity FROM vault_captures WHERE archive_id=?1
+             ORDER BY (snapshot_id=?2) DESC,captured_at DESC,snapshot_id DESC LIMIT ?3",
+        )?;
+        let mut pending = Vec::new();
+        for (index, row) in rows.iter_mut().enumerate() {
+            let snapshot: String = current.query_row([&row.id], |r| r.get(0))?;
+            if let Some((date, source)) = cache.get(&(row.id.clone(), snapshot.clone())) {
+                row.conversation_date = date.clone();
+                row.date_source = source.clone();
+                continue;
+            }
+            let identities = copies
+                .query_map(params![row.id, snapshot, CHAT_DATE_LOOKBACK], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            pending.push((index, snapshot, identities));
+        }
+        Ok(pending)
+    }
+
+    fn read_chat_dates(
+        &self,
+        pending: Vec<(usize, String, Vec<String>)>,
+        rows: &mut [ConversationSummary],
+    ) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let storage = self.storage()?;
+        for (index, snapshot, identities) in pending {
+            let mut found: ChatDate = (None, None);
+            let mut readable = true;
+            for identity in identities {
+                let capture = storage
+                    .read(
+                        &self.gate,
+                        self.lease,
+                        ContentKind::Archive,
+                        identity.as_bytes(),
+                    )
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Capture>(bytes.as_slice()).ok());
+                // A damaged copy leaves this chat undated in the list; opening
+                // it still fails closed in `read`.
+                let Some(capture) = capture else {
+                    readable = false;
+                    break;
+                };
+                found = original_conversation_date(&capture);
+                if found.0.is_some() {
+                    break;
+                }
+            }
+            self.gate
+                .validate_lease(self.lease)
+                .map_err(|_| IndexError::Revoked)?;
+            let row = &mut rows[index];
+            row.conversation_date = found.0.clone();
+            row.date_source = found.1.clone();
+            if readable {
+                self.chat_dates
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert((row.id.clone(), snapshot), found);
+            }
+        }
+        Ok(())
     }
 
     fn catalog_rows(
@@ -1387,6 +1866,7 @@ impl VaultCaptureStore {
             .map_err(|_| IndexError::InvalidEvidence)?;
         Self::integrity(&db).map_err(|_| IndexError::InvalidEvidence)?;
         let mut expected = BackupCatalogObjects::default();
+        let mut verified_assets = std::collections::HashSet::new();
         {
             let mut statement = db.prepare("SELECT archive_id,snapshot_id,identity,provider,conversation_id,title,source_url,captured_at,message_count,completeness,warnings_json FROM vault_captures ORDER BY archive_id,snapshot_id")?;
             let mut rows = statement.query([])?;
@@ -1416,6 +1896,51 @@ impl VaultCaptureStore {
                     snapshot_identity(&capture).map_err(|_| IndexError::InvalidEvidence)?;
                 let warnings: Vec<String> = serde_json::from_str(&row.get::<_, String>(10)?)
                     .map_err(|_| IndexError::InvalidEvidence)?;
+                // Part E asset objects of this revision are expected objects
+                // too, so the exact object-tree check still rejects any
+                // unreferenced ciphertext. A LIVE capture owns its image
+                // objects: each referenced asset must exist, decrypt and
+                // verify against its content-addressed name, or the backup is
+                // rejected. Migrated legacy images live in the raw legacy
+                // inventory and are listed and verified by it instead.
+                let origin: Option<String> = db
+                    .query_row(
+                        "SELECT origin FROM vault_capture_origin
+                         WHERE archive_id=?1 AND snapshot_id=?2",
+                        params![id, snapshot],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let live = origin.as_deref() == Some("live");
+                for message in &capture.messages {
+                    for attachment in &message.attachments {
+                        let Some(name) = &attachment.asset_path else {
+                            continue;
+                        };
+                        let asset = Self::asset_identity(&id, name);
+                        let asset_object = vault
+                            .storage_name(gate, lease, ContentKind::Archive, asset.as_bytes())
+                            .map_err(|_| IndexError::InvalidEvidence)?;
+                        if live {
+                            if !verified_assets.insert(asset_object.clone()) {
+                                continue;
+                            }
+                            // `read` fails closed on a missing object and on
+                            // ciphertext that does not authenticate.
+                            let bytes = storage
+                                .read(gate, lease, ContentKind::Archive, asset.as_bytes())
+                                .map_err(|_| IndexError::InvalidEvidence)?;
+                            mind_place_archive::verified_image_asset(name, &bytes)
+                                .map_err(|_| IndexError::InvalidEvidence)?;
+                            expected.archive.insert(asset_object);
+                        } else if storage
+                            .contains(gate, lease, ContentKind::Archive, asset.as_bytes())
+                            .map_err(|_| IndexError::InvalidEvidence)?
+                        {
+                            expected.archive.insert(asset_object);
+                        }
+                    }
+                }
                 if id != expected_id
                     || snapshot != expected_snapshot
                     || capture.provider != row.get::<_, String>(3)?
@@ -2258,6 +2783,36 @@ mod privacy_capture_race_tests {
     }
 
     #[test]
+    fn library_list_shows_each_chats_own_date_and_keeps_it_across_a_partial_resave() {
+        let (_home, _gate, _lease, _manifest, _recovery, archive, _admin, _source) = fixture();
+        let mut first = synthetic_capture("synthetic dated chat");
+        first.messages[0].authored_at = Some("2026-01-05T09:00:00Z".to_owned());
+        archive.save(first).unwrap();
+
+        let listed = archive.list("").unwrap();
+        assert_eq!(
+            listed[0].conversation_date.as_deref(),
+            Some("2026-01-05T09:00:00Z")
+        );
+        assert_eq!(listed[0].date_source.as_deref(), Some("message-authored"));
+
+        // A newer copy without any timestamp: the date already evidenced stays,
+        // and the save time is still reported separately.
+        let mut later = synthetic_capture("synthetic dated chat");
+        later.captured_at = "2026-11-09T10:00:00Z".to_owned();
+        later.messages[0].text = "only the loaded part".to_owned();
+        archive.save(later).unwrap();
+        for _ in 0..2 {
+            let listed = archive.list("").unwrap();
+            assert_eq!(listed[0].captured_at, "2026-11-09T10:00:00Z");
+            assert_eq!(
+                listed[0].conversation_date.as_deref(),
+                Some("2026-01-05T09:00:00Z")
+            );
+        }
+    }
+
+    #[test]
     fn redaction_waits_for_inflight_archive_disclosure_and_denies_subsequent_reads() {
         let (_home, _gate, _lease, _manifest, _recovery, archive, admin, source) = fixture();
         let saved = archive
@@ -2416,6 +2971,85 @@ mod privacy_capture_race_tests {
             .unwrap();
         assert!(archive.read(&imported.id, None).is_err());
         assert!(archive.save_internal(generic, true).is_err());
+    }
+
+    #[test]
+    fn a_smaller_save_never_hides_a_fuller_copy_that_holds_it() {
+        let (_home, _gate, _lease, _manifest, _recovery, archive, _admin, _source) = fixture();
+        let copy = |range: std::ops::Range<usize>, minute: usize, style: &str| {
+            let mut capture = synthetic_capture("Synthetic long chat");
+            capture.captured_at = format!("2026-11-07T10:{minute:02}:00Z");
+            capture.messages = range
+                .map(|index| {
+                    let mut message = synthetic_capture("x").messages.remove(0);
+                    message.id = format!("message-{index}");
+                    message.text = format!("{style}synthetic text {}", "z".repeat(index + 1));
+                    message
+                })
+                .collect();
+            capture
+        };
+        let shown = |id: &str| archive.read(id, None).unwrap();
+
+        let first = archive.save(copy(20..30, 0, "")).unwrap();
+        archive.save(copy(0..30, 1, "")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 30);
+        // The same small window again (an automatic save), then one whose
+        // formatting differs: the full copy stays shown.
+        assert!(archive.save(copy(20..30, 2, "")).unwrap().unchanged);
+        assert_eq!(shown(&first.id).capture.messages.len(), 30);
+        archive.save(copy(20..30, 3, "1. ")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 30);
+        // New messages win, even in a smaller copy; a later full copy wins again.
+        archive.save(copy(25..32, 4, "")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 7);
+        archive.save(copy(0..32, 5, "")).unwrap();
+        archive.save(copy(25..32, 6, "")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 32);
+        // A changed message is new content, and equal length means the newest.
+        archive.save(copy(31..32, 7, "edited ")).unwrap();
+        assert_eq!(shown(&first.id).capture.messages.len(), 1);
+        archive.save(copy(0..32, 8, "## ")).unwrap();
+        assert!(shown(&first.id).capture.messages[0].text.starts_with("## "));
+        // Nothing was thrown away.
+        assert_eq!(shown(&first.id).summary.snapshot_count, 7);
+    }
+
+    #[test]
+    fn holds_every_message_keeps_digits_and_operators_significant_while_ignoring_markdown_drift() {
+        let make = |text: &str| {
+            let mut capture = synthetic_capture("Numeric check");
+            capture.messages[0].text = text.to_owned();
+            capture
+        };
+        // Numeric, version, operator, and number-only edits are never treated as identical.
+        for (older, newer) in [
+            ("15g / 240ml @ 93C", "18g / 300ml @ 96C"),
+            ("v1", "v2"),
+            ("x == y", "x != y"),
+            ("42", "99"),
+            ("2 * 3", "2 / 3"),
+            ("foo_bar", "foobar"),
+            ("1. v1", "1. v2"),
+        ] {
+            assert!(
+                !holds_every_message(&make(older), &make(newer)),
+                "expected {older:?} vs {newer:?} to differ"
+            );
+        }
+        // Pure Markdown formatting drift of the same content still matches.
+        assert!(holds_every_message(
+            &make("Title\nFirst item\nSecond item\nSee docs"),
+            &make("## Title\n- **First** item\n- *Second* `item`\nSee [docs](https://example.com)"),
+        ));
+        assert!(holds_every_message(
+            &make("Col A Col B\n15g 240ml"),
+            &make("| Col A | Col B |\n| --- | --- |\n| 15g | 240ml |"),
+        ));
+        assert!(holds_every_message(
+            &make("Step one\nStep two"),
+            &make("1. Step one\n2. Step two"),
+        ));
     }
 
     #[test]

@@ -674,6 +674,9 @@ fn attachment(
         } else {
             "File body is not in the export; file details are kept in raw evidence".into()
         }),
+        alt: None,
+        caption: None,
+        source_domain: None,
     }
 }
 

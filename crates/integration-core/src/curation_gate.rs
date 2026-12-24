@@ -14,6 +14,7 @@ use mind_place_state::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use zeroize::Zeroizing;
 
@@ -99,6 +100,10 @@ pub struct CurationPlan {
     pub shard_count: usize,
     pub truncated: bool,
     pub shards: Vec<CurationShard>,
+    /// What a client does with this plan. Guidance only: not part of the plan
+    /// digest or MAC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -143,6 +148,14 @@ pub enum RejectionReason {
     EvidenceDigestMismatch,
     MissingQuoteForExactProfile,
     QuoteMismatch,
+    /// Quote-only evidence (`{src,msg,quote}`): the quote is blank.
+    EmptyQuote,
+    /// The quote is not a verbatim substring of the cited message.
+    QuoteNotFound,
+    /// The quote appears more than once and no `occurrence` was given.
+    AmbiguousQuote,
+    /// `occurrence` is larger than the number of matches.
+    QuoteOccurrenceOutOfRange,
     DanglingTargetNode,
     TargetNodeKindMismatch,
 }
@@ -208,6 +221,9 @@ pub struct CurationIngestReceipt {
     pub published_receipt: Option<PublishedGenerationReceipt>,
     pub coverage: TopicCoverageCounts,
 }
+
+/// Returned with every plan so an agent can continue with MCP tools alone.
+const PLAN_NEXT_STEP: &str = "For each shard: read its messages with memory_fetch (source_id, archive_id, snapshot_id, granularity \"revision\", cursor {message_index: start_msg, byte_offset: 0}) and stop before end_msg. Then call curation_submit with this run_id and the shard_id. Cite evidence as {src: source_id, msg: message_index, quote: \"<exact words>\"}; add occurrence only when the words repeat. Nothing is published until the owner publishes it in Mind Place.";
 
 /// Computes canonical CNF v1 SHA-256 evidence digest over UTF-8 excerpt bytes.
 pub fn sha256_span_digest(excerpt: &str) -> String {
@@ -583,6 +599,7 @@ pub(crate) fn plan_from_coverage(
         shard_count: shards.len(),
         truncated,
         shards,
+        next_step: Some(PLAN_NEXT_STEP.to_owned()),
     })
 }
 
@@ -1181,7 +1198,11 @@ fn validate_and_verify_line(
         detail,
     };
 
-    let record = match CnfRecord::from_json_line(raw_line) {
+    let (line, quoted) = match prepare_quoted_evidence(raw_line) {
+        Ok(prepared) => prepared,
+        Err((reason, detail)) => return Ok(Err(make_err(None, None, reason, detail.into()))),
+    };
+    let mut record = match CnfRecord::from_json_line(&line) {
         Ok(rec) => rec,
         Err(StateError::CuratedLimit) => {
             return Ok(Err(make_err(
@@ -1196,7 +1217,7 @@ fn validate_and_verify_line(
                 None,
                 None,
                 RejectionReason::InvalidCnfFormat,
-                "invalid CNF v1 JSONL record".into(),
+                invalid_record_detail(&line).into(),
             )));
         }
     };
@@ -1250,7 +1271,8 @@ fn validate_and_verify_line(
         }
     }
 
-    for span in record.evidence() {
+    let mut resolved: Vec<(usize, [i64; 2], String)> = Vec::new();
+    for (position, span) in record.evidence().iter().enumerate() {
         if caller_allow.is_some_and(|allow| !allow.contains(span.src.as_str())) {
             return Ok(Err(make_err(
                 primary_key,
@@ -1322,6 +1344,19 @@ fn validate_and_verify_line(
             )));
         };
 
+        // Quote-only evidence: the character span and digest are computed here
+        // from the immutable message text, after every scope check above.
+        if let Some(Some(occurrence)) = quoted.get(position) {
+            let quote = span.quote.as_deref().unwrap_or_default();
+            match locate_quote(&message.text, quote, *occurrence) {
+                Ok(chars) => resolved.push((position, chars, sha256_span_digest(quote))),
+                Err((reason, detail)) => {
+                    return Ok(Err(make_err(primary_key, op_name, reason, detail.into())));
+                }
+            }
+            continue;
+        }
+
         let Some(excerpt) = extract_char_span(&message.text, span.span[0], span.span[1]) else {
             return Ok(Err(make_err(
                 primary_key,
@@ -1368,7 +1403,169 @@ fn validate_and_verify_line(
         }
     }
 
+    if !resolved.is_empty() {
+        let evidence = evidence_mut(&mut record);
+        for (position, chars, sha) in resolved {
+            evidence[position].span = chars;
+            evidence[position].sha = sha;
+        }
+        // Two quotes of the same words must not become one span cited twice.
+        let mut seen = BTreeSet::new();
+        if !evidence
+            .iter()
+            .all(|item| seen.insert((item.src.clone(), item.msg, item.span, item.sha.clone())))
+        {
+            return Ok(Err(make_err(
+                primary_key,
+                op_name,
+                RejectionReason::InvalidCnfFormat,
+                "the same evidence is cited twice".into(),
+            )));
+        }
+    }
+
     Ok(Ok(record))
+}
+
+type EvidenceRejection = (RejectionReason, &'static str);
+
+/// For each evidence item, `Some(occurrence)` when it was given as a quote
+/// only; `occurrence` is the 1-based match the client chose, if any.
+type QuotedEvidence = Vec<Option<Option<usize>>>;
+
+/// Why a record failed the CNF v1 shape check. The one mistake agents make
+/// often (no or zero `base_rev` on a change) gets its own words; the record's
+/// own text is never echoed.
+fn invalid_record_detail(line: &str) -> &'static str {
+    let record = serde_json::from_str::<serde_json::Value>(line).unwrap_or_default();
+    let changes = matches!(record["op"].as_str(), Some("patch" | "retire"));
+    if changes && record["base_rev"].as_i64().is_none_or(|rev| rev < 1) {
+        "base_rev must be the note's current revision, at least 1 (a note first staged in this run is at revision 1)"
+    } else {
+        "invalid CNF v1 JSONL record"
+    }
+}
+
+/// Accepts the agent form `{src,msg,quote,occurrence?}` next to the exact form
+/// `{src,msg,span,sha,quote?}`. A quote-only item gets a placeholder span so
+/// the record passes the same CNF v1 shape checks; `validate_and_verify_line`
+/// replaces it with the span it computes, or rejects the record. A line without
+/// such an item is returned untouched.
+fn prepare_quoted_evidence(
+    raw_line: &str,
+) -> std::result::Result<(Cow<'_, str>, QuotedEvidence), EvidenceRejection> {
+    let untouched = || Ok((Cow::Borrowed(raw_line), Vec::new()));
+    if raw_line.len() > MAX_CNF_RECORD_BYTES || raw_line.contains(['\n', '\r', '\0']) {
+        return untouched();
+    }
+    let Ok(mut record) = serde_json::from_str::<serde_json::Value>(raw_line) else {
+        return untouched();
+    };
+    let Some(items) = record
+        .get_mut("evidence")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return untouched();
+    };
+    if items.len() > MAX_EVIDENCE_SPANS_PER_RECORD {
+        return untouched();
+    }
+    let mut quoted = vec![None; items.len()];
+    for (position, item) in items.iter_mut().enumerate() {
+        let Some(item) = item.as_object_mut() else {
+            continue;
+        };
+        if item.contains_key("span") || item.contains_key("sha") {
+            continue;
+        }
+        let Some(quote) = item.get("quote").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if quote.trim().is_empty() {
+            return Err((RejectionReason::EmptyQuote, "evidence quote is blank"));
+        }
+        let occurrence = match item.remove("occurrence") {
+            None => None,
+            Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) if n >= 1 => Some(n),
+                _ => {
+                    return Err((
+                        RejectionReason::QuoteOccurrenceOutOfRange,
+                        "occurrence is a whole number starting at 1",
+                    ));
+                }
+            },
+        };
+        // Distinct per position, so two quotes of one message do not look
+        // like a duplicate before they are resolved.
+        item.insert("span".into(), serde_json::json!([position, position + 1]));
+        item.insert(
+            "sha".into(),
+            serde_json::json!(format!("sha256:{}", "0".repeat(64))),
+        );
+        quoted[position] = Some(occurrence);
+    }
+    if quoted.iter().all(Option::is_none) {
+        return untouched();
+    }
+    match serde_json::to_string(&record) {
+        Ok(line) => Ok((Cow::Owned(line), quoted)),
+        Err(_) => untouched(),
+    }
+}
+
+/// The `[start_char, end_char)` of one verbatim, unambiguous match.
+fn locate_quote(
+    text: &str,
+    quote: &str,
+    occurrence: Option<usize>,
+) -> std::result::Result<[i64; 2], EvidenceRejection> {
+    // Every start position counts, including overlapping ones.
+    let mut from = 0usize;
+    let mut matches = std::iter::from_fn(|| {
+        let at = from + text.get(from..)?.find(quote)?;
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        Some(at)
+    });
+    let Some(first) = matches.next() else {
+        return Err((
+            RejectionReason::QuoteNotFound,
+            "quote is not a verbatim part of that message; copy the words exactly",
+        ));
+    };
+    let at = match occurrence {
+        None => {
+            if matches.next().is_some() {
+                return Err((
+                    RejectionReason::AmbiguousQuote,
+                    "quote appears more than once; quote a longer phrase or set occurrence",
+                ));
+            }
+            first
+        }
+        Some(1) => first,
+        Some(n) => matches.nth(n - 2).ok_or((
+            RejectionReason::QuoteOccurrenceOutOfRange,
+            "occurrence is larger than the number of matches",
+        ))?,
+    };
+    let start = text[..at].chars().count();
+    let end = start + quote.chars().count();
+    Ok([
+        i64::try_from(start).unwrap_or(i64::MAX),
+        i64::try_from(end).unwrap_or(i64::MAX),
+    ])
+}
+
+fn evidence_mut(record: &mut CnfRecord) -> &mut Vec<EvidenceSpan> {
+    match record {
+        CnfRecord::Upsert { evidence, .. }
+        | CnfRecord::Patch { evidence, .. }
+        | CnfRecord::Supersede { evidence, .. }
+        | CnfRecord::Retire { evidence, .. }
+        | CnfRecord::Link { evidence, .. }
+        | CnfRecord::Unlink { evidence, .. } => evidence,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2413,4 +2610,35 @@ pub fn stage_curation_run_submission(
         shard_id: input.shard_id.to_owned(),
         staged_ops_total,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::invalid_record_detail;
+
+    #[test]
+    fn invalid_record_detail_explains_missing_or_zero_base_rev_on_changes() {
+        let missing = r#"{"op":"patch","key":"alpha/fact/x","summary":"s","evidence":[]}"#;
+        let zero_patch =
+            r#"{"op":"patch","key":"alpha/fact/x","base_rev":0,"summary":"s","evidence":[]}"#;
+        let zero_retire = r#"{"op":"retire","key":"alpha/fact/x","base_rev":0,"evidence":[]}"#;
+        let other_patch = r#"{"op":"patch","key":"alpha/fact/x","base_rev":1,"unknown":true}"#;
+        let bad_upsert = r#"{"op":"upsert","key":"alpha/fact/x","base_rev":0}"#;
+
+        for line in [missing, zero_patch, zero_retire] {
+            let detail = invalid_record_detail(line);
+            assert!(
+                detail.contains("base_rev") && detail.contains("at least 1"),
+                "expected base_rev guidance for {line}, got: {detail}"
+            );
+        }
+        assert_eq!(
+            invalid_record_detail(other_patch),
+            "invalid CNF v1 JSONL record"
+        );
+        assert_eq!(
+            invalid_record_detail(bad_upsert),
+            "invalid CNF v1 JSONL record"
+        );
+    }
 }

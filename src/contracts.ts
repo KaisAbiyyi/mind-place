@@ -9,6 +9,9 @@ export interface Attachment {
   data_url?: string;
   asset_path?: string;
   unavailable_reason?: string;
+  alt?: string;
+  caption?: string;
+  source_domain?: string;
 }
 
 export interface Message {

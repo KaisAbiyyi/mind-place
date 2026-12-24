@@ -16,6 +16,12 @@ export interface RecentChat {
 export interface LatestMemory {
   statement: string;
   recordedAt: number;
+  topicName?: string;
+}
+
+export interface LatestMemoriesSummary {
+  total: number;
+  items: LatestMemory[];
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -47,15 +53,26 @@ export function asRecentChats(value: unknown, limit: number): RecentChat[] | nul
   return out.slice(0, limit);
 }
 
-export function asMemories(value: unknown): LatestMemory[] | null {
-  if (!Array.isArray(value)) return null;
-  const out: LatestMemory[] = [];
-  for (const item of value) {
-    const claim = record(record(item)?.claim);
-    if (!claim || typeof claim.statement !== "string" || !Number.isFinite(claim.recorded_at_ms)) continue;
-    out.push({ statement: claim.statement.trim(), recordedAt: claim.recorded_at_ms as number });
+export function asMemories(value: unknown): LatestMemoriesSummary | null {
+  const obj = record(value);
+  if (!obj || !Array.isArray(obj.items) || !isCount(obj.total)) return null;
+  const out: Array<LatestMemory & { active: boolean }> = [];
+  for (const item of obj.items) {
+    const row = record(item);
+    if (!row || typeof row.title !== "string" || !Number.isFinite(row.updated_at_ms)) continue;
+    const topicName = typeof row.topic_name === "string" ? row.topic_name.trim() : "";
+    out.push({
+      statement: row.title.trim(),
+      recordedAt: row.updated_at_ms as number,
+      ...(topicName ? { topicName } : {}),
+      active: row.status === undefined || row.status === "active",
+    });
   }
-  return out.sort((a, b) => b.recordedAt - a.recordedAt);
+  out.sort((a, b) => Number(b.active) - Number(a.active) || b.recordedAt - a.recordedAt);
+  return {
+    total: obj.total,
+    items: out.map(({ active: _active, ...memory }) => memory),
+  };
 }
 
 /** Folders the owner approved (pending and removed ones are not "shared"). */

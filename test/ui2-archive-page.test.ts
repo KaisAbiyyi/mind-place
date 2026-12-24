@@ -69,6 +69,7 @@ interface RigOptions {
   readGate?: Promise<void>;
   clipboard?: "ok" | "reject" | "missing";
   withShellHooks?: boolean;
+  archiveUpdates?: (listener: () => void) => () => void;
   /** Extra command handlers (import commands and status). */
   extra?: Record<string, (args: Record<string, unknown>) => Promise<unknown> | unknown>;
 }
@@ -126,6 +127,7 @@ function rig(options: RigOptions = {}) {
     doc,
     i18n,
     invoke,
+    ...(options.archiveUpdates ? { archiveUpdates: options.archiveUpdates } : {}),
     ...(options.clipboard === "missing"
       ? {}
       : {
@@ -181,7 +183,7 @@ test("lists saved chats with provider chips, one calm row each, and no identifie
   const chips = [...r.page.element.querySelectorAll<HTMLButtonElement>(".ui2-chip")].map((c) => c.textContent);
   assert.deepEqual(chips, ["All", "ChatGPT", "Claude", "Gemini"]);
   assert.equal(r.rows().length, 3);
-  assert.match(r.rows()[1]!.textContent ?? "", /Mind-place save testing.*Claude · saved .*Partial/s);
+  assert.match(r.rows()[1]!.textContent ?? "", /Mind-place save testing.*Claude · Nov 1, 2026.*Partial/s);
   assert.equal(r.page.element.querySelectorAll(".ui2-tag").length, 1, "only the partial chat carries a tag");
   assert.doesNotMatch(r.doc.body.innerHTML, /src:v1:|sha256|rev_|conv-/);
   assert.match(text, /Showing 1 to 3 of 3/);
@@ -814,6 +816,33 @@ test("saved copies are switched inside Info; a failed switch changes nothing", a
   await r.settle();
   assert.match(aside.querySelector('[role="alert"]')?.textContent ?? "", /Could not open that copy\. Nothing was changed\./);
   assert.match(r.page.element.querySelector(".ui2-chats-thread")?.textContent ?? "", /older question/);
+  assert.equal(aside.hidden, false, "clicking inside Info keeps it open even when it re-renders");
+
+  // Clicking outside chat Info closes it and returns focus to the Info opener; Escape also keeps working.
+  const infoBtn = r.button("Info")!;
+  r.page.element.querySelector<HTMLElement>(".ui2-chats-title")!.click();
+  assert.equal(aside.hidden, true, "clicking outside closes chat Info");
+  assert.equal(r.doc.activeElement, infoBtn, "focus returns to the Info button");
+
+  // Clicking another interactive control closes Info without stealing focus back to Info.
+  infoBtn.click();
+  assert.equal(aside.hidden, false);
+  const copyBtn = r.button("Copy")!;
+  copyBtn.focus();
+  copyBtn.click();
+  assert.equal(aside.hidden, true, "clicking another button closes chat Info");
+  assert.notEqual(r.doc.activeElement, infoBtn, "focus is not stolen back to the Info button");
+
+  infoBtn.click();
+  assert.equal(aside.hidden, false, "Info re-opens cleanly");
+  infoBtn.click();
+  assert.equal(aside.hidden, true, "clicking Info while open closes it without re-opening");
+
+  infoBtn.click();
+  assert.equal(aside.hidden, false);
+  r.key(r.doc.activeElement!, "Escape");
+  assert.equal(aside.hidden, true, "Escape still closes Info");
+  assert.equal(r.doc.activeElement, infoBtn, "Escape still returns focus");
   r.page.destroy();
 });
 
@@ -925,7 +954,8 @@ test("a language change repaints list and reader in place without reading the ar
   r.i18n.setLocale("id");
   assert.match(r.page.element.textContent ?? "", /Semua yang kamu simpan atau impor/);
   assert.ok(r.button("Impor"));
-  assert.match(r.rows()[0]!.textContent ?? "", /disimpan.*Parsial/s);
+  assert.match(r.rows()[0]!.textContent ?? "", /1 Nov 2026.*Parsial/s);
+  assert.ok(r.button("Tanggal chat"));
   r.rows()[0]!.click();
   await r.settle();
   const readsBefore = r.calls.filter((c) => c.command === "read_conversation").length;
@@ -1012,4 +1042,84 @@ test("inside the shell: breadcrumb reads Home > Archive > title, the page owns t
   assert.equal(doc.querySelector(".ui2-chats-reader"), null);
   assert.deepEqual(crumbs(), ["Home", "Memory"]);
   shell.destroy();
+});
+
+test("chat date order keeps undated chats below dated ones; Last saved orders by save time", async () => {
+  const r = rig({
+    summaries: [
+      summary(1, { title: "Old Gemini chat saved today", provider: "gemini", conversation_date: undefined, date_source: undefined, captured_at: "2026-12-16T10:00:00Z" }),
+      summary(2, { title: "Older dated", conversation_date: "2026-03-01T10:00:00Z", captured_at: "2026-11-02T10:00:00Z" }),
+      summary(3, { title: "Newer dated", conversation_date: "2026-09-01T10:00:00Z", captured_at: "2026-11-01T10:00:00Z" }),
+    ],
+  });
+  await r.settle();
+  const titles = () => r.rows().map((row) => row.querySelector(".ui2-list-title")?.textContent ?? row.textContent ?? "");
+  const order = () => titles().map((text) => ["Newer dated", "Older dated", "Old Gemini"].find((name) => text.includes(name)));
+  assert.deepEqual(order(), ["Newer dated", "Older dated", "Old Gemini"]);
+  assert.match(r.rows()[2]!.textContent ?? "", /Gemini · saved Dec 16, 2026 · original chat date unavailable/);
+  assert.match(r.rows()[0]!.textContent ?? "", /ChatGPT · Sep 1, 2026/);
+  r.button("Last saved")!.click();
+  assert.deepEqual(order(), ["Old Gemini", "Older dated", "Newer dated"]);
+  assert.match(r.rows()[2]!.textContent ?? "", /ChatGPT · saved Nov 1, 2026/);
+  r.page.destroy();
+});
+
+test("Refresh and the saved-chat signal reload the list without losing the filter, and a failed signal keeps it", async () => {
+  const summaries = [summary(1), summary(2, { provider: "claude", title: "Claude one" })];
+  let notify: (() => void) | undefined;
+  let stopped = 0;
+  const r = rig({ summaries, archiveUpdates: (listener) => { notify = listener; return () => { stopped += 1; }; } });
+  await r.settle();
+  r.page.element.querySelector<HTMLButtonElement>('[data-ui2-chip="claude"]')!.click();
+  assert.equal(r.rows().length, 1);
+
+  summaries.push(summary(3, { provider: "claude", title: "Claude just saved" }));
+  notify!();
+  await r.settle();
+  assert.equal(r.rows().length, 2, "the new chat appears under the same filter");
+  assert.equal(r.page.element.querySelector('[data-ui2-chip="claude"]')?.getAttribute("aria-pressed"), "true");
+
+  r.setFailList(true);
+  notify!();
+  await r.settle();
+  assert.equal(r.rows().length, 2, "a failed background read leaves the list");
+
+  r.setFailList(false);
+  summaries.push(summary(4, { provider: "claude", title: "Claude by button" }));
+  r.button("Refresh")!.click();
+  await r.settle();
+  assert.equal(r.rows().length, 3);
+  assert.equal(r.button("Refresh")!.hasAttribute("aria-busy"), false);
+  r.page.destroy();
+  assert.equal(stopped, 1, "the signal is unsubscribed with the page");
+});
+
+test("remote pictures become a reference card that names the address's own domain and is never fetched", async () => {
+  const s = summary(1, { provider: "gemini", title: "Trip ideas - Google Gemini" });
+  const conv = conversation(s, [
+    msg(1, "user", "You said\n\nShow the harbor"),
+    msg(2, "assistant", "Gemini said\nYou said it would be calm.", {
+      attachments: [
+        { id: "r1", name: "harbor", mime_type: "image/jpeg", source_url: "https://images.example.test/a.jpg", alt: "Harbor at dusk", caption: "Synthetic harbor photo", source_domain: "not-the-real-domain.test" },
+        { id: "r2", name: "chart.png", mime_type: "image/png", unavailable_reason: "MP_RAW_REASON" },
+      ],
+    }),
+  ]);
+  const r = rig({ summaries: [s], conversations: { [s.id]: conv } });
+  await r.settle();
+  assert.match(r.rows()[0]!.textContent ?? "", /^Trip ideas(?! - Google)/);
+  await openFirst(r);
+  assert.equal(r.page.element.querySelector(".ui2-chats-title")?.textContent, "Trip ideas");
+  const card = r.page.element.querySelector(".ui2-chats-ref")!;
+  assert.match(card.textContent ?? "", /Harbor at dusk.*images\.example\.test.*never downloads it/s);
+  assert.equal(card.querySelector("a")?.getAttribute("rel"), "noopener noreferrer");
+  assert.equal(r.page.element.querySelectorAll("img").length, 0, "nothing remote is loaded");
+  const text = r.page.element.querySelector(".ui2-chats-thread")!.textContent ?? "";
+  assert.match(text, /Show the harbor/);
+  assert.match(text, /You said it would be calm\./, "real words stay");
+  assert.doesNotMatch(text, /Gemini said|not-the-real-domain|MP_RAW_REASON/);
+  assert.match(text, /Synthetic harbor photo/);
+  assert.match(text, /chart\.png.*This picture was not saved with the chat/s);
+  assert.equal(r.calls.filter((c) => c.command === "get_asset").length, 0);
+  r.page.destroy();
 });

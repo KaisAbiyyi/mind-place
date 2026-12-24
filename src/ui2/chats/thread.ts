@@ -1,9 +1,10 @@
 import type { AssetResult, Attachment, Message } from "../../contracts.js";
 import { renderMessageContent, type Invoke } from "../../reader.js";
 import type { Ui2I18nController } from "../i18n/index.js";
+import { createUi2Icon } from "../ui-kit/index.js";
 import { ALLOWED_IMAGE_MIME_TYPES, isSafeImageDataUrl } from "./assets.js";
 import { displayMessageText } from "./display-text.js";
-import { providerName } from "./format.js";
+import { providerName, safeHttpHost } from "./format.js";
 
 export interface ThreadDeps {
   doc: Document;
@@ -34,7 +35,7 @@ async function loadPicture(deps: ThreadDeps, attachment: Attachment, slot: HTMLE
     }
     const image = doc.createElement("img");
     image.className = "ui2-chats-image";
-    image.alt = attachment.name || i18n.t("arch.imageAlt");
+    image.alt = attachment.alt || attachment.name || i18n.t("arch.imageAlt");
     image.decoding = "async";
     image.src = asset.data_url;
     slot.replaceChildren(image);
@@ -45,23 +46,70 @@ async function loadPicture(deps: ThreadDeps, attachment: Attachment, slot: HTMLE
   }
 }
 
+/**
+ * A picture or file the page only pointed to, or one that could not be saved.
+ * Nothing is fetched: the person sees what it was and where it came from. The
+ * domain shown is read from the address itself, never from a stored label.
+ */
+function referenceCard(
+  deps: ThreadDeps,
+  attachment: Attachment,
+  isImage: boolean,
+  name: string,
+  from: { href: string; host: string } | null,
+): HTMLElement {
+  const { doc, i18n } = deps;
+  const card = doc.createElement("div");
+  card.className = "ui2-chats-ref";
+  const body = doc.createElement("div");
+  body.className = "ui2-chats-ref-body";
+  const title = doc.createElement("span");
+  title.className = "ui2-chats-ref-name";
+  title.textContent = name;
+  body.append(title);
+  if (from) {
+    const link = doc.createElement("a");
+    link.href = from.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = from.host;
+    body.append(link);
+  }
+  const note = doc.createElement("span");
+  note.className = "ui2-chats-ref-note";
+  if (from) note.textContent = i18n.t(isImage ? "arch.refImage" : "arch.refFile");
+  else if (attachment.unavailable_reason) note.textContent = i18n.t(isImage ? "arch.notSavedImage" : "arch.notSavedFile");
+  else note.textContent = i18n.t("arch.imageUnavailable");
+  body.append(note);
+  card.append(createUi2Icon(doc, from ? "link" : "file"), body);
+  return card;
+}
+
 function renderAttachment(deps: ThreadDeps, attachment: Attachment): HTMLElement {
   const { doc, i18n } = deps;
   const item = doc.createElement("figure");
   item.className = "ui2-chats-attachment";
   const caption = doc.createElement("figcaption");
   caption.className = "ui2-chats-caption";
-  if (attachment.mime_type.toLowerCase().startsWith("image/")) {
+  const isImage = attachment.mime_type.toLowerCase().startsWith("image/");
+  const name = attachment.alt || attachment.name
+    || i18n.t(isImage ? "arch.imageAlt" : "arch.fileFallback");
+  if (isImage && attachment.asset_path) {
     const slot = doc.createElement("div");
     slot.className = "ui2-chats-slot ui2-chats-slot-note";
-    if (attachment.asset_path) {
-      slot.textContent = i18n.t("arch.imageLoading");
-      void loadPicture(deps, attachment, slot);
-    } else {
-      slot.textContent = i18n.t("arch.imageUnavailable");
-    }
-    caption.textContent = attachment.name || i18n.t("arch.imageAlt");
+    slot.textContent = i18n.t("arch.imageLoading");
+    void loadPicture(deps, attachment, slot);
+    caption.textContent = attachment.caption || attachment.name || i18n.t("arch.imageAlt");
     item.append(slot, caption);
+    return item;
+  }
+  const from = attachment.source_url ? safeHttpHost(attachment.source_url) : null;
+  if (from || attachment.unavailable_reason || isImage) {
+    item.append(referenceCard(deps, attachment, isImage, name, from));
+    if (attachment.caption) {
+      caption.textContent = attachment.caption;
+      item.append(caption);
+    }
     return item;
   }
   caption.textContent = attachment.name || i18n.t("arch.fileFallback");

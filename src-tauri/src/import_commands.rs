@@ -2487,6 +2487,91 @@ mod tests {
         drop(op_guard);
     }
 
+    /// MP-R1-WP09 Gate L: the synthetic chats A and B the owner runbook asks the owner to import
+    /// (`test/fixtures/wp09-gate-l/conversations.json`, zipped) are accepted by the real vault
+    /// import, keep every test value verbatim and are searchable without a separate rebuild.
+    #[test]
+    fn wp09_gate_l_synthetic_export_imports_into_the_vault_verbatim_and_searchable() {
+        use mind_place_security::vault::CryptoVault;
+
+        let _serial = SELECTION_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        clear_selections();
+        let fixture: &[u8] = include_bytes!("../../test/fixtures/wp09-gate-l/conversations.json");
+
+        let home = tempfile::tempdir().unwrap();
+        let security = SecurityGate::open(home.path().join("security-v1.json")).unwrap();
+        security.initialize(CRED).unwrap();
+        let lease = security.require_unlocked().unwrap();
+        let (crypto, _recovery, manifest) = CryptoVault::provision(&security, lease).unwrap();
+        let vault_root = home.path().join("encrypted-vault-v1");
+        manifest.persist_new(&vault_root).unwrap();
+        let vault =
+            Arc::new(VaultCaptureStore::open(&vault_root, crypto, &security, lease).unwrap());
+        let write_gate = Arc::new(Mutex::new(()));
+
+        let path = home.path().join("wp09-gate-l.zip");
+        std::fs::write(&path, zip(&[("conversations.json", fixture)])).unwrap();
+        let inspected = inspect_source(
+            &security,
+            lease,
+            &AtomicBool::new(false),
+            "chatgpt",
+            path.to_str().unwrap(),
+        )
+        .unwrap();
+        let receipt = run_vault_import_with_ttl(
+            &vault,
+            &write_gate,
+            &security,
+            lease,
+            Zeroizing::new(CRED.to_vec()),
+            StartRequest {
+                provider: "chatgpt",
+                path: path.to_str().unwrap(),
+                source_token: &inspected.source_token,
+                members: None,
+            },
+            &|_| {},
+            &AtomicBool::new(false),
+            CAPABILITY_TTL,
+        )
+        .unwrap();
+        assert_eq!(receipt.projected, 2);
+        assert_eq!(receipt.index_sync, IndexSyncOutcome::Synced);
+
+        let chats = vault.list("").unwrap();
+        let titles: std::collections::BTreeSet<&str> =
+            chats.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            std::collections::BTreeSet::from(["WP09 chat A", "WP09 chat B"])
+        );
+        let chat_a = chats.iter().find(|c| c.title == "WP09 chat A").unwrap();
+        let first = vault.read(&chat_a.id, None).unwrap().capture.messages[0]
+            .text
+            .clone();
+        for value in [
+            "jeruk-biru-42",
+            "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123",
+            "http://192.168.1.20/admin",
+            "\nDB_PASSWORD=sandipalsu9182\n",
+            "http://admin:sandipalsu7711@192.168.1.20/router",
+        ] {
+            assert!(first.contains(value), "chat A lost {value:?}");
+        }
+
+        let index = vault.open_index_store().unwrap();
+        for (query, title) in [
+            ("jeruk-biru-42", "WP09 chat A"),
+            ("apel-merah-77", "WP09 chat B"),
+        ] {
+            // A raw FTS5 lookup: quote the term as a phrase (MCP search does this itself).
+            let hits = index.search(&format!("\"{query}\""), false, 10).unwrap();
+            assert!(!hits.is_empty(), "{query} not found right after import");
+            assert!(hits.iter().all(|h| h.title == title), "{query}");
+        }
+    }
+
     #[test]
     fn vault_routing_and_batch_authorization_preserve_partial_progress_and_report_expiry() {
         use mind_place_security::vault::{CryptoVault, VaultManifest};

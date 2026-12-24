@@ -72,9 +72,37 @@ test('captures only rendered user and assistant messages with Markdown semantics
   assert.equal(capture.messages[1].id, 'assistant-identity-1');
   assert.match(capture.messages[1].text, /```js[\s\S]*const answer = 42;[\s\S]*```/);
   assert.match(capture.messages[1].text, /`const id = 1;`/);
-  assert.match(capture.messages[1].text, /``tick `mark```/);
+  assert.match(capture.messages[1].text, /`` tick `mark` ``/);
   assert.match(capture.messages[1].text, /\$x\^2 \+ y\^2\$/);
   assert.match(capture.messages[1].text, /\*\*Rendered answer\*\*/);
+});
+
+test('keeps headings, numbered and nested lists, tables and quotes of an answer, and the line breaks of a question', () => {
+  const { result } = runCapture(`
+    <title>Formatting - ChatGPT</title>
+    <main>
+      <div data-message-author-role="user" data-message-id="user-1"><div class="whitespace-pre-wrap">First line\n# not a heading\n* literal *</div></div>
+      <div data-message-author-role="assistant" data-message-id="assistant-1"><div class="markdown">
+        <h2>Plan</h2>
+        <p>Pick <strong>one</strong> of 2 * 3.</p>
+        <ol start="3"><li><p>Grind</p><ul><li>Fine</li><li>Coarse</li></ul></li><li>Pour</li></ol>
+        <table><thead><tr><th>Step</th><th>Water</th></tr></thead><tbody><tr><td>Bloom</td><td>40 | 50 g</td></tr></tbody></table>
+        <blockquote><p>Slow is smooth.</p></blockquote>
+        <hr>
+        <pre><code class="language-sh">echo one\n\n\n\necho two</code></pre>
+      </div></div>
+    </main>`);
+  assert.equal(result.ok, true, result.error);
+  const [question, answer] = result.capture.messages;
+  assert.equal(question.format, 'plain');
+  assert.equal(question.text, 'First line\n# not a heading\n* literal *');
+  assert.equal(answer.text, [
+    '## Plan', '', 'Pick **one** of 2 \\* 3.', '',
+    '3. Grind', '   - Fine', '   - Coarse', '4. Pour', '',
+    '| Step | Water |', '| --- | --- |', '| Bloom | 40 \\| 50 g |', '',
+    '> Slow is smooth.', '', '---', '',
+    '```sh', 'echo one', '', '', '', 'echo two', '```',
+  ].join('\n'));
 });
 
 test('retains image references without fetching remote media and inlines only small safe image data', () => {
@@ -202,4 +230,64 @@ test('fails clearly when complete rendered text exceeds the whole-capture JSON c
   assert.equal(result.ok, false);
   assert.match(result.error, /31 MiB .* limit/i);
   assert.match(result.error, /nothing was saved/i);
+});
+
+test('block elements inside ChatGPT table cells stay on a single valid GFM table row', () => {
+  const { result } = runCapture(`
+    <title>Table blocks - ChatGPT</title>
+    <main>
+      <div data-message-author-role="assistant" data-message-id="table-blocks-1"><div class="markdown">
+        <table>
+          <thead><tr><th>Item</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><ul><li>Alpha</li><li>Beta</li></ul></td>
+              <td><blockquote><p>Quoted A</p><p>Quoted B</p></blockquote><hr><ol start="2"><li>Step two</li><li>Step three</li></ol></td>
+            </tr>
+            <tr>
+              <td><table><tr><td>Inner 1</td><td>Inner 2</td></tr><tr><td>Inner 3</td><td>a | b</td></tr></table></td>
+              <td><h3>Subhead</h3><p>Final cell</p></td>
+            </tr>
+          </tbody>
+        </table>
+      </div></div>
+    </main>`);
+
+  assert.equal(result.ok, true, result.error);
+  const lines = result.capture.messages[0].text.split('\n');
+  assert.equal(lines.length, 4, `expected 4 GFM table lines, got:\n${result.capture.messages[0].text}`);
+  for (const line of lines) {
+    assert.match(line, /^\| .* \|$/);
+    // Unescaped pipes must equal exactly 3 (2 columns: leading, middle, trailing).
+    const unescapedPipes = line.replace(/\\\|/g, '').match(/\|/g) ?? [];
+    assert.equal(unescapedPipes.length, 3, `broken column count in row: ${line}`);
+  }
+  assert.match(lines[2], /Alpha; Beta/);
+  assert.match(lines[2], /Quoted A Quoted B/);
+  assert.match(lines[2], /2\. Step two; 3\. Step three/);
+  assert.match(lines[3], /Inner 1, Inner 2; Inner 3, a \\\| b/);
+  assert.match(lines[3], /Subhead Final cell/);
+});
+
+test('literal sentinel-like control sequences in prose and code are preserved verbatim without corruption or blowup', () => {
+  // Set NUL characters through DOM textContent (HTML5 parsing strips literal U+0000 in markup).
+  const dom = new JSDOM(`
+    <title>Sentinels - ChatGPT</title>
+    <main>
+      <div data-message-author-role="assistant" data-message-id="sentinel-1"><div class="markdown">
+        <p id="prose"></p>
+        <pre><code id="code"></code></pre>
+      </div></div>
+    </main>`, { url: directUrl, runScripts: 'outside-only' });
+  dom.window.TextEncoder = TextEncoder;
+  dom.window.document.getElementById('prose').textContent = 'First \u0000B0\u0000\u0000B0\u0000 and \u0000B9999\u0000 and \u0000MPB:0\u0000MPB.';
+  dom.window.document.getElementById('code').textContent = '\u0000B0\u0000\u0000B0\u0000 \u0000MPB:0\u0000MPB';
+  const result = dom.window.eval(`(${captureConversation.toString()})()`);
+
+  assert.equal(result.ok, true, result.error);
+  const text = result.capture.messages[0].text;
+  assert.doesNotMatch(text, /undefined/);
+  assert.ok(text.includes('\u0000B0\u0000\u0000B0\u0000'));
+  assert.ok(text.includes('\u0000B9999\u0000'));
+  assert.ok(text.includes('\u0000MPB:0\u0000MPB'));
 });

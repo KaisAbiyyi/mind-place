@@ -40,7 +40,8 @@ test('strict Gemini saved-conversation URL selection and identity casing', () =>
 test('serialized Gemini adapter captures only visible conversation turns without scrolling or network', () => {
   const { adapter, identity } = resolveCaptureAdapter(url);
   assert.equal(adapter.capture, captureGeminiConversation);
-  assert.deepEqual(adapter.capabilities, { manualDom: true, manualHistory: false, automaticLoadedDom: false });
+  assert.deepEqual(adapter.capabilities, { manualDom: true, manualHistory: true, automaticLoadedDom: true });
+  assert.deepEqual(adapter.automatic.origins, ['https://gemini.google.com/*']);
   const dom = page();
   try {
     const result = dom.window.eval('(' + adapter.capture.toString() + ')()');
@@ -53,15 +54,19 @@ test('serialized Gemini adapter captures only visible conversation turns without
     assert.equal(c.title, 'Design notes');
     assert.equal(c.messages.length, 2);
     assert.deepEqual(Array.from(c.messages, m => m.id), ['gemini-user-u1', 'gemini-assistant-a1']);
-    assert.equal(c.messages[0].text, 'Question **one**');
+    assert.equal(c.messages[0].text, 'Question one');
+    assert.equal(c.messages[0].format, 'plain');
+    assert.equal(c.messages[1].format, 'markdown');
     assert.match(c.messages[1].text, /Answer \*one\*\./);
     assert.match(c.messages[1].text, /const n = 1/);
     assert.equal(c.messages[1].model, 'gemini-synthetic');
     assert.equal(c.messages.some(m => /Private sidebar|Hidden thinking|Feedback|Copy/.test(m.text)), false);
     assert.equal(captureMatchesIdentity(adapter, identity, c, false), true);
     assert.equal(captureMatchesIdentity(adapter, identity, c, true), false);
-    assert.equal(dom.window.eval('(' + adapter.capture.toString() + ')({automatic:true})').ok, false);
-    assert.equal(dom.window.eval('(' + adapter.capture.toString() + ')({loadHistory:true})').ok, false);
+    const automatic = dom.window.eval('(' + adapter.capture.toString() + ')({automatic:true})');
+    assert.equal(automatic.ok, true, automatic.error);
+    assert.equal(captureMatchesIdentity(adapter, identity, automatic.capture, true), true);
+    assert.equal(dom.window.eval('(' + adapter.capture.toString() + ')({automatic:true,loadHistory:true})').ok, false);
   } finally { dom.window.close(); }
 });
 

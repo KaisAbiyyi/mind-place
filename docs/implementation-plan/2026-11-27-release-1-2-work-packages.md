@@ -34,10 +34,7 @@ grants merge authority.
    Last Done / Now / Up Next computed from the dependency graph, atomic claims, enforced locks and
    a one-click hand-off to an agent.
 
-**Unchanged rule that shapes R1:** the cloud tier reads the **curated layer only** (MAIN-PLAN §1.3).
-Remote Claude and Gemini therefore read curated nodes, topics and their evidence excerpts; raw
-archive search stays on the local tier (Claude Code, Antigravity). Changing that needs a new owner
-decision and an ADR.
+**Rule that shapes R1 (MP-ADR-018 Amendment 1, owner direction 2026-12-07):** the cloud tier reads in three layers. Remote Claude and Gemini read curated nodes, topics, links and their evidence excerpts first (layer 1), and may search and read the raw chats the owner allowed for that app (layer 3), masked by Secret-Shield, bounded to message or window reads of at most 64 KiB, and wrapped as untrusted archived text. Bulk packing (`context_build`) and curation plans stay on the local tier (Claude Code, Antigravity). Auto-recall (layer 2) is a later package.
 
 ## 2. What moves
 
@@ -56,7 +53,7 @@ decision and an ADR.
   MP-11B1, MP-11C, MP-REL-01, MP-CI-QUAL-01, MP-JOB-01, MP-11D, MP-7MCP-04 and the rest of the
   v1.0 list. They keep their Release label and are ordered after the work packages.
 - **Not relaxed:** locked-by-default startup, approved-root filesystem boundary, immutable raw
-  evidence, sanitized transcripts, curated-only cloud tier, OAuth on any public URL, independent
+  evidence, sanitized transcripts, grant-scoped, masked, read-only cloud tier, OAuth on any public URL, independent
   review on the security-critical locks in MAIN-PLAN §2, owner-controlled merge.
 
 ## 3. Model roles (all projects, owner decision 2026-11-27)
@@ -90,8 +87,9 @@ one branch, one PR, tests included. Packages marked **IR** need an independent r
 | `MP-R1-WP06` | **Curation agent kit.** Orchestrator skill and worker prompts for Claude Code (Opus/Sonnet → Haiku subagents) and Antigravity (Neon → Flash); the prompt "generate curated data untuk topik X" runs end to end over local MCP; node refresh flow; sampled audit and per-generation quality score; synthetic dry run in CI, real run on one owner topic | MP-CUR-04 | MP-R1-WP02, MP-R1-WP05 | `curation-agent-kit` | C + L |
 | `MP-R1-WP07` | **Constellation.** Graph projection from accepted curated nodes (reuse MP-6 generations); bounded graph query (G1); Constellation page in the UI2 shell with node aside (evidence, revisions, superseded links) and "refresh this node"; review-by-exception screen for staged generations; EN/ID copy and design gap ledger | MP-UI2-07, MP-UI2-BG-01, review screen part of MP-UX-06 | MP-R1-WP03 | `ui-memory`, `graph-query` | C |
 | `MP-R1-WP08` | **Remote gateway.** ADR amending the Phase 3D no-public-endpoint rule; separate listener for the cloud tier only; OAuth 2.1 + PKCE (S256), discovery at the domain root, owner-pre-registered clients, rate limits, active only while unlocked with consent; Tailscale Funnel adapter; Streamable HTTP without SSE | MP-NET-01, MP-NET-02 | MP-SEC-10 | `remote-gateway` | C + L, IR |
-| `MP-R1-WP09` | **Remote read: Claude and Gemini.** Cloud-tier curated read tools (topics, nodes, edges, evidence excerpts with Secret-Shield-style masking of obvious secrets); setup guides for the claude.ai custom connector and the Gemini app; real qualification of read, revoke and lock on both; Parity Matrix hosted-read cells | read part of MP-NET-03, hosted read cells of MP-PAR-02, hosted Gemini part of MP-7MCP-06 | MP-R1-WP04, MP-R1-WP08 | `hosted-account` | C + L + O |
-| `MP-R1-WP10` | **R1 candidate** (the single Ready PR of the WP04..WP09 stack and its one 100K run, see §7). Freeze one SHA, package, run one batched local runbook (import trio, Claude Code and Antigravity read and curated write, remote Claude and Gemini read, curation on one topic, Constellation on WebView2/DPI), owner acceptance | — | WP01–WP09 | `release` | C + L + O |
+| `MP-R1-WP09` | **Remote read: Claude and Gemini.** Cloud-tier reads in two layers (MP-ADR-018 Amendment 1): curated topics, nodes, edges and evidence excerpts, plus owner-granted raw `memory_search` / `memory_fetch` with masked snippets and cloud fetch bounds; Secret-Shield masking of obvious secrets on every reply; a plain-words notice on Choose chats for remote apps; setup guides for the claude.ai custom connector and the Gemini app; real qualification of read, revoke and lock on both; Parity Matrix hosted-read cells | read part of MP-NET-03, hosted read cells of MP-PAR-02, hosted Gemini part of MP-7MCP-06 | MP-R1-WP04, MP-R1-WP08 | `hosted-account` | C + L + O |
+| `MP-R1-WP09.5` | **Browser capture parity: Claude and Gemini.** Bounded manual history scrolling (3 min / 2,000 steps / Stop & save / Cancel, non-positional fallback IDs), per-provider opt-in automatic loaded-DOM saving (zero scroll, independent optional host permissions for `claude.ai` and `gemini.google.com`, legacy ChatGPT-only migration), safe attachment capture (URL refs, safe inline raster ≤ 8/16 MiB, honest `unavailable_reason`, zero remote fetch) with encrypted-vault asset extraction (`asset_path`), native `automatic-dom` admission, immediate post-capture search-index sync so freshly captured chats are directly curatable, and from-scratch real-data Gate L (capture → curate → remote read). Requires owner acceptance of [MP-ADR-019](../security/mp-adr-019-capture-parity-claude-gemini.md). Brief: [2026-12-15-mp-r1-wp09-5-capture-parity-brief.md](2026-12-15-mp-r1-wp09-5-capture-parity-brief.md) | MP-PAR-03 | MP-7B, MP-7C, MP-7E, MP-7L1/U1, MP-7L2/U2 (Done); MP-ADR-019 accepted before merge | `capture-parity`, `capture-claude`, `capture-gemini`, `extension-manifest` | C + L + O, IR |
+| `MP-R1-WP10` | **R1 candidate** (the single Ready PR of the WP04..WP09.5 stack and its one 100K run, see §7). Freeze one SHA, package, run one batched local runbook (import trio, browser capture parity for ChatGPT/Claude/Gemini, Claude Code and Antigravity read and curated write, remote Claude and Gemini read, curation on one topic, Constellation on WebView2/DPI), owner acceptance | — | WP01–WP09.5 | `release` | C + L + O |
 
 ### Release 2
 

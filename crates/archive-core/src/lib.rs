@@ -14,9 +14,10 @@ pub use importers::{
     RawEvidenceEnvelope, ReconciledItem, RecordSpan,
 };
 pub use store::{
-    conversation_id_from_url, markdown, validate_capture, validate_historical_capture,
-    validate_live_capture, validate_stored_capture, verified_image_asset,
-    HistoricalImportAuthorization, MAX_CAPTURE_BYTES,
+    conversation_id_from_url, decode_inline_image, markdown, original_conversation_date,
+    validate_capture, validate_historical_capture, validate_live_capture, validate_stored_capture,
+    verified_image_asset, HistoricalImportAuthorization, MAX_CAPTURE_BYTES,
+    MAX_INLINE_IMAGE_TOTAL_BYTES,
 };
 
 /// Parses an RFC 3339 timestamp while restricting the date-time separator to `T`, `t`, or ASCII
@@ -138,6 +139,13 @@ pub struct Attachment {
     pub asset_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
+    /// Image metadata observed in the page (MP-ADR-019 D4): text only, never fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_domain: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

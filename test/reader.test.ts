@@ -34,12 +34,14 @@ test("plain transcript text is inserted as text, never parsed as HTML", () => {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://archive.test/" });
   const content = renderMessageContent(dom.window.document, {
     format: "plain",
-    text: "<img src=x onerror=alert(1)> **not bold**",
+    text: "<img src=x onerror=alert(1)> **not bold**\nsecond line",
   });
   assert.equal(content.className, "message-content");
   assert.equal(content.querySelector("img"), null);
   assert.equal(content.querySelector("strong"), null);
-  assert.equal(content.textContent, "<img src=x onerror=alert(1)> **not bold**");
+  const paragraph = content.querySelector("p");
+  assert.equal(paragraph?.className, "message-plain");
+  assert.equal(content.textContent, "<img src=x onerror=alert(1)> **not bold**\nsecond line");
 });
 
 test("sanitized links keep only http, https and mailto destinations", () => {

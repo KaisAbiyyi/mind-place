@@ -33,6 +33,55 @@
   overflow-wrap: anywhere;
 }
 
+.ui2-constellation-attrs {
+  margin: var(--s0);
+}
+
+.ui2-constellation-attr {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding: var(--s2) var(--s0);
+  border-top: var(--hairline) solid var(--line);
+  font-size: var(--t-sm);
+}
+
+.ui2-constellation-attr:first-child {
+  border-top: 0;
+}
+
+.ui2-constellation-attr dt {
+  color: var(--fg-2);
+}
+
+.ui2-constellation-attr dd {
+  margin: var(--s0);
+  text-align: right;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.ui2-constellation-rel-item {
+  display: flex;
+  flex-direction: column;
+  border-top: var(--hairline) solid var(--line);
+}
+
+.ui2-constellation-rel-item:first-child {
+  border-top: 0;
+}
+
+.ui2-constellation-rel-item > .ui2-list-row {
+  border-top: 0;
+}
+
+.ui2-constellation-rel-evidence {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  padding: var(--s0) var(--s4) var(--s3);
+}
+
 .ui2-constellation-map {
   width: 100%;
   overflow: hidden;
@@ -53,8 +102,41 @@
   fill: none;
 }
 
+.ui2-constellation-edge-active {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
 .ui2-constellation-edge-replaced {
   stroke-dasharray: 4 4;
+}
+
+.ui2-constellation-arrow {
+  fill: var(--line-strong);
+}
+
+.ui2-constellation-arrow-active {
+  fill: var(--accent);
+}
+
+.ui2-constellation-edge-label {
+  display: none;
+  fill: var(--fg-3);
+  font-size: var(--t-xs);
+  pointer-events: none;
+  paint-order: stroke;
+  stroke: var(--sunken);
+  stroke-width: 4;
+  stroke-linejoin: round;
+}
+
+.ui2-constellation-edge-label-visible {
+  display: block;
+}
+
+.ui2-constellation-edge-label-active {
+  fill: var(--fg);
+  font-weight: var(--w-medium);
 }
 
 .ui2-constellation-node {

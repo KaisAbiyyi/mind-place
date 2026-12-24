@@ -42,18 +42,32 @@ function detailFixture(key: string): NodeDetail {
       evidence: { source_count: 1, passage_count: 1, quotes: [] }, updated_at_ms: 1_700_000_000_000, current_rev: 1, model_id: "claude-haiku-5.5",
     };
   }
-  return {
-    key, topic_slug: "sibambo", topic_name: "Sibambo", kind: "decision", title: "Port to Rust", summary: "Chosen over patching.", body: "Longer explanation.",
-    aliases: ["rust rewrite"], status: "active", asserted_by: "model",
-    supersedes: { key: "sibambo/decision/patch-ruby", title: "Patch the Ruby plugin", status: "superseded" }, superseded_by: null,
-    relations: [{ rel: "about", outgoing: true, other: { key: "garden/fact/tomatoes", title: "Tomatoes need sun", status: "active" } }],
-    relations_truncated: false,
-    revisions: [
-      { rev: 2, op: "patch", summary: "Chosen over patching.", recorded_at_ms: 1_700_100_000_000, asserted_by: "model", is_current: true },
-      { rev: 1, op: "upsert", summary: "Draft.", recorded_at_ms: 1_700_000_000_000, asserted_by: "model", is_current: false },
-    ],
-    evidence: { source_count: 2, passage_count: 3, quotes: ["we should port it"] }, updated_at_ms: 1_700_100_000_000, current_rev: 2, model_id: "claude-haiku-5.5",
-  };
+    return {
+      key, topic_slug: "sibambo", topic_name: "Sibambo", kind: "decision", title: "Port to Rust", summary: "Chosen over patching.", body: "Longer explanation.",
+      attrs: { runtime_target: "Windows x64", verified: true },
+      aliases: ["rust rewrite"], status: "active", confidence: 0.9, asserted_by: "model",
+      supersedes: { key: "sibambo/decision/patch-ruby", title: "Patch the Ruby plugin", status: "superseded" }, superseded_by: null,
+      relations: [
+        {
+          rel: "about",
+          outgoing: true,
+          other: { key: "garden/fact/tomatoes", title: "Tomatoes need sun", status: "active" },
+          evidence: { source_count: 1, passage_count: 1, quotes: ["tomatoes came up during the Rust port chat"] },
+        },
+        {
+          rel: "supports",
+          outgoing: false,
+          other: { key: "sibambo/decision/patch-ruby", title: "Patch the Ruby plugin", status: "superseded" },
+          evidence: { source_count: 0, passage_count: 0, quotes: [] },
+        },
+      ],
+      relations_truncated: false,
+      revisions: [
+        { rev: 2, op: "patch", summary: "Chosen over patching.", recorded_at_ms: 1_700_100_000_000, asserted_by: "model", is_current: true },
+        { rev: 1, op: "upsert", summary: "Draft.", recorded_at_ms: 1_700_000_000_000, asserted_by: "model", is_current: false },
+      ],
+      evidence: { source_count: 2, passage_count: 3, quotes: ["we should port it"] }, updated_at_ms: 1_700_100_000_000, current_rev: 2, model_id: "claude-haiku-5.5",
+    };
 }
 
 const STAGED: StagedSummary[] = [
@@ -89,6 +103,7 @@ interface RigOptions {
   removeMember?: (args: Record<string, unknown>) => unknown | Promise<unknown>;
   failNode?: boolean;
   goneNode?: boolean;
+  nodeDetail?: unknown;
   decision?: "ok" | "fail" | "slug_conflict";
   locale?: "en" | "id";
   /** MP-UI2-05: answer for resolve_curated_node_chats (an Error is thrown). */
@@ -112,6 +127,7 @@ function rig(options: RigOptions = {}) {
       case "read_constellation_node":
         if (options.failNode) throw new Error("MP_X");
         if (options.goneNode) return null as T;
+        if (options.nodeDetail !== undefined) return options.nodeDetail as T;
         return detailFixture(String(args.key)) as T;
       case "list_staged_generations":
         if (options.staged === "fail") throw new Error("MP_X");
@@ -165,6 +181,8 @@ test("map shows curated items, links and replaced items without any technical id
   await r.settle();
   assert.equal(r.page.element.querySelectorAll(".ui2-constellation-node").length, 3);
   assert.equal(r.page.element.querySelectorAll(".ui2-constellation-edge").length, 1);
+  assert.equal(r.page.element.querySelector(".ui2-constellation-edge-group title")?.textContent, "Port to Rust · Replaces · Patch the Ruby plugin");
+  assert.equal(r.page.element.querySelector(".ui2-constellation-edge-label")?.textContent, "Replaces");
   assert.equal(r.page.element.querySelectorAll(".ui2-constellation-node-replaced").length, 1);
   const names = [...r.page.element.querySelectorAll(".ui2-constellation-node")].map((n) => n.getAttribute("aria-label"));
   assert.ok(names.includes("Port to Rust. Decision"));
@@ -192,8 +210,8 @@ test("empty store, no match, failed and malformed answers all have honest states
   await empty.settle();
   assert.match(empty.page.element.textContent ?? "", /Your map is empty/);
   assert.match(empty.page.element.textContent ?? "", /Items appear here after an AI app writes notes/);
-  empty.button("Go to Memory")!.click();
-  assert.equal(empty.dom.window.location.hash, "#ui2=%2Fmemory");
+  empty.button("Go to Connections")!.click();
+  assert.equal(empty.dom.window.location.hash, "#ui2=%2Fconnections");
 
   const failing = rig({ graph: new Error("MP_X") });
   await failing.settle();
@@ -227,23 +245,33 @@ test("opening an item shows where it came from, what replaced it and related ite
   const text = aside.textContent ?? "";
   assert.match(text, /Port to Rust/);
   assert.match(text, /Chosen over patching\./);
+  assert.match(text, /High confidence/);
   assert.match(text, /In Sibambo/);
   assert.match(text, /Based on 2 chats/);
   assert.match(text, /Written by an AI app/);
+  assert.match(text, /Also known as: rust rewrite/);
+  assert.match(text, /Details/);
+  assert.match(text, /Runtime target.*Windows x64/s);
+  assert.match(text, /Verified.*Yes/s);
   assert.match(text, /Replaces/);
   assert.match(text, /Patch the Ruby plugin/);
-  assert.match(text, /About/);
+  assert.match(text, /Outgoing · About/);
   assert.match(text, /Tomatoes need sun/);
+  assert.match(text, /Supported by 1 chat/);
+  assert.match(text, /tomatoes came up during the Rust port chat/);
+  assert.match(text, /Incoming · Supported by/);
+  assert.match(text, /No supporting evidence was recorded for this link\./);
   assert.match(text, /we should port it/);
   assert.match(text, /Earlier versions/);
   const tech = aside.querySelector<HTMLDetailsElement>("[data-ui2-technical-details]")!;
   assert.equal(tech.open, false);
   assert.match(tech.textContent ?? "", /sibambo\/decision\/rust-port/);
   assert.match(tech.textContent ?? "", /claude-haiku-5\.5/);
-  // The default (visible) text never shows the reference, the model or a revision number.
+  assert.match(tech.textContent ?? "", /90%/);
+  // The default (visible) text never shows the reference, the model, a revision number or raw confidence decimal.
   const visible = aside.cloneNode(true) as HTMLElement;
   visible.querySelectorAll("details").forEach((d) => d.remove());
-  assert.doesNotMatch(visible.textContent ?? "", /rust-port|claude-haiku|Version number/);
+  assert.doesNotMatch(visible.textContent ?? "", /rust-port|claude-haiku|Version number|0\.9/);
   assert.equal(r.nodeButton("Port to Rust")!.getAttribute("aria-pressed"), "true");
   assert.deepEqual(r.calls.at(-1), { command: "read_constellation_node", args: { key: "sibambo/decision/rust-port" } });
 });
@@ -1091,4 +1119,29 @@ test("MP-R1-WP05A Part B (finding 3): failed remove_package_member still reports
   assert.equal(r.button("Publish package")!.disabled, false);
   const afterRow = r.page.element.querySelector<HTMLElement>(".ui2-review-member")!;
   assert.ok(afterRow.querySelector(".ui2-inline-confirm > button"), "chat remains removable when removal itself failed");
+});
+
+test("malformed node detail shows honest error instead of throwing, and non-scalar attrs are skipped", async () => {
+  const malformed = rig({ nodeDetail: { key: "sibambo/decision/rust-port", title: "Port to Rust" } });
+  await malformed.settle();
+  malformed.nodeButton("Port to Rust")!.dispatchEvent(new malformed.dom.window.MouseEvent("click", { bubbles: true }));
+  await malformed.settle();
+  const errAside = malformed.page.element.querySelector<HTMLElement>(".ui2-constellation-aside")!;
+  assert.match(errAside.textContent ?? "", /Could not load this view/);
+  malformed.page.destroy();
+
+  const withObjects = rig({
+    nodeDetail: {
+      ...detailFixture("sibambo/decision/rust-port"),
+      attrs: { runtime_target: "Windows x64", nested: { a: 1 }, list: [1, 2], verified: true },
+    },
+  });
+  await withObjects.settle();
+  withObjects.nodeButton("Port to Rust")!.dispatchEvent(new withObjects.dom.window.MouseEvent("click", { bubbles: true }));
+  await withObjects.settle();
+  const okAside = withObjects.page.element.querySelector<HTMLElement>(".ui2-constellation-aside")!;
+  assert.match(okAside.textContent ?? "", /Windows x64/);
+  assert.doesNotMatch(okAside.textContent ?? "", /\[object Object\]/);
+  assert.doesNotMatch(okAside.textContent ?? "", /Nested|List/);
+  withObjects.page.destroy();
 });

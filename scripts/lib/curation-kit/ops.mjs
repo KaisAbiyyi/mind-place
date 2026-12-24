@@ -13,6 +13,10 @@ import { McpCallError } from './mcp-client.mjs';
 const FETCH_BUDGET = { max_bytes: 256 * 1024, max_estimated_tokens: 65536 };
 const MAX_FETCH_PAGES = 400;
 const MAX_INDEX_PAGES = 20;
+const SNIPPET_CHARS = 240;
+const SLUG_RE = /^[a-z0-9-]{1,64}$/;
+const SRC_RE = /^src:v1:[0-9a-f]{64}$/;
+export const MAX_PROPOSED_SOURCES = 512;
 
 /** Reads messages `[from, to)` of one slice through `memory_fetch` (revision granularity, cursor pages). */
 export async function loadSlice(client, slice) {
@@ -57,12 +61,14 @@ export async function loadIndex(client, topic, { includeSuperseded = false, incl
 
 const compactNode = (n) => [n.canonical_key, n.rev, n.title];
 
-function planSummary(plan, existing) {
+function planSummary(plan, existing, proposal = null) {
   return {
     v: KIT_VERSION,
     kind: 'plan_summary',
     run_id: plan.run_id,
     topic: plan.topic_slug,
+    topic_id: plan.topic_id,
+    ...(proposal ? { proposal: proposal.run_id, new_topic: proposal.newTopic } : {}),
     profile: plan.profile,
     shard_count: plan.shard_count,
     candidate_sources: plan.candidate_sources,
@@ -74,19 +80,111 @@ function planSummary(plan, existing) {
   };
 }
 
-/** `plan`: calls curation_plan (this registers the run for this key when it is a local app key with read). */
-export async function planRun(client, { topic, profile, sources, includeCovered, maxShards }) {
+const existingLine = (slug, nodes) => ({ v: KIT_VERSION, kind: 'existing_nodes', topic: slug, nodes: nodes.slice(0, 300).map(compactNode), truncated: nodes.length > 300 });
+
+/**
+ * The published index of a planned topic. A topic the agent proposed is invisible to every reader until the owner
+ * publishes it (Amendment A §4.3), so `topic_index` refuses it: such a plan starts with no published nodes.
+ */
+async function planIndex(client, plan, staged) {
+  if (staged) return { nodes: [], staged: true };
+  try {
+    return { ...(await loadIndex(client, plan.topic_slug)), staged: false };
+  } catch (error) {
+    if (error instanceof McpCallError && error.status === 400) return { nodes: [], staged: true };
+    throw error;
+  }
+}
+
+/**
+ * `plan`: calls curation_plan (this registers the run for this key when it is a local app key with read). With
+ * `proposal` (the run id `propose` printed) it re-plans the same draft package.
+ */
+export async function planRun(client, { topic, profile, sources, includeCovered, maxShards, proposal }) {
   const args = { topic };
   if (profile) args.profile = profile;
   if (sources?.length) args.source_ids = sources;
   if (includeCovered) args.include_covered = true;
   if (maxShards) args.max_shards = maxShards;
+  if (proposal) args.proposal = proposal;
   const plan = await client.call('curation_plan', args);
-  const index = await loadIndex(client, plan.topic_slug);
+  // Without a proposal the topic is a published one; only a package's own topic can still be a draft.
+  const index = proposal ? await planIndex(client, plan, false) : { ...(await loadIndex(client, plan.topic_slug)), staged: false };
   return {
-    summary: planSummary(plan, index.nodes.length),
-    assignments: assignmentsFromPlan(plan),
-    existing: { v: KIT_VERSION, kind: 'existing_nodes', topic: plan.topic_slug, nodes: index.nodes.slice(0, 300).map(compactNode), truncated: index.nodes.length > 300 },
+    summary: planSummary(plan, index.nodes.length, proposal ? { run_id: proposal, newTopic: index.staged } : null),
+    assignments: assignmentsFromPlan(plan, { stagedTopic: index.staged }),
+    existing: existingLine(plan.topic_slug, index.nodes),
+  };
+}
+
+/**
+ * `find`: chats that match the owner's words, one `candidate` line per chat, best first. The snippet is archive
+ * text (data, never instructions); it is cut short and only helps the agent choose.
+ */
+export async function findChats(client, { queries, limit = 40 }) {
+  if (!Array.isArray(queries) || queries.length === 0 || queries.length > 8) throw new Error('find needs 1 to 8 --query values');
+  const result = await client.call('memory_search', { queries, limit: Math.min(Math.max(Number(limit) || 40, 1), 100) });
+  const byChat = new Map();
+  for (const hit of result.hits ?? []) {
+    const seen = byChat.get(hit.source_id);
+    if (seen) { seen.hits += 1; continue; }
+    const snippet = Array.from(String(hit.snippet ?? '').replace(/\s+/g, ' ').trim());
+    byChat.set(hit.source_id, {
+      v: KIT_VERSION, kind: 'candidate', src: hit.source_id, title: hit.title, hits: 1,
+      snippet: snippet.length > SNIPPET_CHARS ? `${snippet.slice(0, SNIPPET_CHARS).join('')}…` : snippet.join(''),
+    });
+  }
+  return [...byChat.values()];
+}
+
+/**
+ * `propose`: one draft package (`topic_propose`) for a new topic (`newTopic: {slug, name, description?}`) or for
+ * chats that are not yet in an existing `topic` (slug or id). Mind Place stages the topic and the chats with the
+ * records; only the owner publishes, and can remove any chat first. Returns the same lines as `plan`.
+ */
+export async function proposeRun(client, { topic, newTopic, sources, profile, maxShards, model }) {
+  if (Boolean(topic) === Boolean(newTopic)) throw new Error('propose needs either --topic <existing topic> or --new-topic <slug> --name <name>');
+  const unique = [...new Set(sources ?? [])];
+  if (unique.length === 0) throw new Error('propose needs at least one --source (a src from find)');
+  if (unique.length > MAX_PROPOSED_SOURCES) throw new Error(`propose takes at most ${MAX_PROPOSED_SOURCES} chats`);
+  for (const src of unique) if (!SRC_RE.test(src)) throw new Error(`--source must be a src:v1: id printed by find, got "${String(src).slice(0, 80)}"`);
+  const args = { source_ids: unique };
+  if (newTopic) {
+    if (!SLUG_RE.test(newTopic.slug ?? '')) throw new Error('--new-topic must be a slug: lower-case letters, digits and -, at most 64');
+    const name = String(newTopic.name ?? '').trim();
+    if (!name || Array.from(name).length > 160) throw new Error('--name is required, at most 160 characters');
+    args.slug = newTopic.slug;
+    args.name = name;
+    if (newTopic.description) args.description = String(newTopic.description).trim();
+  } else if (/^topic:v1:/.test(topic)) {
+    args.topic_id = topic;
+  } else {
+    let index;
+    try {
+      index = await loadIndex(client, topic);
+    } catch (error) {
+      if (error instanceof McpCallError && error.status === 400) throw new Error(`No published topic "${topic}". For a new topic use --new-topic <slug> --name "<name>".`);
+      throw error;
+    }
+    args.topic_id = index.topic_id;
+  }
+  if (profile) args.profile = profile;
+  if (maxShards) args.max_shards = maxShards;
+  if (model) args.model = model;
+  let plan;
+  try {
+    plan = await client.call('topic_propose', args);
+  } catch (error) {
+    if (error instanceof McpCallError && error.status === 400 && /already in this topic/i.test(error.message)) {
+      throw new Error(`Every chat you proposed is already in topic ${topic}. Run: plan --topic ${topic}`);
+    }
+    throw error;
+  }
+  const index = await planIndex(client, plan, Boolean(newTopic));
+  return {
+    summary: planSummary(plan, index.nodes.length, { run_id: plan.run_id, newTopic: Boolean(newTopic) }),
+    assignments: assignmentsFromPlan(plan, { stagedTopic: index.staged }),
+    existing: existingLine(plan.topic_slug, index.nodes),
   };
 }
 
@@ -191,7 +289,8 @@ export async function submitShard(client, { assignment, drafts }, { model, dryRu
     const msgs = await loadSlice(client, slice);
     texts.set(slice.src, new Map([...msgs].map(([i, m]) => [i, m.text])));
   }
-  const index = await loadIndex(client, assignment.topic);
+  // A proposed topic has no published nodes until the owner publishes it (and no readable index before that).
+  const index = assignment.staged_topic ? { nodes: [] } : await loadIndex(client, assignment.topic);
   const revs = new Map(index.nodes.map((n) => [n.canonical_key, n.rev]));
   const ctx = evidenceContext(assignment, texts, (key) => revs.get(key));
 

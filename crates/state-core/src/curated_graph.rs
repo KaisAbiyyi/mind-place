@@ -40,6 +40,8 @@ pub const CONSTELLATION_MAX_NODES: usize = 120;
 pub const CONSTELLATION_MAX_EDGES: usize = 240;
 pub const CONSTELLATION_MAX_TOPICS: usize = 200;
 pub const CONSTELLATION_MAX_FIND_CHARS: usize = 64;
+pub const MEMORY_LIST_MAX_ITEMS: usize = 120;
+pub const MEMORY_FIND_MAX_CHARS: usize = 128;
 /// Longest CNF key (`<topic>/<kind>/<slug>`): 64 + 1 + 9 + 1 + 64, rounded to the store's 140 column bound.
 pub const CONSTELLATION_MAX_KEY_BYTES: usize = 140;
 pub const NODE_MAX_REVISIONS: usize = 50;
@@ -113,6 +115,41 @@ pub struct NodeRelation {
     /// True when the selected node is the `from` side of the edge.
     pub outgoing: bool,
     pub other: NodeLink,
+    /// Evidence recorded specifically for this link; empty counts/quotes mean none was recorded.
+    pub evidence: NodeEvidenceSummary,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CuratedMemoryQuery<'a> {
+    /// Restrict the list to one topic (exact slug).
+    pub topic_slug: Option<&'a str>,
+    /// Case-insensitive text matched against title, summary, body, aliases and topic name.
+    pub query: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct CuratedMemoryItem {
+    pub key: String,
+    pub topic_slug: String,
+    pub topic_name: String,
+    pub kind: CuratedNodeKind,
+    pub title: String,
+    pub summary: String,
+    pub status: CuratedNodeStatus,
+    pub confidence: Option<f64>,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct CuratedMemoryList {
+    pub topics: Vec<ConstellationTopic>,
+    pub topics_truncated: bool,
+    pub items: Vec<CuratedMemoryItem>,
+    /// Total matching visible curated items before truncation.
+    pub total: usize,
+    pub truncated: bool,
+    /// True when no published curated node exists at all.
+    pub store_empty: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -269,14 +306,16 @@ fn redaction_json(store: &StateStore) -> Result<String> {
 }
 
 fn normalize_find(raw: Option<&str>) -> Result<Option<String>> {
+    normalize_search_text(raw, CONSTELLATION_MAX_FIND_CHARS)
+}
+
+fn normalize_search_text(raw: Option<&str>, max_chars: usize) -> Result<Option<String>> {
     let Some(raw) = raw else { return Ok(None) };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.chars().count() > CONSTELLATION_MAX_FIND_CHARS
-        || trimmed.chars().any(char::is_control)
-    {
+    if trimmed.chars().count() > max_chars || trimmed.chars().any(char::is_control) {
         return Err(StateError::InvalidValue);
     }
     Ok(Some(trimmed.to_lowercase()))
@@ -584,7 +623,7 @@ impl StateStore {
 
         // Related items: active edges either way, other end visible.
         let relation_sql = format!(
-            "SELECT e.rel, (e.from_node_id = ?1) AS outgoing, n.canonical_key, n.title, n.status
+            "SELECT e.id, e.rel, (e.from_node_id = ?1) AS outgoing, n.canonical_key, n.title, n.status
              FROM curated_edges e
              JOIN curated_nodes n ON n.id = CASE WHEN e.from_node_id = ?1 THEN e.to_node_id ELSE e.from_node_id END
              WHERE e.status = 'active' AND (e.from_node_id = ?1 OR e.to_node_id = ?1)
@@ -603,19 +642,39 @@ impl StateStore {
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)? != 0,
-                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? != 0,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 },
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let relations_truncated = rel_rows.len() > NODE_MAX_RELATIONS;
+        let mut edge_count_stmt = db.prepare(
+            "SELECT COUNT(DISTINCT source_ref), COUNT(*) FROM curated_edge_evidence_spans
+             WHERE edge_id = ?1",
+        )?;
+        let mut edge_quote_stmt = db.prepare(
+            "SELECT quote FROM curated_edge_evidence_spans
+             WHERE edge_id = ?1 AND quote IS NOT NULL
+             ORDER BY ordinal LIMIT ?2",
+        )?;
         let mut relations = Vec::new();
-        for (rel, outgoing, other_key, other_title, other_status) in
+        for (edge_id, rel, outgoing, other_key, other_title, other_status) in
             rel_rows.into_iter().take(NODE_MAX_RELATIONS)
         {
+            let (edge_sources, edge_passages): (i64, i64) =
+                edge_count_stmt.query_row([&edge_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let edge_quotes = edge_quote_stmt
+                .query_map(params![&edge_id, NODE_MAX_QUOTES as i64], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|q| q.chars().take(NODE_MAX_QUOTE_CHARS).collect::<String>())
+                .collect::<Vec<_>>();
             relations.push(NodeRelation {
                 rel: CuratedEdgeRel::parse(&rel).map_err(|_| StateError::Corrupt)?,
                 outgoing,
@@ -623,6 +682,11 @@ impl StateStore {
                     key: other_key,
                     title: other_title,
                     status: CuratedNodeStatus::parse(&other_status)?,
+                },
+                evidence: NodeEvidenceSummary {
+                    source_count: edge_sources as usize,
+                    passage_count: edge_passages as usize,
+                    quotes: edge_quotes,
                 },
             });
         }
@@ -707,6 +771,133 @@ impl StateStore {
             current_rev,
             model_id,
         }))
+    }
+
+    /// MP-R1-WP09.7 (D1): bounded readable list of the same published curated
+    /// nodes shown on Constellation, ordered newest-first for Memory, Home and
+    /// Global Search.
+    pub fn curated_memory_list(&self, query: &CuratedMemoryQuery<'_>) -> Result<CuratedMemoryList> {
+        let needle = normalize_search_text(query.query, MEMORY_FIND_MAX_CHARS)?;
+        let topic_slug = match query.topic_slug {
+            Some(slug) => {
+                crate::topics::valid_cnf_slug(slug)?;
+                Some(slug)
+            }
+            None => None,
+        };
+        let redacted = redaction_json(self)?;
+        let db = self.read_connection()?;
+
+        let topic_sql = format!(
+            "SELECT t.slug, t.name, t.is_project, COUNT(*) AS c
+             FROM curated_nodes n JOIN topics t ON t.id = n.topic_id
+             WHERE t.lifecycle = 'active' AND n.status IN ('active','superseded') AND {}
+             GROUP BY t.id
+             ORDER BY c DESC, t.name, t.slug
+             LIMIT ?2",
+            node_visible_clause(1)
+        );
+        let mut topics = db
+            .prepare(&topic_sql)?
+            .query_map(
+                params![redacted, (CONSTELLATION_MAX_TOPICS + 1) as i64],
+                |r| {
+                    Ok(ConstellationTopic {
+                        slug: r.get(0)?,
+                        name: r.get(1)?,
+                        is_project: r.get::<_, i64>(2)? != 0,
+                        node_count: r.get::<_, i64>(3)? as usize,
+                    })
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let topics_truncated = topics.len() > CONSTELLATION_MAX_TOPICS;
+        topics.truncate(CONSTELLATION_MAX_TOPICS);
+
+        let where_clause = format!(
+            "t.lifecycle = 'active'
+             AND n.status IN ('active','superseded')
+             AND (?1 IS NULL OR t.slug = ?1)
+             AND (?2 IS NULL
+                  OR instr(lower(n.title), ?2) > 0
+                  OR instr(lower(n.summary), ?2) > 0
+                  OR (n.body IS NOT NULL AND instr(lower(n.body), ?2) > 0)
+                  OR instr(lower(t.name), ?2) > 0
+                  OR EXISTS (SELECT 1 FROM curated_node_aliases a
+                              WHERE a.node_id = n.id AND instr(lower(a.alias), ?2) > 0))
+             AND {}",
+            node_visible_clause(3)
+        );
+        let total_sql = format!(
+            "SELECT COUNT(*) FROM curated_nodes n JOIN topics t ON t.id = n.topic_id WHERE {where_clause}"
+        );
+        let total: i64 = db.query_row(&total_sql, params![topic_slug, needle, redacted], |r| {
+            r.get(0)
+        })?;
+
+        let list_sql = format!(
+            "SELECT n.canonical_key, t.slug, t.name, n.kind, n.title, n.summary,
+                    n.status, n.confidence, n.updated_at_ms
+             FROM curated_nodes n JOIN topics t ON t.id = n.topic_id
+             WHERE {where_clause}
+             ORDER BY (n.status = 'active') DESC, n.updated_at_ms DESC, n.canonical_key
+             LIMIT ?4"
+        );
+        let raw_items = db
+            .prepare(&list_sql)?
+            .query_map(
+                params![
+                    topic_slug,
+                    needle,
+                    redacted,
+                    (MEMORY_LIST_MAX_ITEMS + 1) as i64
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<f64>>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let truncated = raw_items.len() > MEMORY_LIST_MAX_ITEMS;
+        let mut items = Vec::with_capacity(raw_items.len().min(MEMORY_LIST_MAX_ITEMS));
+        for (key, slug, name, kind, title, summary, status, confidence, updated_at_ms) in
+            raw_items.into_iter().take(MEMORY_LIST_MAX_ITEMS)
+        {
+            items.push(CuratedMemoryItem {
+                key,
+                topic_slug: slug,
+                topic_name: name,
+                kind: CuratedNodeKind::parse(&kind).map_err(|_| StateError::Corrupt)?,
+                title,
+                summary,
+                status: CuratedNodeStatus::parse(&status)?,
+                confidence,
+                updated_at_ms,
+            });
+        }
+
+        let store_empty = if items.is_empty() {
+            !any_visible_node(&db, &redacted)?
+        } else {
+            false
+        };
+        Ok(CuratedMemoryList {
+            topics,
+            topics_truncated,
+            items,
+            total: total as usize,
+            truncated,
+            store_empty,
+        })
     }
 
     /// MP-UI2-05: the conversations behind one accepted curated node, for the

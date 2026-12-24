@@ -6,16 +6,16 @@
 
 | Provider | Entry | Saved identity | Manual loaded DOM | Manual history scroll | Automatic loaded-only | Raw evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| ChatGPT | activeTab on official `chatgpt.com` | saved UUID path or project UUID route | yes | explicit bounded job | opt-in, ChatGPT-only | immutable Capture V1 JSONL |
-| Gemini | activeTab on `gemini.google.com` | `/app/<id>` or `/u/<n>/app/<id>` | yes | no | no | immutable Capture V1 JSONL |
-| Claude | activeTab on `claude.ai` | saved chat UUID or project/chat UUID | yes | no | no | immutable Capture V1 JSONL |
+| ChatGPT | activeTab on official `chatgpt.com` | saved UUID path or project UUID route | yes | explicit bounded job | opt-in, own origin only | immutable Capture V1 JSONL |
+| Gemini | activeTab on `gemini.google.com` | `/app/<id>` or `/u/<n>/app/<id>` | yes | explicit bounded job (MP-R1-WP09.5) | opt-in, own origin only (MP-R1-WP09.5) | immutable Capture V1 JSONL |
+| Claude | activeTab on `claude.ai` | saved chat UUID or project/chat UUID | yes | explicit bounded job (MP-R1-WP09.5) | opt-in, own origin only (MP-R1-WP09.5) | immutable Capture V1 JSONL |
 | Generic | unlocked-owner selected file, **not browser** | SHA-256 of raw source under `mindplace-import://generic/` | no | no | no | exact `.raw` UTF-8 source + derived immutable Capture V1 JSONL |
 
 Generic accepts only bounded, explicitly structured JSON, Markdown or HTML transcripts. It is not an arbitrary website scraper and cannot claim a native DOM capture. `PROVIDER_CAPABILITIES` in `extension/providers/capability-matrix.mjs` projects the bundled browser descriptors and a distinct generic import entry. The object is informational; enforcement stays in the adapter URL parser, per-tab worker and popup checks, native capture host, archive core and explicit Tauri owner import gate. No runtime permission is derived from this matrix.
 
 ## Privacy and regression invariants
 
-1. **No privilege expansion:** Manifest v3 has only activeTab, scripting, nativeMessaging and storage. No unconditional host permissions or manifest content scripts. `https://chatgpt.com/*` is the **only** optional persistent origin and only for explicit ChatGPT automatic opt-in. Claude/Gemini manual capture uses activeTab and does not install observers.
+1. **No privilege expansion:** Manifest v3 has only activeTab, scripting, nativeMessaging and storage. No unconditional host permissions or manifest content scripts. The only optional persistent origins are `https://chatgpt.com/*`, `https://claude.ai/*` and `https://gemini.google.com/*` (MP-ADR-019 D1). Each is requested and revoked on its own, only by that provider's explicit automatic opt-in; granting one never grants another. Manual capture uses activeTab and installs no observer.
 2. **Identity fail closed:** exact official HTTPS origin, supported saved route, no credentials, browser top-frame admission where implemented; worker checks the tab again before submit. Browser V1 must match the selected provider, source URL, conversation ID and capture mode. Native independently rejects cross-provider spoofing and invalid mode/identity.
 3. **Private data:** proven Temporary Chat, private/incognito modes are excluded. No browsing history or other tabs are imported. DOM readers only use visible conversation turns; never read sidebar or hidden thinking. A provider UI change must fail closed when no recognized turns remain rather than fabricate an archive.
 4. **Observed truth only:** `completeness: partial` and warnings always accompany DOM and generic captures. Missing authored timestamps, models, attachments, unseen branches, tool actions and hidden chain-of-thought are not inferred. Claude preserves exposed branch/regeneration IDs; Gemini preserves observed revision differences.

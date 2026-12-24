@@ -88,7 +88,7 @@ test('Windows portable payload includes the verified helper, notices and receipt
     for (const name of [`mind-place${exe}`, `mind-place-capture-host${exe}`]) fs.writeFileSync(path.join(source, name), 'app fixture');
     fs.writeFileSync(path.join(extension, 'manifest.json'), JSON.stringify({
       permissions: ['activeTab', 'scripting', 'nativeMessaging', 'storage'],
-      optional_host_permissions: ['https://chatgpt.com/*'],
+      optional_host_permissions: ['https://chatgpt.com/*', 'https://claude.ai/*', 'https://gemini.google.com/*'],
       background: { service_worker: 'worker.mjs', type: 'module' },
     }));
     fs.writeFileSync(path.join(root, 'notices'), 'product notices');
@@ -257,7 +257,7 @@ test('prepareTunnelHelper and stageProduct reject concurrent destination swaps a
     for (const name of [`mind-place${exe}`, `mind-place-capture-host${exe}`]) fs.writeFileSync(path.join(source, name), 'app fixture');
     fs.writeFileSync(path.join(extension, 'manifest.json'), JSON.stringify({
       permissions: ['activeTab', 'scripting', 'nativeMessaging', 'storage'],
-      optional_host_permissions: ['https://chatgpt.com/*'],
+      optional_host_permissions: ['https://chatgpt.com/*', 'https://claude.ai/*', 'https://gemini.google.com/*'],
       background: { service_worker: 'worker.mjs', type: 'module' },
     }));
     fs.writeFileSync(path.join(root, 'notices'), 'product notices');

@@ -110,7 +110,7 @@ test('automatic coordinator applies normalized admission before hashing or nativ
     const result = await fake.send({ type: 'auto-capture', sourceUrl: url }, pageSender);
     assert.equal(result.ok, false);
     assert.equal(fake.saves.length, 0);
-    assert.notEqual(fake.stored.automaticSavingStatus?.state, 'saved');
+    assert.notEqual(fake.stored.automaticSavingStatusByProvider?.chatgpt?.state, 'saved');
   }
 });
 
@@ -127,7 +127,7 @@ test('native failure is reported and has no automatic retry loop', async () => {
   assert.equal(result.ok, false);
   await pause(80);
   assert.equal(fake.saves.length, 1);
-  assert.match(fake.stored.automaticSavingStatus.message, /host|setup|register/i);
+  assert.match(fake.stored.automaticSavingStatusByProvider.chatgpt.message, /host|setup|register/i);
 });
 
 async function observerFixture(enabled, html) {
@@ -136,7 +136,7 @@ async function observerFixture(enabled, html) {
   const source = await readFile(new URL('../extension/auto-observer.js', import.meta.url), 'utf8');
   dom.window.eval(source);
   dom.window.chrome = { runtime: { id: runtimeId, onMessage: event(), sendMessage: async message => {
-    if (message.type === 'auto-page-state') return { enabled };
+    if (message.type === 'auto-page-state') return { enabled, provider: 'chatgpt' };
     calls.push(message); return { ok: true };
   } }, storage: { onChanged: event() } };
   const controller = dom.window.eval('installAutomaticObserver({ quietMs: 20, maxWaitMs: 65, tickMs: 15 })');

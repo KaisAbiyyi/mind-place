@@ -51,8 +51,8 @@ test('capability matrix is a frozen projection of bundled adapters, generic is f
   assert.deepEqual(PROVIDER_CAPABILITIES.map(entry => entry.provider), ['chatgpt', 'gemini', 'claude', 'generic']);
   const expectations = {
     chatgpt: ['https://chatgpt.com', true, true, true],
-    gemini: ['https://gemini.google.com', true, false, false],
-    claude: ['https://claude.ai', true, false, false],
+    gemini: ['https://gemini.google.com', true, true, true],
+    claude: ['https://claude.ai', true, true, true],
   };
   for (const adapter of CAPTURE_ADAPTERS) {
     const entry = PROVIDER_CAPABILITIES.find(row => row.provider === adapter.id);
@@ -83,8 +83,13 @@ test('capability matrix is a frozen projection of bundled adapters, generic is f
   assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'nativeMessaging', 'storage']);
   assert.equal(Object.hasOwn(manifest, 'host_permissions'), false);
   assert.equal(Object.hasOwn(manifest, 'content_scripts'), false);
-  assert.deepEqual(AUTO_ORIGINS, ['https://chatgpt.com/*']);
-  assert.deepEqual(manifest.optional_host_permissions, AUTO_ORIGINS);
+  // MP-ADR-019 D1: exactly one optional origin per automatic provider, nothing else.
+  assert.deepEqual([...AUTO_ORIGINS].sort(), ['https://chatgpt.com/*', 'https://claude.ai/*', 'https://gemini.google.com/*']);
+  assert.deepEqual([...manifest.optional_host_permissions].sort(), [...AUTO_ORIGINS].sort());
+  for (const adapter of CAPTURE_ADAPTERS) {
+    assert.deepEqual(adapter.automatic.origins, [adapter.pageOrigins[0] + '/*']);
+    assert.ok(Object.isFrozen(adapter.automatic.origins));
+  }
 });
 
 test('cross-provider synthetic captures preserve partial provenance and never read outside visible loaded turns', () => {

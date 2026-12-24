@@ -16,9 +16,10 @@ use crate::{
 use mind_place_archive::ConversationSummary;
 use mind_place_index::vault_archive::StagedPackageChat;
 use mind_place_state::{
-    ConstellationGraph, ConstellationNodeDetail, ConstellationQuery, PackageMemberRemovalReceipt,
-    StagedGenerationReview, StagedGenerationSummary, StagedPackageConversation, StateStore,
-    CONSTELLATION_MAX_KEY_BYTES, REVIEW_MAX_GENERATIONS,
+    ConstellationGraph, ConstellationNodeDetail, ConstellationQuery, CuratedMemoryList,
+    CuratedMemoryQuery, PackageMemberRemovalReceipt, StagedGenerationReview,
+    StagedGenerationSummary, StagedPackageConversation, StateStore, CONSTELLATION_MAX_KEY_BYTES,
+    MEMORY_FIND_MAX_CHARS, REVIEW_MAX_GENERATIONS,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -30,6 +31,7 @@ const INVALID_INPUT: &str = "MP_STATE_INVALID_VALUE:input is too long";
 /// Renderer-supplied text is capped before it reaches a blocking worker or the parser.
 const MAX_TOPIC_BYTES: usize = 64;
 const MAX_FIND_BYTES: usize = 4 * 64; // 64 characters, up to four bytes each
+const MAX_MEMORY_QUERY_BYTES: usize = 4 * MEMORY_FIND_MAX_CHARS;
 const MAX_ID_BYTES: usize = 256;
 
 fn capped(value: &str, max: usize) -> Result<(), String> {
@@ -69,6 +71,23 @@ pub(super) async fn read_constellation_node(
 ) -> Result<Option<ConstellationNodeDetail>, String> {
     capped(&key, CONSTELLATION_MAX_KEY_BYTES)?;
     read_memory_authority(&state, move |authority| authority.constellation_node(&key)).await
+}
+
+#[tauri::command]
+pub(super) async fn list_curated_memories(
+    state: State<'_, AppState>,
+    topic: Option<String>,
+    query: Option<String>,
+) -> Result<CuratedMemoryList, String> {
+    capped(topic.as_deref().unwrap_or(""), MAX_TOPIC_BYTES)?;
+    capped(query.as_deref().unwrap_or(""), MAX_MEMORY_QUERY_BYTES)?;
+    read_memory_authority(&state, move |authority| {
+        authority.curated_memory_list(&CuratedMemoryQuery {
+            topic_slug: topic.as_deref(),
+            query: query.as_deref(),
+        })
+    })
+    .await
 }
 
 #[tauri::command]

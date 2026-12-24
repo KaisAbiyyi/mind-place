@@ -33,6 +33,9 @@ pub enum FetchGranularity {
     Revision,
 }
 
+/// The `message_id` search gives a hit that matched only the chat's title.
+const TITLE_HIT_ID: &str = "@title";
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct FetchBudget {
@@ -380,9 +383,12 @@ impl IndexStore {
             FetchGranularity::Revision => (0, messages.len()),
             FetchGranularity::Message | FetchGranularity::Window => {
                 let target = request.message_id.as_deref().unwrap_or_default();
+                // A search hit on the chat's title is not a message. It opens at
+                // the first one, so the hit's identifiers work as they are.
                 let at = messages
                     .iter()
                     .position(|message| message.id == target)
+                    .or((target == TITLE_HIT_ID && !messages.is_empty()).then_some(0))
                     .ok_or(IndexError::InvalidQuery)?;
                 if request.granularity == FetchGranularity::Message {
                     (at, at + 1)

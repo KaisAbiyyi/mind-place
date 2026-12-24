@@ -35,7 +35,8 @@ interface Option {
   path: string;
 }
 
-/** The map backend caps its find text at 64 characters. */
+/** Backend caps for curated memory (128) and map (64) find text. */
+const MAX_MEM_QUERY_CHARS = 128;
 const MAX_MAP_FIND_CHARS = 64;
 const RESULT_LIMIT = 20;
 const ORDER: readonly SearchGroup[] = ["mem", "chats", "map", "files"];
@@ -243,7 +244,7 @@ export function createUi2GlobalSearch(deps: Ui2GlobalSearchDeps): Ui2GlobalSearc
     if (!invoke) return { state: "failed" };
     try {
       const rows =
-        group === "mem" ? memoryRows(await invoke<unknown>("list_memory_inspection", { query: text }))
+        group === "mem" ? memoryRows(await invoke<unknown>("list_curated_memories", { topic: null, query: text.slice(0, MAX_MEM_QUERY_CHARS) }))
           : group === "chats" ? chatRows(await invoke<unknown>("search_archive_index", { query: text, limit: RESULT_LIMIT }))
             : group === "map" ? mapRows(await invoke<unknown>("read_constellation", { find: text.slice(0, MAX_MAP_FIND_CHARS) }))
               : fileRows(await invoke<unknown>("search_document_index", { query: text, limit: RESULT_LIMIT }));
