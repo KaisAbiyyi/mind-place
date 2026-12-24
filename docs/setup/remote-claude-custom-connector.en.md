@@ -34,7 +34,7 @@ Obvious secrets in returned text (API keys, tokens, passwords, private keys, lin
 
 ## Private chats
 
-One private list covers every web app, including apps you add later. Change it with **Change private chats** next to an app, or with the switch **Don't share with AI apps on the web** in a chat's Info panel in Archive. A change takes effect on the next read. A note that quotes a private chat is hidden from web apps too. AI apps on your own computer can still read private chats.
+One private list covers every web app you add this way, including ones you add later. A ChatGPT connection is separate and stays chat by chat. Change it with **Change private chats** next to an app, or with the switch **Don't share with AI apps on the web** in a chat's Info panel in Archive. A change takes effect on the next read. A note that quotes a private chat is hidden from web apps too. AI apps on your own computer can still read private chats.
 
 A web app you added before this setting keeps the chats you allowed one by one until you finish the sharing step for it.
 

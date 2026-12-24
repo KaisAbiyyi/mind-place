@@ -444,6 +444,7 @@ test("a new web app opens the private-chat step, and confirming it with nothing 
   assert.match(text, /Choose chats to keep private/);
   assert.match(text, /My Claude can read all your chats, including ones you save later\./);
   assert.match(text, /its text is sent to the company behind it/);
+  assert.match(text, /One private list covers the web apps you add here\. A ChatGPT connection is set up separately, chat by chat\./);
   assert.match(text, /AI apps on this computer can still read private chats\./);
   const switches = [...dialogOf(r.doc).querySelectorAll("[role=switch]")];
   assert.deepEqual(switches.map((s) => [s.getAttribute("aria-label"), s.getAttribute("aria-checked")]), [["Share Plan 1", "true"], ["Share Plan 2", "true"]]);
@@ -515,5 +516,6 @@ test("the standing line and the private-chat step are in Indonesian too", async 
   const text = dialogOf(r.doc).textContent ?? "";
   assert.match(text, /Pilih obrolan yang tetap privat/);
   assert.match(text, /teksnya dikirim ke penyedianya/);
+  assert.match(text, /Koneksi ChatGPT diatur terpisah, per obrolan\./);
   r.section.destroy();
 });

@@ -1169,6 +1169,7 @@ test("Info: the web-apps switch reads and saves the chat's private mark, and say
   assert.equal(toggle().getAttribute("aria-label"), "Don't share with AI apps on the web");
   assert.equal(toggle().getAttribute("aria-checked"), "false");
   assert.match(r.page.element.textContent ?? "", /AI apps on this computer can still read it\./);
+  assert.match(r.page.element.textContent ?? "", /A ChatGPT connection is separate: if you chose this chat for it in Connections, it can still read it\./);
   toggle().click();
   await r.settle();
   assert.equal(toggle().getAttribute("aria-checked"), "true");

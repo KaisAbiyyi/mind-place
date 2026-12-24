@@ -11,7 +11,7 @@ The Gemini app can read your Mind Place **curated memory** (topics, notes, links
 
 1. In Mind Place, open **Connections > Advanced**, tick the consent box and press **Start remote access**.
 2. Under **Add a web app**, give it a name, choose **Gemini** and press **Create sign-in**. Copy the **Server address**, **App ID** and **Secret**; the secret is shown only once.
-3. Mind Place opens **Choose chats to keep private**. Every chat starts switched on; switch off the ones Gemini must not read, press **Review**, then **Allow and continue**. The private list is shared by every web app. AI apps on your own computer can still read private chats.
+3. Mind Place opens **Choose chats to keep private**. Every chat starts switched on; switch off the ones Gemini must not read, press **Review**, then **Allow and continue**. The private list is shared by every web app you add this way. A ChatGPT connection is separate and stays chat by chat. AI apps on your own computer can still read private chats.
 4. In the Gemini app, add an MCP connector, choose the **pre-registered client** option, and paste the server address, App ID (Client ID) and Secret (Client Secret). Connect.
 5. **Be quick:** Gemini waits only a short time. Mind Place shows a Windows notification "<name> is waiting for you to allow it" with **Allow** and **Deny**. Press **Allow** there, or in Connections.
 6. Ask Gemini to use Mind Place, for example "what topics are in my Mind Place?".

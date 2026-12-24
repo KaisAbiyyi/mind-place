@@ -42,5 +42,6 @@ Screenshots: `scripts/ui2-wp09-9-visual.mjs` (real shell, mocked native calls, s
 
 ## Owner review items
 
-1. The private list does not change what the ChatGPT tunnel reads (it stays per chat, Amendment 2). A chat marked
-   private that was also allowed to the tunnel is still readable there, while the switch says "AI apps on the web".
+1. Resolved: the private list does not change what a ChatGPT connection reads (it stays per chat, Amendment 2). The
+   Info hint, the dialog's scope line, its review and empty texts and the setup guides now say so (EN and ID). The
+   packaged app does not include the connection helper, so the ChatGPT section of Connections is hidden there.
