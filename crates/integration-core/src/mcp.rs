@@ -322,7 +322,7 @@ fn write_error(id: Value, error: crate::IntegrationError) -> McpReply {
 }
 
 fn meta() -> Value {
-    json!({"io.modelcontextprotocol/serverInfo":{"name":"mind-place","version":"0.2.5"}})
+    json!({"io.modelcontextprotocol/serverInfo":{"name":"mind-place","version":env!("CARGO_PKG_VERSION")}})
 }
 
 fn valid_id(id: &Value) -> bool {
@@ -438,7 +438,7 @@ pub fn dispatch(
         "initialize" if !modern => json!({
             "protocolVersion": negotiated,
             "capabilities":{"tools":{"listChanged":false}},
-            "serverInfo":{"name":"mind-place","version":"0.2.5"}
+            "serverInfo":{"name":"mind-place","version":env!("CARGO_PKG_VERSION")}
         }),
         "server/discover" if modern => json!({
             "resultType":"complete",

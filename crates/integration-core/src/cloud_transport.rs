@@ -38,7 +38,7 @@ use hyper::header::{
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use mind_place_archive::ArchiveStore;
 #[cfg(feature = "vault-mcp")]
 use mind_place_index::vault_archive::VaultCaptureStore;
@@ -66,6 +66,10 @@ pub const MCP_DEADLINE: Duration = Duration::from_secs(25);
 /// How long a browser waits on `/authorize` for the owner's local decision.
 pub const AUTHORIZE_WAIT: Duration = Duration::from_secs(110);
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(120);
+/// A client must send its complete request head within this time. Without it a
+/// silent client would hold one of `MAX_CONNECTIONS` for `CONNECTION_DEADLINE`,
+/// which only the owner's decision on the sign-in page needs.
+pub const HEADER_DEADLINE: Duration = Duration::from_secs(10);
 const FORM_LIMIT: usize = 8 * 1024;
 const MAX_PARAMS: usize = 32;
 const MAX_PARAM_LEN: usize = 2048;
@@ -930,6 +934,8 @@ impl CloudGatewayServer {
                             let svc = service_fn(move |request| handle(request, ctx.clone()));
                             let connection = hyper::server::conn::http1::Builder::new()
                                 .keep_alive(false)
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(HEADER_DEADLINE)
                                 .serve_connection(TokioIo::new(socket), svc);
                             let _ = tokio::time::timeout(CONNECTION_DEADLINE, connection).await;
                         });

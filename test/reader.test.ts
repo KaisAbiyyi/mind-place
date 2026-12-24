@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { JSDOM } from "jsdom";
 import { test } from "node:test";
 import { renderMessageContent } from "../src/reader.js";
@@ -60,15 +62,18 @@ test("sanitized links keep only http and https destinations", () => {
 
 function render(text: string) {
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://archive.test/" });
-  // KaTeX builds its output with the global document, which Node does not have.
-  const holder = globalThis as { document?: Document };
+  // KaTeX uses the browser globals `document` and `Node`, which Node.js does not have.
+  const holder = globalThis as { document?: Document; Node?: typeof Node };
   const before = holder.document;
+  const nodeBefore = holder.Node;
   holder.document = dom.window.document;
+  holder.Node = dom.window.Node as unknown as typeof Node;
   let content: HTMLElement;
   try {
     content = renderMessageContent(dom.window.document, { format: "markdown", text });
   } finally {
     if (before) holder.document = before; else delete holder.document;
+    if (nodeBefore) holder.Node = nodeBefore; else delete holder.Node;
   }
   return { content, formulas: content.querySelectorAll(".katex").length, errors: content.querySelectorAll(".katex-error").length };
 }
@@ -114,4 +119,30 @@ test("code never becomes a formula and a formula never becomes markup", () => {
   assert.equal(render("`$x$ \\(y\\)` and\n\n```sh\necho $x$\n$$a$$\n```").formulas, 0);
   const { content } = render("$x<img src=x onerror=alert(1)>$ $$<script>1</script>$$");
   assert.equal(content.querySelector("img, script"), null);
+});
+
+/** Every class that some stylesheet of the app gives `position: fixed`. */
+function fixedPositionClasses(): string[] {
+  const found = new Set<string>();
+  const sheets = readdirSync("src", { recursive: true, encoding: "utf8" }).filter((name) => name.endsWith(".css"));
+  for (const sheet of sheets) {
+    const css = readFileSync(join("src", sheet), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (!/position:\s*fixed/.test(rule[2] ?? "")) continue;
+      for (const name of (rule[1] ?? "").matchAll(/\.([\w-]+)/g)) found.add(name[1] ?? "");
+    }
+  }
+  return [...found];
+}
+
+test("a saved chat cannot borrow the app's own classes, only a code language", () => {
+  const fixed = fixedPositionClasses();
+  for (const known of ["ui2-backdrop", "ui2-shell-scrim", "ui2-toast-floating"]) assert.ok(fixed.includes(known), known);
+  for (const name of fixed) {
+    const { content } = render(`<div class="${name} language-x">cover</div>\n\n<span class="${name}">x</span>`);
+    assert.equal(content.querySelector(`.${name}`), null, name);
+  }
+  const { content, formulas } = render("```c++\nint x;\n```\n\nand $x^2$");
+  assert.equal(content.querySelector("code")?.className, "language-c++");
+  assert.equal(formulas, 1, "the formula's own classes are added afterwards");
 });

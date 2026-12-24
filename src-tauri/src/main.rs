@@ -1910,6 +1910,8 @@ fn open_window(app: &mut tauri::App, profile: Profile) -> Result<(), Box<dyn std
         legacy_path,
     });
     tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        // Mind Place has no form that a browser should remember.
+        .general_autofill_enabled(false)
         // A saved chat may hold any link. No window opens inside the app.
         .on_new_window(|url, _features| {
             startup::open_outside(&url);

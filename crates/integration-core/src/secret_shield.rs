@@ -42,6 +42,9 @@ enum Replace {
     /// Group 1 is the name and is kept; the other group that matched is the
     /// value. The value is replaced only when [`needs_mask`] says so.
     Value { min_chars: usize },
+    /// Like `Value`, for wording that ordinary sentences also use ("the
+    /// password is …"): only a value that [`looks_secret`] is replaced.
+    Spoken,
 }
 
 fn rules() -> &'static [Rule] {
@@ -91,6 +94,12 @@ fn rules() -> &'static [Rule] {
                     r"|npm_[A-Za-z0-9]{36}",
                     r"|(?:sk|rk|pk)_live_[A-Za-z0-9]{20,}",
                     r"|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}",
+                    r"|GOCSPX-[A-Za-z0-9_\-]{20,}",
+                    r"|whsec_[A-Za-z0-9+/=]{24,}",
+                    r"|sbp_[A-Za-z0-9]{30,}",
+                    // Telegram and Discord bot tokens.
+                    r"|\d{8,10}:[A-Za-z0-9_\-]{35}",
+                    r"|[MNO][A-Za-z0-9_\-]{23,28}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,}",
                     r"|mpc_v1_[A-Za-z0-9_\-]{16,}",
                     // Mind Place's own gateway OAuth secrets: access, refresh,
                     // authorization code, consent ticket and client secret.
@@ -122,9 +131,19 @@ fn rules() -> &'static [Rule] {
             // a word, so an unclosed quote cannot pair with a later one.
             compile(
                 &format!(
-                    r#"(?i)\b((?:[a-z0-9]*[_\-])*(?:api[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|pwd|passphrase|secret|token)["']?\s*[:=]\s*)(?:"((?:\\.|[^"\\\r\n])+)"\B|'((?:\\.|[^'\\\r\n])+)'\B|["']?((?:{marker}|[^\s"',;&])+)["']?)"#
+                    r#"(?i)\b((?:[a-z0-9]*[_\-])*(?:api[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password(?:nya|ku|mu)?|kata[ _-]?sandi(?:nya|ku|mu)?|passwd|pwd|passphrase|secret|token)["']?\s*[:=]\s*)(?:"((?:\\.|[^"\\\r\n])+)"\B|'((?:\\.|[^'\\\r\n])+)'\B|["']?((?:{marker}|[^\s"',;&])+)["']?)"#
                 ),
                 Replace::Value { min_chars: 6 },
+            ),
+            // The same in a sentence, in English and Indonesian: "the wifi
+            // password is …", "kata sandi wifi adalah …", "sandinya …",
+            // "sandi: …". The words also occur in ordinary text, so the value
+            // has to look like a password.
+            compile(
+                &format!(
+                    r#"(?i)\b((?:(?:password|passwd|passphrase|passcode|kata[ ]sandi|sandi)(?:nya|ku|mu)?(?:[ ]+[a-z0-9\-]{{1,20}}){{0,2}}[ ]+(?:is|adalah|yaitu|ialah)|(?:kata[ ]sandi|sandi|password)(?:nya|ku|mu)|sandi(?:nya|ku|mu)?(?:[ ]+[a-z0-9\-]{{1,20}}){{0,2}}[ ]*[:=])[: ]*)(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?:{marker}|[^\s"',;])+))"#
+                ),
+                Replace::Spoken,
             ),
         ]
     })
@@ -147,6 +166,20 @@ fn needs_mask(value: &str, min_chars: usize) -> bool {
     }
 }
 
+/// Whether a word after "the password is" can be a password rather than the
+/// rest of a sentence: at least six characters with a digit or one of
+/// `!@#$%^&*+=` inside, or a quoted phrase of several words. "required",
+/// "12 characters" and "case-sensitive" are none of these.
+fn looks_secret(value: &str) -> bool {
+    let value = value.trim_end_matches(['.', '!', '?', ')', ':']);
+    let words = value.split_whitespace().count();
+    needs_mask(value, 6)
+        && (words >= 3
+            || value
+                .chars()
+                .any(|c| c.is_ascii_digit() || "!@#$%^&*+=".contains(c)))
+}
+
 /// Masks obvious secrets in one string. Returns the masked text and the
 /// number of replacements that changed it.
 pub fn mask_text(input: &str) -> (String, usize) {
@@ -163,9 +196,13 @@ pub fn mask_text(input: &str) -> (String, usize) {
                     found.expand(template, &mut out);
                     out
                 }
-                Replace::Value { min_chars } => {
+                Replace::Value { .. } | Replace::Spoken => {
                     let value = found.iter().skip(2).flatten().next();
-                    if value.is_some_and(|value| needs_mask(value.as_str(), min_chars)) {
+                    let hide = |value: &str| match rule.replace {
+                        Replace::Value { min_chars } => needs_mask(value, min_chars),
+                        _ => looks_secret(value),
+                    };
+                    if value.is_some_and(|value| hide(value.as_str())) {
                         hits += 1;
                         format!("{}[masked]", &found[1])
                     } else {
@@ -222,6 +259,11 @@ mod tests {
             ("hf", "_AbCdEfGhIjKlMnOpQrStUvWxYz012345"),
             ("sk_live", "_AbCdEfGhIjKlMnOpQrSt"),
             ("mpc_v1", "_AbCdEfGhIjKlMnOpQrSt"),
+            ("GOCSPX", "-AbCdEfGhIjKlMnOpQrStUvWxYz01"),
+            ("whsec", "_AbCdEfGhIjKlMnOpQrStUvWxYz012345"),
+            ("sbp", "_0123456789abcdef0123456789abcdef01234567"),
+            ("123456789", ":AAbCdEfGhIjKlMnOpQrStUvWxYz01234567"),
+            ("MTIzNDU2Nzg5MDEyMzQ1Njc4", ".AbCdEf.AbCdEfGhIjKlMnOpQrStUvWxYz012345678"),
             ("mpg_at", "_v1_AbCdEfGhIjKlMnOpQrSt"),
             ("mpg_rt", "_v1_AbCdEfGhIjKlMnOpQrSt-_0123"),
             ("mpg_ac", "_v1_AbCdEfGhIjKlMnOpQrSt"),
@@ -425,8 +467,51 @@ mod tests {
     }
 
     #[test]
+    fn masks_passwords_in_english_and_indonesian_sentences() {
+        for (index, (input, expected)) in [
+            (
+                "The wifi password is hunter2hunter2 ok",
+                "The wifi password is [masked] ok",
+            ),
+            (
+                r#"the password for staging is "correct horse battery staple""#,
+                "the password for staging is [masked]",
+            ),
+            ("Kata sandi: kucinghitam99 ya", "Kata sandi: [masked] ya"),
+            ("kata_sandi=rahasiabanget", "kata_sandi=[masked]"),
+            (
+                "kata sandi wifi adalah Kopi#Susu lho",
+                "kata sandi wifi adalah [masked] lho",
+            ),
+            ("sandinya kopi12345 ya", "sandinya [masked] ya"),
+            ("passwordnya: kopi12345", "passwordnya: [masked]"),
+            ("sandi wifi: kopi12345", "sandi wifi: [masked]"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (out, count) = mask_text(input);
+            assert!(out == expected, "case {index}");
+            assert_eq!(count, 1, "case {index}");
+            assert_eq!(mask_text(&out).1, 0, "case {index}");
+        }
+    }
+
+    #[test]
     fn leaves_ordinary_text_and_public_links_alone() {
         for text in [
+            "The password is required for every sign-in.",
+            "A password is at least 12 characters long.",
+            "The password is case-sensitive.",
+            "Your password is wrong, try again",
+            "Sandi Morse dan sandi Caesar dibahas di bab 3.",
+            "Sandi: sejarah kriptografi",
+            "Kata sandi harus minimal 12 karakter.",
+            "Kata sandinya harus diganti setiap 90 hari.",
+            "Sandi adalah cara menyembunyikan pesan.",
+            "Pak Sandi datang jam 10:30 pagi",
+            "Meeting 12345678:30 menit",
+            "mode=whsec_ and prefix sbp_ only",
             "max_tokens=128000",
             "token_budget: 400000",
             "primary_key=customer_id",

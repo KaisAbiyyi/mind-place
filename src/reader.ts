@@ -46,6 +46,15 @@ export function renderMessageContent(document: Document, message: Pick<Message, 
   template.innerHTML = safeHtml;
   content.append(template.content.cloneNode(true));
 
+  // A saved chat may carry any class name, also one of this app's own (a fixed
+  // backdrop would cover the window). Only the code language is kept. This runs
+  // before formulas are typeset, which add their own classes afterwards.
+  for (const element of content.querySelectorAll("[class]")) {
+    const kept = [...element.classList].filter((name) => /^language-[\w+#.-]+$/.test(name));
+    if (kept.length > 0) element.className = kept.join(" ");
+    else element.removeAttribute("class");
+  }
+
   for (const link of content.querySelectorAll<HTMLAnchorElement>("a[href]")) {
     const rawHref = link.getAttribute("href") ?? "";
     let parsed: URL | undefined;
