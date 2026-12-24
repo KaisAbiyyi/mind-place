@@ -2,7 +2,7 @@
   "name": "mind-place",
   "private": true,
   "license": "MIT",
-  "version": "0.2.5",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/tauri.mjs dev",

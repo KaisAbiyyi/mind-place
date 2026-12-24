@@ -129,11 +129,11 @@ See [SECURITY.md](./SECURITY.md) for vulnerability reporting.
 
 ## Project status
 
-Current desktop version: **0.2.5**
+Current desktop version: **1.0.0**
 
-Current browser extension version: **1.3.1**
+Current browser extension version: **1.4.2**
 
-The manual and opt-in automatic capture paths have been exercised against signed-in ChatGPT on Windows. Windows packaging is verified. The project remains pre-1.0 and does not claim complete coverage of every future ChatGPT layout, route, branch, attachment type, or streaming state.
+The manual and opt-in automatic capture paths have been exercised against signed-in ChatGPT on Windows. Windows packaging is verified. The project does not claim complete coverage of every future ChatGPT layout, route, branch, attachment type, or streaming state.
 
 See [CHANGELOG.md](./CHANGELOG.md) for release notes.
 
