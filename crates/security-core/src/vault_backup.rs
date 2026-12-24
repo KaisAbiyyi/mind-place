@@ -189,7 +189,7 @@ impl PortableBackup {
         let parent = destination.parent().ok_or(SecurityError::UnsafePath)?;
         safe(parent)?;
         // Persist and flush the wrapped recovery key before any publication.
-        original.persist_new(&staging)?;
+        original.portable().persist_new(&staging)?;
         checkpoint(BackupCheckpoint::PackageStagingCreated, &staging)?;
         // On errors the staging folder is intentionally left for explicit
         // owner disposition; never auto-delete snapshots on catch/rollback.
@@ -420,7 +420,9 @@ impl PortableBackup {
         fs::create_dir(&staging)?;
         checkpoint(BackupCheckpoint::RestoreStagingCreated, &staging)?;
         let mut config = File::create_new(staging.join("vault-v1.json"))?;
-        config.write_all(&serde_json::to_vec(&original).map_err(|_| SecurityError::Crypto)?)?;
+        config.write_all(
+            &serde_json::to_vec(&original.portable()).map_err(|_| SecurityError::Crypto)?,
+        )?;
         config.sync_all()?;
         for receipt in &manifest.files {
             gate.validate_lease(lease)?;
@@ -871,12 +873,40 @@ mod tests {
                 b"synthetic prior backup object",
             )
             .unwrap();
+        // The live vault has a password wrap; neither copy may carry it.
+        let manifest = VaultManifest::read(&root).unwrap();
+        let bound = vault
+            .bind_password(&manifest, b"synthetic backup password")
+            .unwrap();
+        fs::write(
+            root.join("vault-v1.json"),
+            serde_json::to_vec(&bound).unwrap(),
+        )
+        .unwrap();
         let backup = temp.path().join("backup");
         let meta = PortableBackup::create(&gate, lease, &vault, &root, &backup, 7).unwrap();
         assert_eq!(meta.count, 4);
         let restore = temp.path().join("restored");
         let restored = PortableBackup::restore(&gate, lease, &backup, &restore, &recovery).unwrap();
         assert_eq!(restored.count, 4);
+        let mut folders = vec![backup.clone(), restore.clone()];
+        let mut manifests = 0;
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+                assert!(!text.contains("dpapi"), "{path:?}");
+                assert!(!text.contains("password_wrap"), "{path:?}");
+                if text.contains("recovery_wrapped_dek_b64") {
+                    manifests += 1;
+                }
+            }
+        }
+        assert!(manifests >= 2, "both copies carry the recovery wrap");
         assert_eq!(
             fs::read(restore.join("state.sqlite3")).unwrap(),
             fs::read(root.join("state.sqlite3")).unwrap()

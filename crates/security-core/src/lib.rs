@@ -5,6 +5,7 @@ pub mod vault_first_run;
 pub mod vault_fs;
 pub mod vault_import_auth;
 pub mod vault_migration;
+mod vault_password;
 pub mod vault_spool;
 pub mod vault_storage;
 
@@ -31,6 +32,9 @@ use zeroize::Zeroizing;
 const SCHEMA_VERSION: u32 = 1;
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
 const MIN_SECRET_BYTES: usize = 8;
+/// MP-SEC-13: a program on this computer can try passwords offline, so new
+/// ones are longer. Existing shorter ones still unlock.
+pub const MIN_NEW_SECRET_CHARS: usize = 12;
 const MAX_SECRET_BYTES: usize = 256;
 const ARGON2_MEMORY_KIB: u32 = 65_536;
 const ARGON2_ITERATIONS: u32 = 3;
@@ -52,7 +56,7 @@ pub enum SecurityError {
     AlreadyConfigured,
     #[error("Mind Place security state is not configured")]
     NotConfigured,
-    #[error("Unlock secret must contain 8-256 UTF-8 bytes and cannot be whitespace-only")]
+    #[error("A new password needs 12 characters or more, at most 256 bytes, and cannot be whitespace-only")]
     WeakSecret,
     #[error("Unlock secret is incorrect")]
     InvalidCredentials,
@@ -64,6 +68,10 @@ pub enum SecurityError {
     UnsafePath,
     #[error("Cryptographic operation failed")]
     Crypto,
+    #[error("The vault file is older than one already seen here")]
+    VaultDowngrade,
+    #[error("The password change is saved and will finish at the next unlock")]
+    ChangePending,
 }
 
 impl SecurityError {
@@ -80,6 +88,8 @@ impl SecurityError {
             Self::Locked => "MP_LOCKED",
             Self::UnsafePath => "MP_SECURITY_UNSAFE_PATH",
             Self::Crypto => "MP_SECURITY_CRYPTO",
+            Self::VaultDowngrade => "MP_SECURITY_VAULT_DOWNGRADE",
+            Self::ChangePending => "MP_SECURITY_CHANGE_PENDING",
         }
     }
 
@@ -126,6 +136,10 @@ struct StoredSecurityConfig {
     schema_version: u32,
     kdf: KdfConfig,
     password_hash: String,
+    /// Newest vault file format seen with this password check. An older file
+    /// is refused from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_format: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +164,8 @@ pub(crate) struct RuntimeState {
     pub(crate) epoch: u64,
     pub(crate) failed_attempts: u32,
     pub(crate) blocked_until: Option<Instant>,
+    /// Last use by the person, a browser save or a connected agent.
+    pub(crate) last_use: Instant,
     pub(crate) active_imports: HashMap<[u8; 32], ActiveImportRecord>,
 }
 
@@ -205,6 +221,7 @@ impl SecurityGate {
                     epoch: 0,
                     failed_attempts: 0,
                     blocked_until: None,
+                    last_use: Instant::now(),
                     active_imports: HashMap::new(),
                 }),
                 scanned: Mutex::new(HashMap::new()),
@@ -223,29 +240,18 @@ impl SecurityGate {
     }
 
     pub fn initialize(&self, secret: &[u8]) -> Result<SecurityStatus> {
-        validate_secret(secret)?;
+        validate_new_secret(secret)?;
         let mut state = self.lock_state();
         if state.configured || self.inner.config_path.exists() {
             return Err(SecurityError::AlreadyConfigured);
         }
 
-        let hash = hash_secret(secret)?;
-        let config = StoredSecurityConfig {
-            schema_version: SCHEMA_VERSION,
-            kdf: KdfConfig {
-                algorithm: "argon2id".into(),
-                version: 19,
-                memory_kib: ARGON2_MEMORY_KIB,
-                iterations: ARGON2_ITERATIONS,
-                parallelism: ARGON2_PARALLELISM,
-            },
-            password_hash: hash,
-        };
-        write_config_once(&self.inner.config_path, &config)?;
+        write_config_once(&self.inner.config_path, &new_config(secret)?)?;
         state.configured = true;
         state.locked = false;
         state.failed_attempts = 0;
         state.blocked_until = None;
+        state.last_use = Instant::now();
         advance_epoch(&mut state);
         Ok(status_from(&state))
     }
@@ -267,9 +273,7 @@ impl SecurityGate {
         if verify_secret(secret, &config.password_hash).is_err() {
             // A failed reauthentication cannot revoke an authorized owner.
             // Failure backoff still applies to further password attempts.
-            state.failed_attempts = state.failed_attempts.saturating_add(1);
-            let delay = failure_delay(state.failed_attempts);
-            state.blocked_until = (!delay.is_zero()).then(|| Instant::now() + delay);
+            count_failure(&mut state);
             return Err(SecurityError::InvalidCredentials);
         }
 
@@ -281,6 +285,7 @@ impl SecurityGate {
         if was_locked {
             advance_epoch(&mut state);
         }
+        state.last_use = Instant::now();
         Ok(status_from(&state))
     }
 
@@ -300,6 +305,52 @@ impl SecurityGate {
         state.locked = true;
         advance_epoch(&mut state);
         true
+    }
+
+    /// Check the current password again inside an unlocked session. It never
+    /// unlocks, and a wrong one counts against the wrong-attempt limit.
+    pub fn reauthenticate(&self, lease: UnlockLease, secret: &[u8]) -> Result<()> {
+        validate_secret(secret)?;
+        let mut state = self.lock_state();
+        if state.locked || !state.configured || state.epoch != lease.epoch {
+            return Err(SecurityError::Locked);
+        }
+        if let Some(remaining) = remaining_block(&state) {
+            return Err(SecurityError::RateLimited {
+                retry_after_ms: duration_ms_ceil(remaining),
+            });
+        }
+        let config = read_config(&self.inner.config_path)?;
+        validate_config(&config)?;
+        if verify_secret(secret, &config.password_hash).is_err() {
+            count_failure(&mut state);
+            return Err(SecurityError::InvalidCredentials);
+        }
+        state.failed_attempts = 0;
+        state.blocked_until = None;
+        Ok(())
+    }
+
+    pub(crate) fn record_failed_attempt(&self) {
+        count_failure(&mut self.lock_state());
+    }
+
+    pub(crate) fn clear_failed_attempts(&self) {
+        let mut state = self.lock_state();
+        state.failed_attempts = 0;
+        state.blocked_until = None;
+    }
+
+    /// Someone, or something the owner connected, is using the open archive.
+    /// It only postpones the idle lock; it grants nothing.
+    pub fn note_use(&self) {
+        self.lock_state().last_use = Instant::now();
+    }
+
+    /// Time without use while unlocked; `None` while locked.
+    pub fn idle_for(&self, now: Instant) -> Option<Duration> {
+        let state = self.lock_state();
+        (!state.locked && state.configured).then(|| now.saturating_duration_since(state.last_use))
     }
 
     pub fn require_unlocked(&self) -> Result<UnlockLease> {
@@ -412,6 +463,35 @@ pub(crate) fn validate_secret(secret: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_new_secret(secret: &[u8]) -> Result<()> {
+    validate_secret(secret)?;
+    match std::str::from_utf8(secret) {
+        Ok(text) if text.chars().count() >= MIN_NEW_SECRET_CHARS => Ok(()),
+        _ => Err(SecurityError::WeakSecret),
+    }
+}
+
+fn count_failure(state: &mut RuntimeState) {
+    state.failed_attempts = state.failed_attempts.saturating_add(1);
+    let delay = failure_delay(state.failed_attempts);
+    state.blocked_until = (!delay.is_zero()).then(|| Instant::now() + delay);
+}
+
+pub(crate) fn new_config(secret: &[u8]) -> Result<StoredSecurityConfig> {
+    Ok(StoredSecurityConfig {
+        schema_version: SCHEMA_VERSION,
+        kdf: KdfConfig {
+            algorithm: "argon2id".into(),
+            version: 19,
+            memory_kib: ARGON2_MEMORY_KIB,
+            iterations: ARGON2_ITERATIONS,
+            parallelism: ARGON2_PARALLELISM,
+        },
+        password_hash: hash_secret(secret)?,
+        vault_format: None,
+    })
+}
+
 fn argon2() -> Result<Argon2<'static>> {
     let params = Params::new(
         ARGON2_MEMORY_KIB,
@@ -451,6 +531,9 @@ pub(crate) fn validate_config(config: &StoredSecurityConfig) -> Result<()> {
         || config.kdf.parallelism == 0
     {
         return Err(SecurityError::InvalidConfig);
+    }
+    if !matches!(config.vault_format, None | Some(vault::FORMAT_VERSION)) {
+        return Err(SecurityError::UnsupportedSchema);
     }
     let parsed =
         PasswordHash::new(&config.password_hash).map_err(|_| SecurityError::InvalidConfig)?;

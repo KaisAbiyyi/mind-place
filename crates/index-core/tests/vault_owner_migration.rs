@@ -60,7 +60,9 @@ fn owner_runtime_requires_confirmation_retains_source_and_reopens_after_restart(
     let consent =
         ExplicitMigrationConsent::from_owner_typed_confirmation("ENCRYPT MY LEGACY VAULT").unwrap();
     let offline = OfflineLegacyRoot::acquire(&root, &gate, lease).unwrap();
-    let prepared = offline.prepare(&gate, lease).unwrap();
+    let prepared = offline
+        .prepare(&gate, lease, b"synthetic-offline-owner-password")
+        .unwrap();
     let code = prepared.recovery_code();
     assert!(prepared
         .confirm(&offline, &gate, lease, "incorrect", &consent)
@@ -85,7 +87,13 @@ fn owner_runtime_requires_confirmation_retains_source_and_reopens_after_restart(
         .is_err());
     let target = root.join("encrypted-vault-v1");
     let manifest = VaultManifest::read(&target).unwrap();
-    let crypto = CryptoVault::restore_with_dpapi(&fresh, lease, &manifest).unwrap();
+    let crypto = CryptoVault::restore_with_password(
+        &fresh,
+        lease,
+        &manifest,
+        b"synthetic-offline-owner-password",
+    )
+    .unwrap();
     let archive = VaultCaptureStore::open(&target, crypto, &fresh, lease).unwrap();
     assert_eq!(archive.list("").unwrap().len(), 1);
     drop(offline);
@@ -140,7 +148,9 @@ fn synthetic_owner_migration_child() {
     let offline = OfflineLegacyRoot::acquire(&root, &gate, lease).unwrap();
     let recovery_file = home.join("synthetic-recovery.txt");
     if !recovery_file.exists() {
-        let prepared = offline.prepare(&gate, lease).unwrap();
+        let prepared = offline
+            .prepare(&gate, lease, b"synthetic-offline-owner-password")
+            .unwrap();
         let code = prepared.recovery_code();
         // Synthetic fixture only. Never pass recovery material through argv,
         // environment variables, diagnostics or the repository.
@@ -168,7 +178,13 @@ fn synthetic_owner_migration_child() {
             }
         }
         let manifest = VaultManifest::read(&target).unwrap();
-        let crypto = CryptoVault::restore_with_dpapi(&gate, lease, &manifest).unwrap();
+        let crypto = CryptoVault::restore_with_password(
+            &gate,
+            lease,
+            &manifest,
+            b"synthetic-offline-owner-password",
+        )
+        .unwrap();
         let archive = VaultCaptureStore::open(&target, crypto, &gate, lease).unwrap();
         let items = archive.list("").unwrap();
         assert_eq!(items.len(), 1);
@@ -241,7 +257,9 @@ fn confirm_fixture() -> (
     let consent =
         ExplicitMigrationConsent::from_owner_typed_confirmation("ENCRYPT MY LEGACY VAULT").unwrap();
     let offline = OfflineLegacyRoot::acquire(&root, &gate, lease).unwrap();
-    let prepared = offline.prepare(&gate, lease).unwrap();
+    let prepared = offline
+        .prepare(&gate, lease, b"synthetic-offline-owner-password")
+        .unwrap();
     let code = prepared.recovery_code();
     prepared
         .confirm(&offline, &gate, lease, &code, &consent)
@@ -276,7 +294,13 @@ fn owner_resume_fails_closed_on_dirty_wal_forged_shm_and_live_writers() {
         drop(privacy);
 
         let manifest = VaultManifest::read(&target).unwrap();
-        let crypto = CryptoVault::restore_with_dpapi(&gate, lease, &manifest).unwrap();
+        let crypto = CryptoVault::restore_with_password(
+            &gate,
+            lease,
+            &manifest,
+            b"synthetic-offline-owner-password",
+        )
+        .unwrap();
         let archive = VaultCaptureStore::open(&target, crypto, &gate, lease).unwrap();
         assert_eq!(archive.list("").unwrap().len(), 1);
         drop(archive);
@@ -287,7 +311,14 @@ fn owner_resume_fails_closed_on_dirty_wal_forged_shm_and_live_writers() {
         )
         .unwrap();
         let derived = VaultManifest::read(&target)
-            .and_then(|m| CryptoVault::restore_with_dpapi(&gate, lease, &m))
+            .and_then(|m| {
+                CryptoVault::restore_with_password(
+                    &gate,
+                    lease,
+                    &m,
+                    b"synthetic-offline-owner-password",
+                )
+            })
             .unwrap()
             .derived_key(&gate, lease, b"state/sqlcipher/v1")
             .unwrap();
@@ -319,7 +350,13 @@ fn owner_resume_fails_closed_on_dirty_wal_forged_shm_and_live_writers() {
         let (_home, root, target, gate, code, before) = confirm_fixture();
         let lease = gate.require_unlocked().unwrap();
         let manifest = VaultManifest::read(&target).unwrap();
-        let crypto = CryptoVault::restore_with_dpapi(&gate, lease, &manifest).unwrap();
+        let crypto = CryptoVault::restore_with_password(
+            &gate,
+            lease,
+            &manifest,
+            b"synthetic-offline-owner-password",
+        )
+        .unwrap();
         let archive = VaultCaptureStore::open(&target, crypto, &gate, lease).unwrap();
         assert_eq!(archive.list("").unwrap().len(), 1);
         drop(archive);
@@ -341,7 +378,13 @@ fn owner_resume_fails_closed_on_dirty_wal_forged_shm_and_live_writers() {
         let (_home, root, target, gate, code, before) = confirm_fixture();
         let lease = gate.require_unlocked().unwrap();
         let manifest = VaultManifest::read(&target).unwrap();
-        let crypto = CryptoVault::restore_with_dpapi(&gate, lease, &manifest).unwrap();
+        let crypto = CryptoVault::restore_with_password(
+            &gate,
+            lease,
+            &manifest,
+            b"synthetic-offline-owner-password",
+        )
+        .unwrap();
         let archive = VaultCaptureStore::open(&target, crypto, &gate, lease).unwrap();
         assert_eq!(archive.list("").unwrap().len(), 1);
         drop(archive);

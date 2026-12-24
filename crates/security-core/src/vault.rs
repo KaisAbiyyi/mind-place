@@ -1,10 +1,19 @@
 //! MP-9B isolated vault primitive. No automatic legacy migration or app-data access.
 //! The caller must carry a live SecurityGate lease for every disclosure.
+//!
+//! MP-SEC-13 vault file, format 2 (still named `vault-v1.json`):
+//! - `recovery_*`: the vault key (DEK) sealed with the offline recovery secret.
+//! - `password_wrap`: the DEK sealed (AES-256-GCM) under an Argon2id key of the
+//!   owner password with its own random salt, and that ciphertext protected by
+//!   Windows DPAPI. Neither layer alone yields the key.
+//!
+//! Format 1 (DPAPI alone) is only ever read to re-wrap it at the next unlock.
 use super::{Result, SecurityError, SecurityGate, UnlockLease};
 use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, KeyInit, Nonce,
 };
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -17,9 +26,21 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-const FORMAT_VERSION: u32 = 1;
+pub(crate) const LEGACY_FORMAT_VERSION: u32 = 1;
+pub(crate) const FORMAT_VERSION: u32 = 2;
+/// Parameter bounds, all checked on read before any Argon2 work. The floor is
+/// the cost used today, so a file cannot ask for a cheaper derivation.
+const KDF_NAME: &str = "argon2id";
+const KDF_VERSION: u32 = 19;
+const KDF_MEMORY_KIB: std::ops::RangeInclusive<u32> = 65_536..=262_144;
+const KDF_ITERATIONS: std::ops::RangeInclusive<u32> = 3..=8;
+const KDF_PARALLELISM: u32 = 1;
+const SALT_BYTES: usize = 16;
+/// AES-256-GCM output for a 32-byte key.
+const SEALED_DEK_BYTES: usize = 48;
+const MAX_PROTECTED_B64: usize = 8192;
 const ENVELOPE_PREFIX: &[u8; 5] = b"MPVE\x01";
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -78,8 +99,78 @@ pub struct VaultManifest {
     pub vault_id_b64: String,
     pub recovery_nonce_b64: String,
     pub recovery_wrapped_dek_b64: String,
-    /// User/machine-scoped convenience only, not a portable recovery mechanism.
+    /// Format 1 only: the DEK under DPAPI alone. Never written any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_dpapi_wrapped_dek_b64: Option<String>,
+    /// Format 2 only. Absent in backups, which carry the recovery wrap alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_wrap: Option<PasswordWrap>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordWrap {
+    pub kdf: String,
+    pub kdf_version: u32,
+    pub memory_kib: u32,
+    pub iterations: u32,
+    pub parallelism: u32,
+    pub salt_b64: String,
+    pub nonce_b64: String,
+    /// `DPAPI(AES-256-GCM(Argon2id(password), DEK))`. Outside Windows there is
+    /// no DPAPI layer and this is the AES-256-GCM output itself.
+    pub protected_dek_b64: String,
+}
+impl PasswordWrap {
+    fn validate(&self) -> Result<()> {
+        if self.kdf != KDF_NAME
+            || self.kdf_version != KDF_VERSION
+            || !KDF_MEMORY_KIB.contains(&self.memory_kib)
+            || !KDF_ITERATIONS.contains(&self.iterations)
+            || self.parallelism != KDF_PARALLELISM
+            || self.protected_dek_b64.len() > MAX_PROTECTED_B64
+        {
+            return Err(SecurityError::InvalidConfig);
+        }
+        fixed::<SALT_BYTES>(&self.salt_b64)?;
+        fixed::<12>(&self.nonce_b64)?;
+        if STANDARD
+            .decode(&self.protected_dek_b64)
+            .map_err(|_| SecurityError::InvalidConfig)?
+            .len()
+            < SEALED_DEK_BYTES
+        {
+            return Err(SecurityError::InvalidConfig);
+        }
+        Ok(())
+    }
+
+    /// Everything that decides how the key is derived is authenticated.
+    fn associated(&self, vault_id: &[u8; 16]) -> Result<Vec<u8>> {
+        let mut parameters = Vec::with_capacity(64);
+        for value in [
+            FORMAT_VERSION,
+            self.kdf_version,
+            self.memory_kib,
+            self.iterations,
+            self.parallelism,
+        ] {
+            parameters.extend_from_slice(&value.to_be_bytes());
+        }
+        parameters.extend_from_slice(&fixed::<SALT_BYTES>(&self.salt_b64)?);
+        parameters.extend_from_slice(self.kdf.as_bytes());
+        associated(vault_id, b"password-dek", &parameters)
+    }
+
+    fn derive(&self, password: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+        let params = Params::new(self.memory_kib, self.iterations, self.parallelism, Some(32))
+            .map_err(|_| SecurityError::InvalidConfig)?;
+        let salt = fixed::<SALT_BYTES>(&self.salt_b64)?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+            .hash_password_into(password, &salt, &mut key[..])
+            .map_err(|_| SecurityError::Crypto)?;
+        Ok(key)
+    }
 }
 pub struct CryptoVault {
     vault_id: [u8; 16],
@@ -122,6 +213,15 @@ fn fixed<const N: usize>(value: &str) -> Result<[u8; N]> {
         .decode(value)
         .map_err(|_| SecurityError::InvalidConfig)?;
     decoded.try_into().map_err(|_| SecurityError::InvalidConfig)
+}
+fn key_from(clear: Vec<u8>) -> Result<Zeroizing<[u8; 32]>> {
+    let clear = Zeroizing::new(clear);
+    if clear.len() != 32 {
+        return Err(SecurityError::Crypto);
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&clear);
+    Ok(key)
 }
 fn guarded_path(path: &Path) -> Result<()> {
     for part in path.ancestors() {
@@ -168,16 +268,58 @@ impl CryptoVault {
                 },
             )
             .map_err(|_| SecurityError::Crypto)?;
-        let dpapi_wrapped = dpapi::protect(&dek, &vault_id)?;
         gate.validate_lease(lease)?;
+        // No local way in yet: `bind_password` adds it.
         let manifest = VaultManifest {
             format_version: FORMAT_VERSION,
             vault_id_b64: STANDARD.encode(vault_id),
             recovery_nonce_b64: STANDARD.encode(nonce),
             recovery_wrapped_dek_b64: STANDARD.encode(encrypted),
-            windows_dpapi_wrapped_dek_b64: dpapi_wrapped.map(|bytes| STANDARD.encode(bytes)),
+            windows_dpapi_wrapped_dek_b64: None,
+            password_wrap: None,
         };
         Ok((Self { vault_id, dek }, recovery, manifest))
+    }
+
+    /// The same vault file with the key wrapped under `password`, with a fresh
+    /// salt. The recovery wrap is carried over unchanged.
+    pub fn bind_password(
+        &self,
+        manifest: &VaultManifest,
+        password: &[u8],
+    ) -> Result<VaultManifest> {
+        if manifest.validate()? != self.vault_id {
+            return Err(SecurityError::Crypto);
+        }
+        super::validate_secret(password)?;
+        let nonce = random::<12>()?;
+        let mut wrap = PasswordWrap {
+            kdf: KDF_NAME.into(),
+            kdf_version: KDF_VERSION,
+            memory_kib: *KDF_MEMORY_KIB.start(),
+            iterations: *KDF_ITERATIONS.start(),
+            parallelism: KDF_PARALLELISM,
+            salt_b64: STANDARD.encode(random::<SALT_BYTES>()?),
+            nonce_b64: STANDARD.encode(nonce),
+            protected_dek_b64: String::new(),
+        };
+        let aad = wrap.associated(&self.vault_id)?;
+        let key = wrap.derive(password)?;
+        let sealed = cipher(&key)?
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: self.dek.as_ref(),
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| SecurityError::Crypto)?;
+        let protected = dpapi::protect(&sealed, &self.vault_id)?.unwrap_or(sealed);
+        wrap.protected_dek_b64 = STANDARD.encode(protected);
+        let mut next = manifest.portable();
+        next.password_wrap = Some(wrap);
+        next.validate()?;
+        Ok(next)
     }
 
     pub fn restore_with_recovery(
@@ -187,13 +329,24 @@ impl CryptoVault {
         recovery: &RecoverySecret,
     ) -> Result<Self> {
         gate.validate_lease(lease)?;
+        let vault = Self::unwrap_recovery(manifest, recovery)?;
+        gate.validate_lease(lease)?;
+        Ok(vault)
+    }
+
+    /// Recovery wrap only, for the password reset on the locked gate. The
+    /// caller must not use the key to disclose anything.
+    pub(crate) fn unwrap_recovery(
+        manifest: &VaultManifest,
+        recovery: &RecoverySecret,
+    ) -> Result<Self> {
         let vault_id = manifest.validate()?;
         let nonce = fixed::<12>(&manifest.recovery_nonce_b64)?;
         let encrypted = STANDARD
             .decode(&manifest.recovery_wrapped_dek_b64)
             .map_err(|_| SecurityError::InvalidConfig)?;
         let aad = associated(&vault_id, b"recovery-dek", b"v1")?;
-        let mut plain = cipher(&recovery.0)?
+        let plain = cipher(&recovery.0)?
             .decrypt(
                 Nonce::from_slice(&nonce),
                 Payload {
@@ -202,19 +355,62 @@ impl CryptoVault {
                 },
             )
             .map_err(|_| SecurityError::Crypto)?;
-        if plain.len() != 32 {
-            plain.zeroize();
-            return Err(SecurityError::Crypto);
-        }
-        let mut dek = Zeroizing::new([0u8; 32]);
-        dek.copy_from_slice(&plain);
-        plain.zeroize();
-        gate.validate_lease(lease)?;
-        Ok(Self { vault_id, dek })
+        Ok(Self {
+            vault_id,
+            dek: key_from(plain)?,
+        })
     }
 
-    /// Convenience unlock is unavailable outside Windows; recovery remains portable.
-    pub fn restore_with_dpapi(
+    /// Needs the password and, on Windows, this Windows account.
+    pub fn restore_with_password(
+        gate: &SecurityGate,
+        lease: UnlockLease,
+        manifest: &VaultManifest,
+        password: &[u8],
+    ) -> Result<Self> {
+        gate.validate_lease(lease)?;
+        let vault = Self::unwrap_password(manifest, password)?;
+        gate.validate_lease(lease)?;
+        Ok(vault)
+    }
+
+    /// The unwrap itself, for checking a new file before it replaces the old.
+    pub(crate) fn unwrap_password(manifest: &VaultManifest, password: &[u8]) -> Result<Self> {
+        let vault_id = manifest.validate()?;
+        let wrap = manifest
+            .password_wrap
+            .as_ref()
+            .ok_or(SecurityError::Crypto)?;
+        let protected = STANDARD
+            .decode(&wrap.protected_dek_b64)
+            .map_err(|_| SecurityError::InvalidConfig)?;
+        let sealed = match dpapi::unprotect(&protected, &vault_id)? {
+            Some(sealed) => sealed,
+            None => protected,
+        };
+        let aad = wrap.associated(&vault_id)?;
+        let key = wrap.derive(password)?;
+        let plain = cipher(&key)?
+            .decrypt(
+                Nonce::from_slice(&fixed::<12>(&wrap.nonce_b64)?),
+                Payload {
+                    msg: &sealed,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| SecurityError::Crypto)?;
+        Ok(Self {
+            vault_id,
+            dek: key_from(plain)?,
+        })
+    }
+
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
+        self.vault_id == other.vault_id && self.dek == other.dek
+    }
+
+    /// Format 1, for the one-time re-wrap. Nothing else may open a vault so.
+    pub(crate) fn restore_legacy_dpapi(
         gate: &SecurityGate,
         lease: UnlockLease,
         manifest: &VaultManifest,
@@ -228,14 +424,8 @@ impl CryptoVault {
         let decoded = STANDARD
             .decode(wrapped)
             .map_err(|_| SecurityError::InvalidConfig)?;
-        let mut clear = dpapi::unprotect(&decoded, &vault_id)?.ok_or(SecurityError::Crypto)?;
-        if clear.len() != 32 {
-            clear.zeroize();
-            return Err(SecurityError::Crypto);
-        }
-        let mut dek = Zeroizing::new([0u8; 32]);
-        dek.copy_from_slice(&clear);
-        clear.zeroize();
+        let clear = dpapi::unprotect(&decoded, &vault_id)?.ok_or(SecurityError::Crypto)?;
+        let dek = key_from(clear)?;
         gate.validate_lease(lease)?;
         Ok(Self { vault_id, dek })
     }
@@ -354,8 +544,15 @@ impl CryptoVault {
 }
 impl VaultManifest {
     pub fn validate(&self) -> Result<[u8; 16]> {
-        if self.format_version != FORMAT_VERSION {
-            return Err(SecurityError::UnsupportedSchema);
+        match self.format_version {
+            LEGACY_FORMAT_VERSION if self.password_wrap.is_none() => {}
+            FORMAT_VERSION if self.windows_dpapi_wrapped_dek_b64.is_none() => {
+                if let Some(wrap) = &self.password_wrap {
+                    wrap.validate()?;
+                }
+            }
+            LEGACY_FORMAT_VERSION | FORMAT_VERSION => return Err(SecurityError::InvalidConfig),
+            _ => return Err(SecurityError::UnsupportedSchema),
         }
         let id = fixed::<16>(&self.vault_id_b64)?;
         fixed::<12>(&self.recovery_nonce_b64)?;
@@ -376,6 +573,18 @@ impl VaultManifest {
             }
         }
         Ok(id)
+    }
+    /// The copy that may leave this vault (backups and restores): the recovery
+    /// wrap alone, so no local key wrap travels.
+    pub fn portable(&self) -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            vault_id_b64: self.vault_id_b64.clone(),
+            recovery_nonce_b64: self.recovery_nonce_b64.clone(),
+            recovery_wrapped_dek_b64: self.recovery_wrapped_dek_b64.clone(),
+            windows_dpapi_wrapped_dek_b64: None,
+            password_wrap: None,
+        }
     }
     /// Create only, not an update/migration. Existing directories are rejected.
     /// A crash can leave an incomplete empty vault directory, never overwrite legacy bytes.
@@ -499,8 +708,8 @@ mod dpapi {
         };
         Ok(result)
     }
-    pub fn protect(key: &[u8; 32], entropy: &[u8; 16]) -> Result<Option<Vec<u8>>> {
-        process(key, entropy, true).map(Some)
+    pub fn protect(bytes: &[u8], entropy: &[u8; 16]) -> Result<Option<Vec<u8>>> {
+        process(bytes, entropy, true).map(Some)
     }
     pub fn unprotect(blob: &[u8], entropy: &[u8; 16]) -> Result<Option<Vec<u8>>> {
         process(blob, entropy, false).map(Some)
@@ -509,12 +718,23 @@ mod dpapi {
 #[cfg(not(windows))]
 mod dpapi {
     use super::Result;
-    pub fn protect(_: &[u8; 32], _: &[u8; 16]) -> Result<Option<Vec<u8>>> {
+    pub fn protect(_: &[u8], _: &[u8; 16]) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
     pub fn unprotect(_: &[u8], _: &[u8; 16]) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
+}
+/// A format 1 file as Mind Place wrote it before MP-SEC-13. Tests only.
+#[cfg(test)]
+pub(crate) fn legacy_manifest(vault: &CryptoVault, manifest: &VaultManifest) -> VaultManifest {
+    let mut old = manifest.portable();
+    old.format_version = LEGACY_FORMAT_VERSION;
+    let wrapped = dpapi::protect(vault.dek.as_ref(), &vault.vault_id)
+        .unwrap()
+        .unwrap_or_else(|| vault.dek.to_vec());
+    old.windows_dpapi_wrapped_dek_b64 = Some(STANDARD.encode(wrapped));
+    old
 }
 #[cfg(test)]
 mod tests {
@@ -639,7 +859,7 @@ mod tests {
     fn malformed_metadata_and_replay_are_rejected() {
         let (_, gate, lease) = fixture();
         let (vault, recovery, mut manifest) = CryptoVault::provision(&gate, lease).unwrap();
-        manifest.format_version = 2;
+        manifest.format_version = 3;
         assert!(matches!(
             CryptoVault::restore_with_recovery(&gate, lease, &manifest, &recovery),
             Err(SecurityError::UnsupportedSchema)
@@ -683,13 +903,112 @@ mod tests {
             Err(SecurityError::UnsafePath)
         ));
     }
-    #[cfg(windows)]
+    const PASSWORD: &[u8] = b"synthetic vault password";
+
     #[test]
-    fn dpapi_user_context_roundtrip() {
+    fn password_wrap_opens_only_with_the_password() {
         let (_, gate, lease) = fixture();
         let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
-        assert!(manifest.windows_dpapi_wrapped_dek_b64.is_some());
-        let unlocked = CryptoVault::restore_with_dpapi(&gate, lease, &manifest).unwrap();
-        assert_eq!(unlocked.id(), vault.id());
+        // A new vault has no local way in until a password is bound.
+        assert!(manifest.password_wrap.is_none());
+        assert!(manifest.windows_dpapi_wrapped_dek_b64.is_none());
+        assert!(CryptoVault::restore_with_password(&gate, lease, &manifest, PASSWORD).is_err());
+        let bound = vault.bind_password(&manifest, PASSWORD).unwrap();
+        let opened = CryptoVault::restore_with_password(&gate, lease, &bound, PASSWORD).unwrap();
+        assert_eq!(opened.dek.as_ref(), vault.dek.as_ref());
+        assert!(matches!(
+            CryptoVault::restore_with_password(&gate, lease, &bound, b"synthetic wrong one"),
+            Err(SecurityError::Crypto)
+        ));
+    }
+
+    #[test]
+    fn dpapi_alone_never_yields_the_vault_key() {
+        let (_, gate, lease) = fixture();
+        let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+        let bound = vault.bind_password(&manifest, PASSWORD).unwrap();
+        let wrap = bound.password_wrap.as_ref().unwrap();
+        let protected = STANDARD.decode(&wrap.protected_dek_b64).unwrap();
+        // What any program of this Windows account can get out of DPAPI.
+        let inner = dpapi::unprotect(&protected, &vault.vault_id)
+            .unwrap()
+            .unwrap_or_else(|| protected.clone());
+        assert_eq!(inner.len(), SEALED_DEK_BYTES);
+        assert!(!inner.windows(32).any(|part| part == vault.dek.as_ref()));
+        let json = serde_json::to_string(&bound).unwrap();
+        assert!(!json.contains("windows_dpapi"));
+        assert!(!json.contains(&STANDARD.encode(vault.dek.as_ref())));
+    }
+
+    #[test]
+    fn changed_parameters_swapped_salt_and_downgrade_fail_closed() {
+        let (dir, gate, lease) = fixture();
+        let (vault, _, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+        let bound = vault.bind_password(&manifest, PASSWORD).unwrap();
+        let other = vault.bind_password(&manifest, PASSWORD).unwrap();
+        let open = |changed: &VaultManifest| {
+            CryptoVault::restore_with_password(&gate, lease, changed, PASSWORD).map(|_| ())
+        };
+        let with = |change: &dyn Fn(&mut PasswordWrap)| {
+            let mut changed = bound.clone();
+            change(changed.password_wrap.as_mut().unwrap());
+            changed
+        };
+        // Within bounds: refused by authentication.
+        assert!(open(&with(&|w| w.iterations = 4)).is_err());
+        assert!(open(&with(&|w| w.memory_kib = 65_537)).is_err());
+        let swapped = other.password_wrap.as_ref().unwrap().salt_b64.clone();
+        assert!(open(&with(&|w| w.salt_b64 = swapped.clone())).is_err());
+        // Out of bounds: refused on read, before any Argon2 work.
+        for changed in [
+            with(&|w| w.memory_kib = u32::MAX),
+            with(&|w| w.memory_kib = 1024),
+            with(&|w| w.iterations = u32::MAX),
+            with(&|w| w.iterations = 2),
+            with(&|w| w.parallelism = 2),
+            with(&|w| w.kdf = "argon2i".into()),
+            with(&|w| w.kdf_version = 16),
+            with(&|w| w.salt_b64 = STANDARD.encode([0u8; 8])),
+            with(&|w| w.nonce_b64 = STANDARD.encode([0u8; 8])),
+            with(&|w| w.protected_dek_b64 = STANDARD.encode([0u8; 16])),
+            with(&|w| w.protected_dek_b64 = "A".repeat(MAX_PROTECTED_B64 + 4)),
+        ] {
+            assert!(matches!(
+                changed.validate(),
+                Err(SecurityError::InvalidConfig)
+            ));
+        }
+        // Claiming the old format does not make the new wrap readable.
+        let mut downgraded = bound.clone();
+        downgraded.format_version = LEGACY_FORMAT_VERSION;
+        assert!(downgraded.validate().is_err());
+        downgraded.windows_dpapi_wrapped_dek_b64 =
+            Some(downgraded.password_wrap.take().unwrap().protected_dek_b64);
+        assert!(CryptoVault::restore_legacy_dpapi(&gate, lease, &downgraded).is_err());
+        // A truncated file is never read.
+        let root = dir.path().join("vault");
+        bound.persist_new(&root).unwrap();
+        let path = root.join("vault-v1.json");
+        let bytes = fs::read(&path).unwrap();
+        for length in [0, bytes.len() / 2, bytes.len() - 1] {
+            fs::write(&path, &bytes[..length]).unwrap();
+            assert!(VaultManifest::read(&root).is_err());
+        }
+    }
+
+    #[test]
+    fn portable_copy_carries_the_recovery_wrap_and_no_local_wrap() {
+        let (_, gate, lease) = fixture();
+        let (vault, recovery, manifest) = CryptoVault::provision(&gate, lease).unwrap();
+        let bound = vault.bind_password(&manifest, PASSWORD).unwrap();
+        for source in [bound, legacy_manifest(&vault, &manifest)] {
+            let json = serde_json::to_string(&source.portable()).unwrap();
+            assert!(!json.contains("dpapi") && !json.contains("password_wrap"));
+            // Another computer: only the recovery code opens it.
+            let copy: VaultManifest = serde_json::from_str(&json).unwrap();
+            let opened =
+                CryptoVault::restore_with_recovery(&gate, lease, &copy, &recovery).unwrap();
+            assert_eq!(opened.dek.as_ref(), vault.dek.as_ref());
+        }
     }
 }

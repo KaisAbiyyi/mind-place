@@ -199,6 +199,7 @@ impl VaultOnlineBackup {
         let result = (|| -> Result<BackupMetadata> {
             let scratch = scratch_parent_path.join("vault");
             manifest
+                .portable()
                 .persist_new(&scratch)
                 .map_err(|_| IndexError::InvalidEvidence)?;
             checkpoint(OnlineCheckpoint::SnapshotStagingCreated)?;

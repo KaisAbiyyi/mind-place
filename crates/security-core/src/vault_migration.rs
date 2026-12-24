@@ -380,7 +380,7 @@ impl LegacyMigrationPreflight {
                 // Derived indexes are rebuildable, but an active WAL means
                 // concurrent work and must block the migration preflight.
                 "index.sqlite3" | "document-index.sqlite3" if metadata.is_file() => {}
-                "security-v1.json" if metadata.is_file() => {}
+                "security-v1.json" | "auto-lock-v1.json" if metadata.is_file() => {}
                 ".state-schema.lock" if metadata.is_file() && metadata.len() == 0 => {}
                 _ => return Err(SecurityError::InvalidConfig),
             }
