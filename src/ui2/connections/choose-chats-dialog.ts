@@ -76,6 +76,8 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
   let query = "";
   let total = 0;
   let allowed = 0;
+  // Private chats in the whole list (no search), for the private summary.
+  let whole: { total: number; private: number } | undefined;
   let loaded = 0;
   let loadState: "loading" | "ready" | "error" = "loading";
   let requestToken = 0;
@@ -192,7 +194,7 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
 
   /** Private chats after the pending changes (privacy mode). */
   function privateCount(): number {
-    let count = total - allowed;
+    let count = whole?.private ?? total - allowed;
     for (const shared of pending.values()) count += shared ? -1 : 1;
     return count;
   }
@@ -209,7 +211,7 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
       loadState !== "ready"
         ? ""
         : privacy
-          ? i18n.t("grants.private.summary", { count: privateCount(), total })
+          ? i18n.t("grants.private.summary", { count: privateCount(), total: whole?.total ?? total })
           : i18n.t("grants.summary", { count: allowed, total });
     // The setup step can be confirmed with everything on, but never before the
     // owner could see the list.
@@ -292,6 +294,7 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
       let page: { total: number; allowed: number; rows: GrantableChat[] };
       if (privacy) {
         const list = await listWebSharingChats(invoke, request);
+        if (!request.query) whole = { total: list.total, private: list.private };
         page = {
           total: list.total,
           allowed: list.total - list.private,

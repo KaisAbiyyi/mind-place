@@ -100,12 +100,12 @@ function rig(options: RigOptions = {}) {
         return (grants[String(args.clientId)] ?? []) as T;
       case "get_web_sharing":
         return { confirmed: (args.clientIds as string[]).filter((id) => sharing.confirmed.has(id)), private: sharing.private } as T;
-      case "list_web_sharing_chats":
-        return {
-          total: 2,
-          private: sharing.private,
-          rows: [1, 2].map((n) => ({ source_id: `src:v1:${String(n).repeat(64)}`, title: `Plan ${n}`, provider: "claude", captured_at: "2026-10-18T10:00:00Z", private: n <= sharing.private })),
-        } as T;
+      case "list_web_sharing_chats": {
+        const found = [1, 2]
+          .map((n) => ({ source_id: `src:v1:${String(n).repeat(64)}`, title: `Plan ${n}`, provider: "claude", captured_at: "2026-10-18T10:00:00Z", private: n <= sharing.private }))
+          .filter((row) => row.title.includes(String(args.query ?? "")));
+        return { total: found.length, private: found.filter((row) => row.private).length, rows: found } as T;
+      }
       case "confirm_web_sharing":
         sharing.confirmed.add(String(args.clientId));
         sharing.private += (args.addPrivate as string[]).length - (args.removePrivate as string[]).length;
@@ -472,6 +472,14 @@ test("an app added earlier keeps its per-chat button until the step is finished,
   r.button("Finish setup")!.click();
   await r.settle();
   dialogOf(r.doc).querySelectorAll<HTMLButtonElement>("[role=switch]")[1].click();
+  // A search narrows the rows, not the summary's whole-list counts.
+  const search = dialogOf(r.doc).querySelector<HTMLInputElement>("input[type=search]")!;
+  search.value = "Plan 1";
+  search.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await r.settle();
+  assert.equal(dialogOf(r.doc).querySelectorAll("[role=switch]").length, 1);
+  assert.match(dialogOf(r.doc).textContent ?? "", /Private: 1 of 2 chats/);
   dialogButton(r.doc, "Review changes").click();
   assert.match(dialogOf(r.doc).textContent ?? "", /Will be private: 1 chat/);
   dialogButton(r.doc, "Allow and continue").click();
