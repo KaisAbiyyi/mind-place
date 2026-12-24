@@ -219,18 +219,62 @@ fn an_error_after_the_decision_is_finished_at_once() {
     let profile = Profile::new();
     let (gate, lease) = profile.unlocked(old());
     let epoch = gate.status().epoch;
-    gate.healed(Some(&profile.root), |_| {
-        gate.change_password_with(
-            lease,
-            old(),
-            new(),
-            Some(&profile.root),
-            &mut crash_at(Step::VaultReplaced),
-        )
+    gate.healed(Some(&profile.root), |checkpoint| {
+        let mut crash = crash_at(Step::VaultReplaced);
+        gate.change_password_with(lease, old(), new(), Some(&profile.root), &mut |step| {
+            checkpoint(step)?;
+            crash(step)
+        })
     })
     .unwrap();
     assert_no_leftovers(&profile);
     assert_eq!(gate.status().epoch, epoch);
+    assert!(profile.works(new()) && !profile.works(old()));
+}
+
+/// A journal for `new()` stays behind, as when finishing it failed twice.
+fn pending_change() -> (Profile, SecurityGate, UnlockLease) {
+    let profile = Profile::new();
+    let (gate, lease) = profile.unlocked(old());
+    assert!(gate
+        .change_password_with(
+            lease,
+            old(),
+            new(),
+            Some(&profile.root),
+            &mut crash_at(Step::JournalPublished),
+        )
+        .is_err());
+    assert!(gate.journal_path().exists());
+    (profile, gate, lease)
+}
+
+#[test]
+fn a_refused_attempt_never_reports_an_older_pending_change_as_its_own() {
+    let other = letters(24);
+    let (profile, gate, lease) = pending_change();
+    assert!(matches!(
+        gate.change_password(lease, &letters(24), &other, Some(&profile.root)),
+        Err(SecurityError::InvalidCredentials)
+    ));
+    // The older change is still finished, and only its password works.
+    assert_no_leftovers(&profile);
+    assert!(profile.works(new()) && !profile.works(old()) && !profile.works(&other));
+
+    let (profile, gate, lease) = pending_change();
+    assert!(matches!(
+        gate.change_password(lease, old(), &letters(11), Some(&profile.root)),
+        Err(SecurityError::WeakSecret)
+    ));
+    assert_no_leftovers(&profile);
+    assert!(profile.works(new()) && !profile.works(old()));
+
+    let (profile, gate, _) = pending_change();
+    assert!(matches!(
+        gate.reset_password_with_recovery(&profile.recovery, &letters(11), &profile.root),
+        Err(SecurityError::WeakSecret)
+    ));
+    assert_no_leftovers(&profile);
     assert!(profile.works(new()) && !profile.works(old()));
 }
 

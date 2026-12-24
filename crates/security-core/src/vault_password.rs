@@ -217,18 +217,29 @@ impl SecurityGate {
         Ok(())
     }
 
-    /// An error after the journal was published does not undo the change:
+    /// An error after this change published its journal does not undo it:
     /// finish it now, or say plainly that it will finish at the next unlock.
+    /// An earlier error stays an error, even though an older journal that is
+    /// still pending is finished here too.
     fn healed(
         &self,
         vault_root: Option<&Path>,
         change: impl FnOnce(Checkpoint) -> Result<()>,
     ) -> Result<()> {
-        let result = change(&mut |_| Ok(()));
+        let mut published = false;
+        let result = change(&mut |step| {
+            published |= step == Step::JournalPublished;
+            Ok(())
+        });
         match (result, vault_root) {
-            (Err(_), Some(root)) if self.journal_path().exists() => self
-                .finish_password_change(root)
-                .map_err(|_| SecurityError::ChangePending),
+            (Err(error), Some(root)) if self.journal_path().exists() => {
+                let finished = self.finish_password_change(root);
+                if published {
+                    finished.map_err(|_| SecurityError::ChangePending)
+                } else {
+                    Err(error)
+                }
+            }
             (result, _) => result,
         }
     }
