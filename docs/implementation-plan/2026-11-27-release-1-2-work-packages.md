@@ -34,7 +34,7 @@ grants merge authority.
    Last Done / Now / Up Next computed from the dependency graph, atomic claims, enforced locks and
    a one-click hand-off to an agent.
 
-**Rule that shapes R1 (MP-ADR-018 Amendment 1, owner direction 2026-12-07):** the cloud tier reads in three layers. Remote Claude and Gemini read curated nodes, topics, links and their evidence excerpts first (layer 1), and may search and read the raw chats the owner allowed for that app (layer 3), masked by Secret-Shield, bounded to message or window reads of at most 64 KiB, and wrapped as untrusted archived text. Bulk packing (`context_build`) and curation plans stay on the local tier (Claude Code, Antigravity). Auto-recall (layer 2) is a later package.
+**Rule that shapes R1 (MP-ADR-018 Amendment 1, owner direction 2026-12-07):** the cloud tier reads in three layers. Remote Claude and Gemini read curated nodes, topics, links and their evidence excerpts first (layer 1), and may search and read raw chats (layer 3: since MP-ADR-018 Amendment 2, every chat except the private ones once the owner confirms the sharing step for that app), masked by Secret-Shield, bounded to message or window reads of at most 64 KiB, and wrapped as untrusted archived text. Bulk packing (`context_build`) and curation plans stay on the local tier (Claude Code, Antigravity). Auto-recall (layer 2) is a later package.
 
 ## 2. What moves
 

@@ -2,6 +2,7 @@
 //! staged draft packages, per-reader SQL lifecycle visibility isolation,
 //! member removal + publish withhold/rebuild, slug conflict, cap enforcement,
 //! rejection/forget, v9/v10->v11 upgrades, and existing/project topic targets.
+use mind_place_state::SourceScope;
 use mind_place_state::{
     canonical_source_id, AssertionSource, ClientCapability as Cap, CnfRecord, ConstellationQuery,
     CuratedEdgeRel, CuratedEdgesRequest, CuratedNodeKind, CuratedNodeReadRequest,
@@ -280,7 +281,8 @@ fn p1_p2_p4_staged_package_is_invisible_to_every_reader_until_owner_publish() {
             Err(StateError::InvalidValue)
         ));
         assert!(matches!(
-            f.store.topic_coverage_scoped(hidden_topic, None),
+            f.store
+                .topic_coverage_scoped(hidden_topic, SourceScope::All),
             Err(StateError::InvalidValue)
         ));
         assert!(matches!(
@@ -293,7 +295,7 @@ fn p1_p2_p4_staged_package_is_invisible_to_every_reader_until_owner_publish() {
                     offset: 0,
                     limit: 50,
                 },
-                None
+                SourceScope::All
             ),
             Err(StateError::InvalidValue)
         ));
@@ -303,7 +305,7 @@ fn p1_p2_p4_staged_package_is_invisible_to_every_reader_until_owner_publish() {
                     topic: hidden_topic.into(),
                     key: "staged-new/entity/alpha".into(),
                 },
-                None
+                SourceScope::All
             ),
             Err(StateError::InvalidValue)
         ));
@@ -314,7 +316,7 @@ fn p1_p2_p4_staged_package_is_invisible_to_every_reader_until_owner_publish() {
                     offset: 0,
                     limit: 50,
                 },
-                None
+                SourceScope::All
             ),
             Err(StateError::InvalidValue)
         ));
@@ -361,7 +363,7 @@ fn p1_p2_p4_staged_package_is_invisible_to_every_reader_until_owner_publish() {
     assert_eq!(existing_mems_active[0].member_id, f.s1);
     let active_src_members: Vec<String> = f
         .store
-        .topic_source_members(EXISTING_TOPIC, None)
+        .topic_source_members(EXISTING_TOPIC, SourceScope::All)
         .unwrap()
         .into_iter()
         .map(|m| m.source_id)
@@ -394,7 +396,7 @@ fn p1_p2_p4_staged_package_is_invisible_to_every_reader_until_owner_publish() {
     // Curated readers and constellation readers also hide everything in staged/discarded topics.
     assert!(f
         .store
-        .curated_topics(&CuratedTopicsRequest { limit: 50 }, None)
+        .curated_topics(&CuratedTopicsRequest { limit: 50 }, SourceScope::All)
         .unwrap()
         .topics
         .is_empty());
@@ -482,7 +484,7 @@ fn p1_p2_p4_staged_package_is_invisible_to_every_reader_until_owner_publish() {
                 topic: slug.into(),
                 key: "staged-new/entity/alpha".into(),
             },
-            None
+            SourceScope::All
         )
         .is_ok());
 

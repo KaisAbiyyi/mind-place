@@ -31,6 +31,9 @@ interface RigOptions {
   locale?: "en" | "id";
   /** Report a change counter in the status, as the current backend does. */
   counter?: boolean;
+  /** Web apps that finished the sharing step, and the private-list size. */
+  confirmed?: string[];
+  privateChats?: number;
 }
 
 // jsdom drives focus fixup from a real setInterval. If a window is left open, that
@@ -57,6 +60,7 @@ function rig(options: RigOptions = {}) {
   const counter = { value: 0 };
   const grants: Record<string, string[]> = { "client:v1:cloud:aaaa": [`src:v1:${"1".repeat(64)}`, `src:v1:${"2".repeat(64)}`] };
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
+  const sharing = { confirmed: new Set<string>(options.confirmed ?? []), private: options.privateChats ?? 0 };
   const invoke: Invoke = async <T>(command: string, args: Record<string, unknown> = {}) => {
     calls.push({ command, args });
     switch (command) {
@@ -94,6 +98,21 @@ function rig(options: RigOptions = {}) {
         return undefined as T;
       case "list_local_mcp_client_sources":
         return (grants[String(args.clientId)] ?? []) as T;
+      case "get_web_sharing":
+        return { confirmed: (args.clientIds as string[]).filter((id) => sharing.confirmed.has(id)), private: sharing.private } as T;
+      case "list_web_sharing_chats": {
+        const found = [1, 2]
+          .map((n) => ({ source_id: `src:v1:${String(n).repeat(64)}`, title: `Plan ${n}`, provider: "claude", captured_at: "2026-10-18T10:00:00Z", private: n <= sharing.private }))
+          .filter((row) => row.title.includes(String(args.query ?? "")));
+        return { total: found.length, private: found.filter((row) => row.private).length, rows: found } as T;
+      }
+      case "confirm_web_sharing":
+        sharing.confirmed.add(String(args.clientId));
+        sharing.private += (args.addPrivate as string[]).length - (args.removePrivate as string[]).length;
+        return undefined as T;
+      case "set_private_chats":
+        sharing.private += (args.addPrivate as string[]).length - (args.removePrivate as string[]).length;
+        return sharing.private as T;
       case "list_cloud_sign_ins":
         return waiting.map((item) => ({ ...item, client_id: APP_ID, waiting_ms: 1000 })) as T;
       case "approve_cloud_sign_in":
@@ -211,7 +230,8 @@ test("a Gemini app without a secret is registered in public mode and shows no se
   assert.ok(!r.section.element.innerHTML.includes(SECRET));
   assert.match(r.section.element.textContent ?? "", /Gemini · Read only · No secret/);
   assert.match(r.section.element.textContent ?? "", /Cannot read any chats yet/, "a new remote app reads nothing until chats are chosen");
-  assert.ok(r.button("Choose chats"), "remote apps get the same Choose chats dialog");
+  assert.ok(r.button("Finish setup"), "the sharing step stays one click away");
+  assert.equal(r.button("Choose chats"), undefined, "a new app has no per-chat list");
   r.section.destroy();
 });
 
@@ -405,4 +425,97 @@ test("the local app list hides remote apps but keeps paging on the raw list", as
   assert.match(localRows[0], /Local app/);
   assert.match(remote.textContent ?? "", /Remote app/);
   page.destroy();
+});
+
+const webApp = (id: string, name: string): App => ({ id, display_name: name, class: "claude", mode: "confidential", state: "enabled", paused: false, facts: null });
+const dialogOf = (doc: Document) => [...doc.querySelectorAll<HTMLElement>(".ui2-dialog")].at(-1)!;
+const dialogButton = (doc: Document, label: string) =>
+  [...dialogOf(doc).querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label)!;
+
+test("a new web app opens the private-chat step, and confirming it with nothing private is allowed", async () => {
+  const r = rig({ running: true });
+  await r.settle();
+  const name = r.section.element.querySelector<HTMLInputElement>("input[type=text], input:not([type])")!;
+  name.value = "My Claude";
+  name.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
+  r.button("Create sign-in")!.click();
+  await r.settle();
+  const text = dialogOf(r.doc).textContent ?? "";
+  assert.match(text, /Choose chats to keep private/);
+  assert.match(text, /My Claude can read all your chats, including ones you save later\./);
+  assert.match(text, /its text is sent to the company behind it/);
+  assert.match(text, /One private list covers the web apps you add here\. A ChatGPT connection is set up separately, chat by chat\./);
+  assert.match(text, /AI apps on this computer can still read private chats\./);
+  const switches = [...dialogOf(r.doc).querySelectorAll("[role=switch]")];
+  assert.deepEqual(switches.map((s) => [s.getAttribute("aria-label"), s.getAttribute("aria-checked")]), [["Share Plan 1", "true"], ["Share Plan 2", "true"]]);
+  const removeAll = dialogButton(r.doc, "Remove all access");
+  assert.ok(!removeAll || removeAll.closest("[hidden]"), "no remove-all for the private list");
+  assert.equal(r.calls.filter((c) => c.command === "confirm_web_sharing").length, 0, "nothing is shared before confirming");
+  dialogButton(r.doc, "Review changes").click();
+  assert.match(dialogOf(r.doc).textContent ?? "", /No change to the private list\./);
+  dialogButton(r.doc, "Allow and continue").click();
+  await r.settle();
+  const confirm = r.calls.find((c) => c.command === "confirm_web_sharing")!;
+  assert.deepEqual(confirm.args.addPrivate, []);
+  assert.deepEqual(confirm.args.removePrivate, []);
+  assert.match(r.section.element.textContent ?? "", /Claude · Read only · Can read all chats/);
+  assert.ok(r.button("Change private chats"));
+  assert.equal(r.button("Choose chats"), undefined, "no per-chat list after the step");
+  assert.doesNotMatch(r.doc.body.innerHTML, /src:v1:|client:v1:/);
+  r.section.destroy();
+});
+
+test("an app added earlier keeps its per-chat button until the step is finished, then only the private list changes", async () => {
+  const r = rig({ apps: [webApp("client:v1:cloud:aaaa", "Old Claude")] });
+  await r.settle();
+  assert.ok(r.button("Choose chats"), "its grants stay editable");
+  assert.match(r.section.element.textContent ?? "", /Can read 2 chats/);
+  r.button("Finish setup")!.click();
+  await r.settle();
+  dialogOf(r.doc).querySelectorAll<HTMLButtonElement>("[role=switch]")[1].click();
+  // A search narrows the rows, not the summary's whole-list counts.
+  const search = dialogOf(r.doc).querySelector<HTMLInputElement>("input[type=search]")!;
+  search.value = "Plan 1";
+  search.dispatchEvent(new r.dom.window.Event("input", { bubbles: true }));
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await r.settle();
+  assert.equal(dialogOf(r.doc).querySelectorAll("[role=switch]").length, 1);
+  assert.match(dialogOf(r.doc).textContent ?? "", /Private: 1 of 2 chats/);
+  dialogButton(r.doc, "Review changes").click();
+  assert.match(dialogOf(r.doc).textContent ?? "", /Will be private: 1 chat/);
+  dialogButton(r.doc, "Allow and continue").click();
+  await r.settle();
+  assert.deepEqual(r.calls.find((c) => c.command === "confirm_web_sharing")!.args, {
+    clientId: "client:v1:cloud:aaaa",
+    addPrivate: [`src:v1:${"2".repeat(64)}`],
+    removePrivate: [],
+  });
+  assert.match(r.section.element.textContent ?? "", /Can read all chats except 1 private one/);
+  r.button("Change private chats")!.click();
+  await r.settle();
+  const save = () => dialogButton(r.doc, "Review changes");
+  assert.equal(save().disabled, true, "changing later needs a change");
+  dialogOf(r.doc).querySelectorAll<HTMLButtonElement>("[role=switch]")[0].click();
+  save().click();
+  assert.match(dialogOf(r.doc).textContent ?? "", /Will be shared with web apps again: 1 chat/);
+  dialogButton(r.doc, "Approve and save").click();
+  await r.settle();
+  assert.deepEqual(r.calls.find((c) => c.command === "set_private_chats")!.args, {
+    addPrivate: [],
+    removePrivate: [`src:v1:${"1".repeat(64)}`],
+  });
+  r.section.destroy();
+});
+
+test("the standing line and the private-chat step are in Indonesian too", async () => {
+  const r = rig({ locale: "id", apps: [webApp("client:v1:cloud:aaaa", "Claude saya")], confirmed: ["client:v1:cloud:aaaa"], privateChats: 3 });
+  await r.settle();
+  assert.match(r.section.element.textContent ?? "", /Bisa membaca semua obrolan, kecuali 3 yang privat/);
+  r.button("Ubah obrolan privat")!.click();
+  await r.settle();
+  const text = dialogOf(r.doc).textContent ?? "";
+  assert.match(text, /Pilih obrolan yang tetap privat/);
+  assert.match(text, /teksnya dikirim ke penyedianya/);
+  assert.match(text, /Koneksi ChatGPT diatur terpisah, per obrolan\./);
+  r.section.destroy();
 });

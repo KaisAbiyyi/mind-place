@@ -1,4 +1,4 @@
-import { listMcpClientSources } from "../../mcp-read-grants.js";
+import { getWebSharing, listMcpClientSources, type WebSharingStatus } from "../../mcp-read-grants.js";
 import type { ClipboardWriter, Invoke } from "../../reader.js";
 import type { Ui2I18nController, Ui2TranslationKey } from "../i18n/index.js";
 import {
@@ -151,7 +151,10 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
   let listChanges: number | null = null;
   let confirmations = new Map<string, { question: string; control: Ui2InlineConfirmHandle }>();
   let previousConfirmations = confirmations;
-  // Chats each remote app may read (default deny: none until the owner chooses).
+  // Which apps finished the sharing step, and how many chats are private.
+  // Null while unknown: nothing is claimed about what an app may read.
+  let sharing: WebSharingStatus | null = null;
+  // Per-chat grants, for apps that have not finished the step (none by default).
   const counts = new Map<string, number | null>();
   let openDialog: Ui2DialogHandle | undefined;
 
@@ -439,17 +442,32 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
           confirmations.set(key, { question, control: revoke });
           const actions = doc.createElement("div");
           actions.className = "ui2-row-flex";
+          const confirmed = isConfirmed(app.id);
           actions.append(
             mark(
               createUi2Button(doc, {
-                label: i18n.t("conn.chooseChats"),
-                variant: "secondary",
+                label: i18n.t(confirmed ? "conn.remote.changePrivate" : "conn.remote.finishSetup"),
+                variant: confirmed ? "secondary" : "primary",
                 size: "sm",
-                onClick: (event) => openChoose(app, event.currentTarget as HTMLElement),
+                onClick: (event) => openSharing(app, !confirmed, event.currentTarget as HTMLElement),
               }),
-              `choose:${keyFor(app.id)}`,
+              `share:${keyFor(app.id)}`,
             ),
           );
+          // An app added earlier keeps its per-chat list until the step is done.
+          if (!confirmed && (counts.get(app.id) ?? 0) > 0) {
+            actions.append(
+              mark(
+                createUi2Button(doc, {
+                  label: i18n.t("conn.chooseChats"),
+                  variant: "secondary",
+                  size: "sm",
+                  onClick: (event) => openChoose(app, event.currentTarget as HTMLElement),
+                }),
+                `choose:${keyFor(app.id)}`,
+              ),
+            );
+          }
           if (app.paused) {
             actions.append(
               mark(
@@ -466,9 +484,7 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
           actions.append(mark(revoke.element, `revoke:${keyFor(app.id)}`));
           return asAppRow(createUi2ListRow(doc, {
             title: app.display_name,
-            meta: i18n.t(app.mode === "public" ? "conn.remote.metaPublic" : "conn.remote.meta", {
-              app: className(app.class),
-            }),
+            meta: metaFor(app),
             ...(tagFor(app) ? { tag: tagFor(app)! } : {}),
             trailing: actions,
           }));
@@ -477,9 +493,29 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
     );
   }
 
+  function isConfirmed(id: string): boolean {
+    return sharing?.confirmed.includes(id) ?? false;
+  }
+
+  /** The row's standing line: after the sharing step it says what stays hidden. */
+  function metaFor(app: RemoteApp): string {
+    const details = i18n.t(app.mode === "public" ? "conn.remote.metaPublic" : "conn.remote.meta", {
+      app: className(app.class),
+    });
+    if (!sharing || !isConfirmed(app.id)) return details;
+    const n = sharing.private;
+    const reads = n === 0
+      ? i18n.t("conn.remote.readsAllNone")
+      : n === 1
+        ? i18n.t("conn.remote.readsAllOne")
+        : i18n.t("conn.remote.readsAll", { n: i18n.formatNumber(n) });
+    return i18n.t("conn.remote.line", { details, reads });
+  }
+
   /** One tag per row: Paused wins; otherwise how many chats the app may read. */
   function tagFor(app: RemoteApp): { label: string; tone?: "warn" } | undefined {
     if (app.paused) return { label: i18n.t("conn.remote.paused"), tone: "warn" };
+    if (isConfirmed(app.id)) return undefined;
     const count = counts.get(app.id);
     if (count === undefined || count === null) return undefined;
     return count === 0
@@ -498,6 +534,35 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       remote: true,
       onSaved: () => void refreshCount(app.id),
     });
+  }
+
+  function openSharing(app: RemoteApp, setupStep: boolean, opener: HTMLElement | null): void {
+    openDialog?.close();
+    openDialog = openChooseChatsDialog({
+      doc,
+      i18n,
+      invoke,
+      client: { id: app.id, displayName: app.display_name },
+      opener,
+      privacy: { setup: setupStep },
+      onSaved: () => void refreshSharing(),
+    });
+  }
+
+  async function refreshSharing(): Promise<void> {
+    const ids = apps.filter((app) => app.state !== "revoked").map((app) => app.id);
+    let next: WebSharingStatus | null = null;
+    if (ids.length > 0) {
+      try {
+        const result = await getWebSharing(invoke, ids);
+        next = result && Array.isArray(result.confirmed) ? result : null;
+      } catch {
+        next = null;
+      }
+    }
+    if (!alive) return;
+    sharing = next;
+    render();
   }
 
   async function refreshCount(id: string): Promise<void> {
@@ -671,6 +736,7 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
           apps = result;
           listState = "ready";
           listChanges = next.changes;
+          void refreshSharing();
           for (const app of apps) {
             if (app.state !== "revoked" && !counts.has(app.id)) void refreshCount(app.id);
           }
@@ -724,6 +790,7 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       listState = "error";
     }
     render();
+    await refreshSharing();
   }
 
   async function startGateway(): Promise<void> {
@@ -787,6 +854,9 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
     creating = false;
     if (!alive) return;
     await loadApps();
+    // A new app reads nothing until the owner finishes this step.
+    const added = apps.find((app) => app.id === issued?.id);
+    if (alive && added) openSharing(added, true, null);
   }
 
   async function revokeApp(app: RemoteApp): Promise<void> {
@@ -850,6 +920,7 @@ export function createRemoteSection(deps: RemoteDeps): RemoteSection {
       consent = false;
       signIns = [];
       apps = [];
+      sharing = null;
       openDialog?.close();
       openDialog = undefined;
       counts.clear();

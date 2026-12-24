@@ -1,3 +1,4 @@
+use mind_place_state::SourceScope;
 use mind_place_state::{
     AssertionSource, AttrValue, ClaimEvidence, CnfRecord, CuratedEdgeRel, CuratedEdgeStatus,
     CuratedNodeKind, CuratedNodeStatus, CurationProfile, EvidenceSpan, GenerationStatus,
@@ -7,6 +8,7 @@ use mind_place_state::{
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 
 fn span(src: &str, msg: i64, start: i64, end: i64, quote: Option<&str>) -> EvidenceSpan {
@@ -1594,8 +1596,8 @@ fn curated_reads_serve_only_active_nodes_and_never_leak_superseded_ones() {
         CuratedNodeStatus::Superseded
     );
 
-    for scope in [None, Some(vec![s1.clone(), s2.clone()])] {
-        let scope = scope.as_deref();
+    let granted = BTreeSet::from([s1.clone(), s2.clone()]);
+    for scope in [SourceScope::All, SourceScope::Only(&granted)] {
         let read = |key: &str| {
             db.curated_node_read(
                 &CuratedNodeReadRequest {

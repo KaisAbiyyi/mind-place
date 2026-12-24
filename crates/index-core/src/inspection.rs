@@ -6,6 +6,7 @@ use crate::{
     Result, RetrievalRequest, RetrievalResponse,
 };
 use mind_place_archive::ArchiveStore;
+use mind_place_state::SourceScope;
 use serde::Serialize;
 use std::time::Instant;
 
@@ -132,7 +133,8 @@ impl IndexStore {
     ) -> Result<ContextInspection> {
         check()?;
         let started = Instant::now();
-        let result = self.build_context_generic_with_check(archive, request, None, &mut check)?;
+        let result =
+            self.build_context_generic_with_check(archive, request, SourceScope::All, &mut check)?;
         check()?;
         let generation = self.inspect_generation()?;
         check()?;

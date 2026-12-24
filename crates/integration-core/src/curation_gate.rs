@@ -7,7 +7,7 @@ use mind_place_index::{CurrentRevisionRef, IndexError, SourceVisibility, Verifie
 use mind_place_state::{
     AssertionSource, AttrValue, CnfRecord, CuratedEdgeRel, CuratedKey, CuratedNodeKind,
     CuratedNodeStatus, CurationProfile, EvidenceSpan, GenerationStatus, NewCurationGeneration,
-    PublishedGenerationReceipt, PublishedTopicSnapshot, StateError, StateStore,
+    PublishedGenerationReceipt, PublishedTopicSnapshot, SourceScope, StateError, StateStore,
     TopicCoverageCounts, TopicCoverageSummary, MAX_CNF_RECORD_BYTES, MAX_EVIDENCE_SPANS_PER_RECORD,
     MAX_NODE_ALIASES, MAX_NODE_ATTRS, MAX_NODE_BODY_BYTES, MAX_NODE_SUMMARY_CHARS,
     MAX_NODE_TITLE_CHARS, MAX_RECORDS_PER_APPEND, MAX_SHARDS_PER_GENERATION,
@@ -314,7 +314,12 @@ fn compute_all_visible_digest(client_id: &str) -> String {
 fn read_scope_digest(read: &ReadScope) -> String {
     match read {
         ReadScope::AllVisible { client_id } => compute_all_visible_digest(client_id),
-        ReadScope::Sources(sources) => compute_scope_digest(sources),
+        ReadScope::Sources(sources) => {
+            compute_scope_digest(&sources.iter().cloned().collect::<Vec<_>>())
+        }
+        // Never issued a plan (refused above); a digest of its own, so it can
+        // match no plan of another scope.
+        ReadScope::AllExceptPrivate { .. } => "all-except-private".to_owned(),
     }
 }
 
@@ -409,13 +414,14 @@ pub fn build_curation_plan(
     visible: &mut (impl SourceVisibility + ?Sized),
     scope: Option<&[String]>,
 ) -> Result<CurationPlan> {
+    let scope: Option<BTreeSet<String>> = scope.map(|ids| ids.iter().cloned().collect());
     build_curation_plan_for(
         core,
         state,
         request,
         authorize_read,
         visible,
-        BatchScope::internal(scope),
+        BatchScope::internal(scope.as_ref()),
     )
 }
 
@@ -427,7 +433,14 @@ pub(crate) fn build_curation_plan_for(
     visible: &mut (impl SourceVisibility + ?Sized),
     batch_scope: BatchScope<'_>,
 ) -> Result<CurationPlan> {
-    let scope = batch_scope.allow_list();
+    // A web app never plans curation, even if a transport let one ask.
+    if matches!(
+        batch_scope,
+        BatchScope::Client(ReadScope::AllExceptPrivate { .. })
+    ) {
+        return Err(IntegrationError::AccessDenied);
+    }
+    let scope = batch_scope.source_scope();
     if request.topic.trim().is_empty()
         || request.max_msgs_per_shard == 0
         || request.max_msgs_per_shard > MAX_ALLOWED_MSGS_PER_SHARD
@@ -556,7 +569,9 @@ pub(crate) fn plan_from_coverage(
     let run_id = format!("run:v1:{}", &plan_sha256[..24]);
     let scope_digest = match batch_scope {
         BatchScope::Owner => None,
-        BatchScope::Allow(sources) => Some(compute_scope_digest(sources)),
+        BatchScope::Allow(sources) => Some(compute_scope_digest(
+            &sources.iter().cloned().collect::<Vec<_>>(),
+        )),
         BatchScope::Client(read) => Some(read_scope_digest(read)),
     };
     // A client held to per-source grants (the hosted tunnel) can never submit,
@@ -1039,6 +1054,11 @@ pub fn ingest_curation_submissions(
 
     authenticate_plan(state, &request.plan)?;
 
+    let caller_allow_set: Option<BTreeSet<String>> = request
+        .caller_scope
+        .as_ref()
+        .map(|ids| ids.iter().cloned().collect());
+
     // Bind scoped callers strictly to plans issued for their exact grant set.
     let caller_allow: Option<BTreeSet<&str>> = if let Some(granted) = request.caller_scope.as_ref()
     {
@@ -1131,8 +1151,12 @@ pub fn ingest_curation_submissions(
         }
     }
 
-    let final_cov =
-        state.topic_coverage_scoped(&snapshot.topic.id, request.caller_scope.as_deref())?;
+    let final_cov = state.topic_coverage_scoped(
+        &snapshot.topic.id,
+        caller_allow_set
+            .as_ref()
+            .map_or(SourceScope::All, SourceScope::Only),
+    )?;
     let coverage = TopicCoverageCounts {
         total_sources: final_cov.total_sources,
         covered_sources: final_cov.covered_sources,
@@ -2482,6 +2506,13 @@ pub fn stage_curation_run_submission(
     input: &RunSubmission<'_>,
     live_check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<RunSubmissionReceipt> {
+    // Staging is for local principals and per-chat grants; the web scope never
+    // writes.
+    let granted = match input.scope {
+        ReadScope::AllVisible { .. } => None,
+        ReadScope::Sources(sources) => Some(sources),
+        ReadScope::AllExceptPrivate { .. } => return Err(IntegrationError::AccessDenied),
+    };
     let _privacy = core.disclosure_fence()?;
     let lease = core.security.require_unlocked()?;
     let plan = input.plan;
@@ -2498,7 +2529,7 @@ pub fn stage_curation_run_submission(
     {
         return Err(IntegrationError::InvalidArguments);
     }
-    let granted = input.scope.allow_list();
+    let coverage_scope = input.scope.source_scope();
     let caller_allow: Option<BTreeSet<&str>> =
         granted.map(|items| items.iter().map(String::as_str).collect());
 
@@ -2582,9 +2613,9 @@ pub fn stage_curation_run_submission(
     let run = state.load_curation_run(input.client_id, &plan.run_id)?;
     let final_cov = match run.and_then(|r| r.package_generation_id) {
         Some(pkg_gen_id) => {
-            state.topic_coverage_for_package(input.client_id, &pkg_gen_id, granted)?
+            state.topic_coverage_for_package(input.client_id, &pkg_gen_id, coverage_scope)?
         }
-        None => state.topic_coverage_scoped(&snapshot.topic.id, granted)?,
+        None => state.topic_coverage_scoped(&snapshot.topic.id, coverage_scope)?,
     };
     Ok(RunSubmissionReceipt {
         receipt: CurationIngestReceipt {

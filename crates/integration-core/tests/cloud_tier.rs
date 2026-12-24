@@ -8,14 +8,17 @@
 use mind_place_archive::{ArchiveStore, Capture, Message};
 use mind_place_index::{conversation_source_id, IndexStore};
 use mind_place_integration::{
-    build_curation_plan, extract_char_span, ingest_curation_submissions,
+    build_curation_plan,
+    curation_gate::{stage_curation_run_submission, RunSubmission},
+    extract_char_span, ingest_curation_submissions,
     mcp::{self, Tier},
     oauth::{
         pkce_s256, AuthorizeRequest, ClientClass, ClientMode, ConsentOutcome, GatewayHost, Limits,
         ManualClock, OAuthCore, RegisteredClient, TokenRequest,
     },
     register_issued_plan, secret_shield, sha256_span_digest, write_tool_catalog, ClientAuthority,
-    CurationIngestRequest, CurationPlanRequest, CurationSubmission, IntegrationCore, IssuedClient,
+    CurationIngestRequest, CurationPlanRequest, CurationSubmission, IntegrationCore,
+    IntegrationError, IssuedClient, ReadScope,
 };
 use mind_place_security::SecurityGate;
 use mind_place_state::{
@@ -249,9 +252,11 @@ fn cloud_client_for(
             ClientMode::Confidential,
         )
         .unwrap();
-    ClientAuthority::new(state, security)
-        .grant_read_sources(&registered.record.id, sources)
-        .unwrap();
+    if !sources.is_empty() {
+        ClientAuthority::new(state, security)
+            .grant_read_sources(&registered.record.id, sources)
+            .unwrap();
+    }
     let handle = oauth
         .authorize(
             state,
@@ -1364,5 +1369,661 @@ fn a_local_read_all_key_leaves_the_cloud_tier_default_deny_per_chat() {
         let unknown = fetch(&format!("src:v1:{}", "0".repeat(64)));
         assert_eq!(denied.status, 400, "{:?}", denied.body);
         assert_eq!((denied.status, denied.body), (unknown.status, unknown.body));
+    }
+}
+
+// MP-R1-WP09.9 (MP-ADR-018 Amendment 2): a web app reads every chat after the
+// owner's confirmation, except the one private list shared by all web apps.
+
+/// The structured content of one successful cloud tool call.
+fn content(h: &Harness, cloud: &CloudClient, name: &str, arguments: Value) -> Value {
+    let reply = h.cloud(
+        &cloud.access,
+        true,
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+    );
+    assert_eq!(reply.status, 200, "{name}: {:?}", reply.body);
+    reply.body.unwrap()["result"]["structuredContent"].clone()
+}
+
+/// Status and body of one cloud tool call, for "exactly like unknown" checks.
+fn raw_call(h: &Harness, cloud: &CloudClient, name: &str, arguments: Value) -> (u16, Value) {
+    let reply = h.cloud(
+        &cloud.access,
+        true,
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+    );
+    (reply.status, reply.body.unwrap_or(Value::Null))
+}
+
+fn hit_sources(found: &Value) -> BTreeSet<String> {
+    found["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["source_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+impl Harness {
+    fn new_web_app(&self) -> CloudClient {
+        cloud_client_for(&self.oauth, &self.state, &self.security, &[])
+    }
+
+    fn confirm(&self, cloud: &CloudClient, private: &[&String]) {
+        let private: Vec<String> = private.iter().map(|s| (*s).clone()).collect();
+        self.owner()
+            .confirm_web_sharing(&cloud.registered.record.id, &private, &[])
+            .unwrap();
+    }
+
+    fn save_chat(&self, conversation: &str, text: &str) -> String {
+        self.archive
+            .save(Capture {
+                schema_version: 1,
+                provider: "chatgpt".into(),
+                conversation_id: conversation.into(),
+                source_url: format!("https://chatgpt.com/c/{conversation}"),
+                title: "Saved later".into(),
+                conversation_created_at: None,
+                conversation_updated_at: None,
+                captured_at: "2026-12-05T10:10:00Z".into(),
+                capture_method: "manual-dom".into(),
+                completeness: "partial".into(),
+                warnings: vec![],
+                messages: vec![Message {
+                    id: format!("msg-{conversation}-0"),
+                    role: "user".into(),
+                    text: text.into(),
+                    format: "plain".into(),
+                    authored_at: None,
+                    model: None,
+                    attachments: vec![],
+                }],
+            })
+            .unwrap();
+        self.index.sync(&self.archive, &self.state).unwrap();
+        conversation_source_id("chatgpt", conversation).unwrap()
+    }
+
+    /// A second generation: one note that cites both chats, and a link between
+    /// two notes of the first chat whose evidence is in the second.
+    fn publish_mixed(&self, hidden: &str) {
+        let _lease = self.security.require_unlocked().unwrap();
+        let core = self.core();
+        let plan = build_curation_plan(
+            &core,
+            &self.state,
+            &CurationPlanRequest {
+                topic: "alpha".into(),
+                source_ids: None,
+                include_covered: true,
+                profile: Some(CurationProfile::Detailed),
+                max_msgs_per_shard: 1,
+                max_chars_per_shard: 32_000,
+                max_shards: 64,
+                proposal: None,
+            },
+            &mut || Ok(()),
+            &mut |_: &str| Ok(true),
+            None,
+        )
+        .unwrap();
+        let mixed = serde_json::to_string(&CnfRecord::Upsert {
+            key: "alpha/entity/mixed".into(),
+            kind: CuratedNodeKind::Entity,
+            title: "Mixed note".into(),
+            summary: "Cites two chats".into(),
+            body: Some("Cites two chats".into()),
+            attrs: BTreeMap::new(),
+            aliases: vec![],
+            evidence: vec![
+                span(&self.source, MSG, "refresh rotation"),
+                span(hidden, HIDDEN_MSG, "vault layout"),
+            ],
+            confidence: Some(0.9),
+            base_rev: 0,
+        })
+        .unwrap();
+        let link = serde_json::to_string(&CnfRecord::Link {
+            from: "alpha/entity/staging".into(),
+            rel: CuratedEdgeRel::RelatedTo,
+            to: "alpha/entity/gateway".into(),
+            evidence: vec![span(hidden, HIDDEN_MSG, "private vault")],
+            confidence: Some(0.8),
+        })
+        .unwrap();
+        let outcome = ingest_curation_submissions(
+            &core,
+            &self.state,
+            &CurationIngestRequest {
+                plan,
+                generation_id: "gen:v1:wp099-mixed".into(),
+                asserted_by: AssertionSource::Model,
+                model_id: Some("synthetic-model".into()),
+                base_generation_id: Some("gen:v1:wp09-cloud".into()),
+                publish: true,
+                caller_scope: None,
+                submissions: vec![CurationSubmission {
+                    shard_id: "reconcile".into(),
+                    lines: vec![mixed, link],
+                }],
+            },
+        )
+        .unwrap();
+        assert!(outcome.rejected_items.is_empty(), "{outcome:?}");
+        assert!(outcome.published_receipt.is_some(), "{outcome:?}");
+    }
+}
+
+#[test]
+fn web_app_reads_nothing_before_confirmation_and_every_chat_after_it() {
+    let h = Harness::new();
+    let hidden = h.seed_curated();
+    let cloud = h.new_web_app();
+    let search = json!({"queries": ["conversation", "rate limiting"]});
+    let topics = json!({});
+    let node = json!({"topic":"alpha","key":"alpha/entity/vault-layout"});
+
+    let found = content(&h, &cloud, "memory_search", search.clone());
+    assert!(found["hits"].as_array().unwrap().is_empty(), "{found}");
+    let listed = content(&h, &cloud, "curated_topics", topics.clone());
+    assert!(listed["topics"].as_array().unwrap().is_empty(), "{listed}");
+    assert_eq!(raw_call(&h, &cloud, "curated_node", node.clone()).0, 400);
+
+    h.confirm(&cloud, &[]);
+    let found = content(&h, &cloud, "memory_search", search);
+    assert_eq!(
+        hit_sources(&found),
+        BTreeSet::from([h.source.clone(), hidden.clone()])
+    );
+    let listed = content(&h, &cloud, "curated_topics", topics);
+    assert_eq!(listed["topics"][0]["active_nodes"], 3);
+    let view = content(&h, &cloud, "curated_node", node);
+    assert_eq!(view["nodes"][0]["source_ids"], json!([hidden]));
+}
+
+#[test]
+fn a_private_chat_looks_exactly_like_an_unknown_one() {
+    let h = Harness::new();
+    let hidden = h.seed_curated();
+    let cloud = h.new_web_app();
+    h.confirm(&cloud, &[&hidden]);
+    let unknown = format!("src:v1:{}", "0".repeat(64));
+
+    // Search: a word only the private chat holds answers like a word no chat
+    // holds; a shared word neither counts nor pages the private chat.
+    let only_private = raw_call(
+        &h,
+        &cloud,
+        "memory_search",
+        json!({"queries":["ungranted"]}),
+    );
+    let nowhere = raw_call(&h, &cloud, "memory_search", json!({"queries":["zyzzyva"]}));
+    assert_eq!(only_private, nowhere);
+    // A shared word answers as in an archive that never held the private
+    // chat: the whole reply is the same. It carries no score numbers, which
+    // would follow bm25 statistics of the whole index, private chats included.
+    let never = Harness::new();
+    let never_cloud = never.new_web_app();
+    never.confirm(&never_cloud, &[]);
+    let search = |harness: &Harness, app: &CloudClient, limit: u32| {
+        let found = content(
+            harness,
+            app,
+            "memory_search",
+            json!({"queries":["conversation", "rate limiting"], "limit": limit}),
+        );
+        let hits = found["hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "{found}");
+        for hit in hits {
+            assert_eq!(hit["source_id"], h.source.as_str(), "{hit}");
+            assert!(hit.get("score").is_none(), "{hit}");
+            assert!(hit.get("score_contributions").is_none(), "{hit}");
+        }
+        found
+    };
+    for limit in [1, 10] {
+        assert_eq!(
+            search(&h, &cloud, limit),
+            search(&never, &never_cloud, limit),
+            "limit {limit}"
+        );
+    }
+    let shared = search(&h, &cloud, 1);
+    // The owner's own apps on this computer keep the numbers.
+    let curator = h.local_curator();
+    let local = h.call(
+        Tier::Local,
+        curator.credential(),
+        true,
+        "tools/call",
+        json!({"name":"memory_search","arguments":{"queries":["rate limiting"]}}),
+    );
+    let local = local.body.unwrap();
+    let hit = &local["result"]["structuredContent"]["hits"][0];
+    assert!(hit["score"].is_number(), "{local}");
+    assert!(hit["score_contributions"].is_array(), "{local}");
+    let filtered = |source: &str| {
+        raw_call(
+            &h,
+            &cloud,
+            "memory_search",
+            json!({"queries":["vault layout"], "filters":{"source_ids":[source]}}),
+        )
+    };
+    assert_eq!(filtered(&hidden), filtered(&unknown));
+
+    // Fetch: same status and body as an unknown id.
+    let hit = shared["hits"][0].clone();
+    let fetch = |source: &str| {
+        raw_call(
+            &h,
+            &cloud,
+            "memory_fetch",
+            json!({"source_id": source, "archive_id": hit["archive_id"],
+                "snapshot_id": hit["snapshot_id"], "granularity": "message",
+                "message_id": hit["message_id"]}),
+        )
+    };
+    assert_eq!(fetch(&hidden).0, 400);
+    assert_eq!(fetch(&hidden), fetch(&unknown));
+
+    // Curated: the private note is gone from counts, lists and reads.
+    let listed = content(&h, &cloud, "curated_topics", json!({}));
+    assert_eq!(listed["topics"][0]["active_nodes"], 2);
+    let index = content(&h, &cloud, "topic_index", json!({"topic":"alpha"}));
+    assert_eq!(index["coverage"]["total_sources"], 1, "{index}");
+    assert_eq!(index["total_nodes"], 2, "{index}");
+    assert!(!index.to_string().contains(&hidden));
+    let node = |key: &str| {
+        raw_call(
+            &h,
+            &cloud,
+            "curated_node",
+            json!({"topic":"alpha","key":key}),
+        )
+    };
+    assert_eq!(
+        node("alpha/entity/vault-layout"),
+        node("alpha/entity/nothing-here")
+    );
+}
+
+#[test]
+fn notes_and_links_citing_any_private_chat_stay_hidden() {
+    let h = Harness::new();
+    let hidden = h.seed_curated();
+    h.publish_mixed(&hidden);
+    let cloud = h.new_web_app();
+    h.confirm(&cloud, &[]);
+    let key = |key: &str| json!({"topic":"alpha","key":key});
+    content(&h, &cloud, "curated_node", key("alpha/entity/mixed"));
+    let edges = content(&h, &cloud, "curated_edges", json!({"topic":"alpha"}));
+    assert_eq!(edges["total_edges"], 2, "{edges}");
+
+    h.owner()
+        .set_private_sources(std::slice::from_ref(&hidden), &[])
+        .unwrap();
+    assert_eq!(
+        raw_call(&h, &cloud, "curated_node", key("alpha/entity/mixed")),
+        raw_call(&h, &cloud, "curated_node", key("alpha/entity/nothing-here"))
+    );
+    let edges = content(&h, &cloud, "curated_edges", json!({"topic":"alpha"}));
+    assert_eq!(edges["total_edges"], 1, "{edges}");
+    assert_eq!(edges["edges"][0]["rel"], "depends_on");
+    let index = content(&h, &cloud, "topic_index", json!({"topic":"alpha"}));
+    assert!(!index.to_string().contains(&hidden));
+    assert!(!index.to_string().contains("Mixed note"));
+    let node = content(&h, &cloud, "curated_node", key("alpha/entity/staging"));
+    assert!(!node.to_string().contains("related_to"), "{node}");
+}
+
+#[test]
+fn marking_a_chat_private_between_two_pages_fails_the_next_page() {
+    let h = Harness::new();
+    let cloud = h.new_web_app();
+    h.confirm(&cloud, &[]);
+    let hit = content(
+        &h,
+        &cloud,
+        "memory_search",
+        json!({"queries":["rate limiting"]}),
+    )["hits"][0]
+        .clone();
+    let page = |cursor: &Value| {
+        let mut arguments = json!({
+            "source_id": hit["source_id"], "archive_id": hit["archive_id"],
+            "snapshot_id": hit["snapshot_id"], "granularity": "message",
+            "message_id": hit["message_id"],
+            "budget": {"max_bytes": 16, "max_latency_ms": 30000}
+        });
+        if !cursor.is_null() {
+            arguments["cursor"] = cursor.clone();
+        }
+        raw_call(&h, &cloud, "memory_fetch", arguments)
+    };
+    let first = page(&Value::Null);
+    assert_eq!(first.0, 200, "{:?}", first.1);
+    let cursor = first.1["result"]["structuredContent"]["next_cursor"].clone();
+    assert!(!cursor.is_null());
+    assert_eq!(page(&cursor).0, 200);
+    h.owner()
+        .set_private_sources(std::slice::from_ref(&h.source), &[])
+        .unwrap();
+    let after = page(&cursor);
+    assert_eq!(after.0, 400, "{:?}", after.1);
+    assert!(!after.1.to_string().contains("segments"));
+}
+
+#[test]
+fn a_later_chat_is_readable_and_a_second_web_app_never_sees_a_private_one() {
+    let h = Harness::new();
+    let first = h.new_web_app();
+    h.confirm(&first, &[&h.source]);
+    let later = h.save_chat(
+        "55555555-5555-4555-8555-555555555555",
+        "Saved after the confirmation: harbour notes.",
+    );
+    let found = content(&h, &first, "memory_search", json!({"queries":["harbour"]}));
+    assert_eq!(hit_sources(&found), BTreeSet::from([later.clone()]));
+
+    let second = h.new_web_app();
+    h.confirm(&second, &[]);
+    let queries = json!({"queries":["harbour", "rate limiting"]});
+    for app in [&first, &second] {
+        let found = content(&h, app, "memory_search", queries.clone());
+        assert_eq!(hit_sources(&found), BTreeSet::from([later.clone()]));
+    }
+}
+
+#[test]
+fn a_web_app_that_has_not_confirmed_keeps_its_per_chat_list_less_private_chats() {
+    let h = Harness::new();
+    let hidden = h.seed_curated();
+    let existing = h.cloud_client(false);
+    let confirmed = h.new_web_app();
+    h.confirm(&confirmed, &[]);
+    let queries = json!({"queries":["conversation", "rate limiting"]});
+    // Another app's confirmation opens nothing for this one.
+    let found = content(&h, &existing, "memory_search", queries.clone());
+    assert_eq!(hit_sources(&found), BTreeSet::from([h.source.clone()]));
+    h.owner()
+        .set_private_sources(std::slice::from_ref(&h.source), &[])
+        .unwrap();
+    let found = content(&h, &existing, "memory_search", queries.clone());
+    assert!(found["hits"].as_array().unwrap().is_empty(), "{found}");
+    let found = content(&h, &confirmed, "memory_search", queries);
+    assert_eq!(hit_sources(&found), BTreeSet::from([hidden]));
+}
+
+#[test]
+fn lock_and_revoke_still_act_on_the_next_call_for_a_confirmed_web_app() {
+    let h = Harness::new();
+    let cloud = h.new_web_app();
+    h.confirm(&cloud, &[]);
+    let queries = json!({"queries":["rate limiting"]});
+    let other = h.new_web_app();
+    h.confirm(&other, &[]);
+    h.owner().revoke(&cloud.registered.record.id).unwrap();
+    let (status, body) = raw_call(&h, &cloud, "memory_search", queries.clone());
+    assert!(status == 401 || status == 403, "{status} {body}");
+    assert!(!body.to_string().contains(&h.source));
+    content(&h, &other, "memory_search", queries.clone());
+    h.security.lock();
+    let (status, body) = raw_call(&h, &other, "memory_search", queries);
+    assert!(status == 401 || status == 403, "{status} {body}");
+    assert!(!body.to_string().contains(&h.source));
+}
+
+#[test]
+fn the_hosted_tunnel_given_the_same_rows_reads_only_its_granted_chats() {
+    let h = Harness::new();
+    let hidden = h.seed_curated();
+    let tunnel = h.owner().issue_ephemeral_hosted_tunnel().unwrap();
+    h.owner()
+        .grant_read_sources(&tunnel.client.id, std::slice::from_ref(&h.source))
+        .unwrap();
+    // The sharing step belongs to web registrations only.
+    assert!(h
+        .owner()
+        .confirm_web_sharing(&tunnel.client.id, &[], &[])
+        .is_err());
+    let cloud = h.new_web_app();
+    h.confirm(&cloud, &[&h.source]);
+    let reply = h.call(
+        Tier::Local,
+        tunnel.credential(),
+        true,
+        "tools/call",
+        json!({"name":"memory_search","arguments":{"queries":["conversation", "rate limiting"]}}),
+    );
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+    let found = reply.body.unwrap()["result"]["structuredContent"].clone();
+    assert_eq!(hit_sources(&found), BTreeSet::from([h.source.clone()]));
+    assert!(!found.to_string().contains(&hidden));
+}
+
+#[test]
+fn a_confirmed_web_app_can_never_write_or_stage() {
+    let h = Harness::new();
+    let cloud = h.cloud_client(true);
+    h.confirm(&cloud, &[]);
+    let id = cloud.registered.record.id.clone();
+    for name in write_names() {
+        let (status, body) = raw_call(&h, &cloud, &name, json!({}));
+        assert!(status >= 400, "{name}: {status} {body}");
+    }
+    // Its access token is nothing on the local tier, where writes live.
+    for name in write_names() {
+        let reply = h.call(
+            Tier::Local,
+            &cloud.access,
+            true,
+            "tools/call",
+            json!({"name": name, "arguments": {}}),
+        );
+        assert!(reply.status >= 400, "{name}: {:?}", reply.body);
+    }
+    // The staging gate refuses the web scope itself, whoever calls it.
+    let core = h.core();
+    let plan = build_curation_plan(
+        &core,
+        &h.state,
+        &CurationPlanRequest {
+            topic: "alpha".into(),
+            source_ids: None,
+            include_covered: true,
+            profile: Some(CurationProfile::Detailed),
+            max_msgs_per_shard: 1,
+            max_chars_per_shard: 32_000,
+            max_shards: 64,
+            proposal: None,
+        },
+        &mut || Ok(()),
+        &mut |_: &str| Ok(true),
+        None,
+    )
+    .unwrap();
+    let refused = stage_curation_run_submission(
+        &core,
+        &h.state,
+        &RunSubmission {
+            plan: &plan,
+            shard_id: "reconcile",
+            lines: &[],
+            client_id: &id,
+            policy_revision: h.state.client_policy_revision(&id).unwrap().unwrap(),
+            scope: &ReadScope::AllExceptPrivate {
+                private: BTreeSet::new(),
+            },
+            model_id: "synthetic-model",
+        },
+        &mut || Ok(()),
+    );
+    assert!(matches!(refused, Err(IntegrationError::AccessDenied)));
+    for name in raw_read_names() {
+        let (status, body) = raw_call(&h, &cloud, &name, json!({"topic":"alpha"}));
+        assert!(status >= 400, "{name}: {status} {body}");
+    }
+    assert!(h.state.client_curation_topics(&id).unwrap() == vec![TOPIC.to_owned()]);
+}
+
+/// Forgotten chats stay unreadable under the default-open scope, and look
+/// unknown: the app never had to be granted them.
+#[cfg(feature = "vault-mcp")]
+#[test]
+fn a_forgotten_chat_is_unreadable_and_unknown_to_a_confirmed_web_app() {
+    use mind_place_index::vault_archive::VaultCaptureStore;
+    use mind_place_security::vault::CryptoVault;
+    use sha2::Digest;
+
+    const GONE: &str = "123e4567-e89b-12d3-a456-426614174021";
+    let temp = tempfile::tempdir().unwrap();
+    let security = SecurityGate::open(temp.path().join("security.json")).unwrap();
+    security
+        .initialize(b"synthetic-cloud-vault-secret")
+        .unwrap();
+    let lease = security.require_unlocked().unwrap();
+    let (vault, _recovery, manifest) = CryptoVault::provision(&security, lease).unwrap();
+    let root = temp.path().join("vault");
+    manifest.persist_new(&root).unwrap();
+    let archive = VaultCaptureStore::open(&root, vault, &security, lease).unwrap();
+    let capture: Capture = serde_json::from_value(json!({
+        "schema_version": 1, "provider": "chatgpt", "conversation_id": GONE,
+        "source_url": format!("https://chatgpt.com/c/{GONE}"), "title": "Forgotten plan",
+        "captured_at": "2026-12-05T10:00:00Z", "capture_method": "manual-dom",
+        "completeness": "partial", "warnings": [],
+        "messages": [{"id": "m-1", "role": "user", "text": "violet harbour plan",
+            "format": "plain", "attachments": []}]
+    }))
+    .unwrap();
+    archive.save(capture).unwrap();
+    let state = archive.open_state_store().unwrap();
+    let index = archive.open_index_store().unwrap();
+    index
+        .sync_vault_with_check(&archive, &state, || Ok(()))
+        .unwrap();
+    let oauth = OAuthCore::new(
+        GatewayHost::parse("machine.example-tailnet.ts.net").unwrap(),
+        Arc::new(ManualClock::default()),
+        Limits::default(),
+    );
+    let cloud = cloud_client_for(&oauth, &state, &security, &[]);
+    ClientAuthority::new(&state, &security)
+        .confirm_web_sharing(&cloud.registered.record.id, &[], &[])
+        .unwrap();
+    let core = IntegrationCore::new_vault(&archive, &index, &security);
+    let auth = oauth.authenticator(&security);
+    let call = |name: &str, arguments: Value| {
+        let reply = mcp::dispatch(
+            &core,
+            &state,
+            Tier::Cloud(&auth),
+            &cloud.access,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name": name, "arguments": arguments,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": mcp::MODERN,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }}),
+            mcp::MODERN,
+            Some("tools/call"),
+            Some(name),
+        );
+        (reply.status, reply.body.unwrap_or(Value::Null))
+    };
+    let found = call("memory_search", json!({"queries": ["violet"]}));
+    let hit = found.1["result"]["structuredContent"]["hits"][0].clone();
+    let source = hit["source_id"].as_str().unwrap().to_owned();
+    let fetch = |source: &str| {
+        call(
+            "memory_fetch",
+            json!({"source_id": source, "archive_id": hit["archive_id"],
+                "snapshot_id": hit["snapshot_id"], "granularity": "message",
+                "message_id": hit["message_id"], "budget": {"max_latency_ms": 30000}}),
+        )
+    };
+    assert_eq!(fetch(&source).0, 200);
+    let admin = ClientAuthority::new(&state, &security)
+        .issue("Owner", &[ClientCapability::Admin])
+        .unwrap();
+    let admin_hash = format!("{:x}", sha2::Sha256::digest(admin.credential().as_bytes()));
+    state
+        .redact_source(&admin_hash, &source, "Owner redaction")
+        .unwrap();
+    // Index deliberately not rebuilt.
+    let after = call("memory_search", json!({"queries": ["violet"]}));
+    assert_eq!(after.0, 200, "{:?}", after.1);
+    assert!(!after.1.to_string().contains(&source), "{:?}", after.1);
+    let gone = fetch(&source);
+    assert_eq!(gone.0, 400, "{:?}", gone.1);
+    assert_eq!(gone, fetch(&format!("src:v1:{}", "0".repeat(64))));
+}
+
+/// Search timing with a growing private list (run by hand with `--ignored
+/// --nocapture`; synthetic chats, no assertion on time).
+#[test]
+#[ignore = "timing, run by hand"]
+fn private_list_search_timing() {
+    let h = Harness::new();
+    let ids: Vec<String> = (0..5_100)
+        .map(|n| {
+            let conversation = format!("{n:08}-0000-4000-8000-000000000000");
+            h.archive
+                .save(Capture {
+                    schema_version: 1,
+                    provider: "chatgpt".into(),
+                    conversation_id: conversation.clone(),
+                    source_url: format!("https://chatgpt.com/c/{conversation}"),
+                    title: "Synthetic".into(),
+                    conversation_created_at: None,
+                    conversation_updated_at: None,
+                    captured_at: "2026-12-05T10:10:00Z".into(),
+                    capture_method: "manual-dom".into(),
+                    completeness: "partial".into(),
+                    warnings: vec![],
+                    messages: vec![Message {
+                        id: format!("msg-{n}"),
+                        role: "user".into(),
+                        text: format!("coffee grinder setting number {n}"),
+                        format: "plain".into(),
+                        authored_at: None,
+                        model: None,
+                        attachments: vec![],
+                    }],
+                })
+                .unwrap();
+            conversation_source_id("chatgpt", &conversation).unwrap()
+        })
+        .collect();
+    h.index.sync(&h.archive, &h.state).unwrap();
+    let cloud = h.new_web_app();
+    h.confirm(&cloud, &[]);
+    let mut marked = 0;
+    for private in [0, 100, 5_000] {
+        h.owner()
+            .set_private_sources(&ids[marked..private], &[])
+            .unwrap();
+        marked = private;
+        let mut times: Vec<_> = (0..7)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let found = content(
+                    &h,
+                    &cloud,
+                    "memory_search",
+                    json!({"queries": ["coffee grinder"]}),
+                );
+                let taken = start.elapsed();
+                assert!(!found["hits"].as_array().unwrap().is_empty(), "{found}");
+                taken
+            })
+            .collect();
+        times.sort();
+        println!("private={private} median={:?} max={:?}", times[3], times[6]);
     }
 }

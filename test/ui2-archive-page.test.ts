@@ -1147,3 +1147,50 @@ test("remote pictures become a reference card that names the address's own domai
   assert.equal(r.calls.filter((c) => c.command === "get_asset").length, 0);
   r.page.destroy();
 });
+
+test("Info: the web-apps switch reads and saves the chat's private mark, and says so when it cannot", async () => {
+  const { s, conv } = oneChat({ completeness: "complete" });
+  let value = false;
+  let fail = false;
+  const r = rig({
+    summaries: [s],
+    conversations: { [s.id]: conv },
+    extra: {
+      get_chat_private: () => value,
+      set_chat_private: (args) => {
+        if (fail) throw new Error("MP_X");
+        value = Boolean(args.private);
+      },
+    },
+  });
+  await openFirst(r);
+  r.button("Info")!.click();
+  const toggle = () => r.page.element.querySelector<HTMLButtonElement>("[data-ui2-web-private]")!;
+  assert.equal(toggle().getAttribute("aria-label"), "Don't share with AI apps on the web");
+  assert.equal(toggle().getAttribute("aria-checked"), "false");
+  assert.match(r.page.element.textContent ?? "", /AI apps on this computer can still read it\./);
+  assert.match(r.page.element.textContent ?? "", /A ChatGPT connection is separate: if you chose this chat for it in Connections, it can still read it\./);
+  toggle().click();
+  await r.settle();
+  assert.equal(toggle().getAttribute("aria-checked"), "true");
+  assert.deepEqual(r.calls.find((c) => c.command === "set_chat_private")!.args, {
+    provider: s.provider, conversationId: s.conversation_id, private: true,
+  });
+  assert.equal(r.page.element.querySelector<HTMLElement>(".ui2-chats-aside")!.hidden, false, "saving keeps Info open");
+  fail = true;
+  toggle().click();
+  await r.settle();
+  assert.equal(toggle().getAttribute("aria-checked"), "true", "a failed save keeps the saved state");
+  assert.match(r.page.element.textContent ?? "", /Nothing was changed\./);
+  r.page.destroy();
+});
+
+test("Info shows no web-apps switch for a chat no app can read", async () => {
+  const { s, conv } = oneChat();
+  const r = rig({ summaries: [s], conversations: { [s.id]: conv }, extra: { get_chat_private: () => null } });
+  await openFirst(r);
+  r.button("Info")!.click();
+  await r.settle();
+  assert.equal(r.page.element.querySelector("[data-ui2-web-private]"), null);
+  r.page.destroy();
+});

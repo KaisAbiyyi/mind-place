@@ -559,7 +559,7 @@ impl IntegrationCore<'_> {
                         .map_err(curation_gate::map_coverage_error)?
                         .ok_or(IntegrationError::InvalidArguments)?;
                     let mut cov = state
-                        .topic_coverage_scoped(&topic.id, None)
+                        .topic_coverage_scoped(&topic.id, mind_place_state::SourceScope::All)
                         .map_err(curation_gate::map_coverage_error)?;
                     let existing: HashSet<String> =
                         cov.members.iter().map(|m| m.source_id.clone()).collect();

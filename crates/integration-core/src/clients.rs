@@ -5,9 +5,10 @@ use crate::{
     ToolBatchResponse,
 };
 use mind_place_security::SecurityGate;
-use mind_place_state::{ClientCapability, ClientRecord, StateStore};
+use mind_place_state::{ClientCapability, ClientReadScope, ClientRecord, SourceScope, StateStore};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
 pub const CREDENTIAL_PREFIX: &str = "mpc_v1_";
@@ -15,7 +16,7 @@ pub const HOSTED_TUNNEL_CLIENT_NAME: &str = "Mind Place hosted tunnel (ephemeral
 /// MP-R1-WP08: reserved state-id prefix of a registered cloud-tier client
 /// (see `oauth::registry`). The local tier refuses these ids, the cloud tier
 /// requires them, and `ClientAuthority::issue` can never produce one.
-pub const CLOUD_CLIENT_ID_PREFIX: &str = "client:v1:cloud:";
+pub const CLOUD_CLIENT_ID_PREFIX: &str = mind_place_state::WEB_CLIENT_ID_PREFIX;
 
 pub fn is_cloud_client_id(id: &str) -> bool {
     id.starts_with(CLOUD_CLIENT_ID_PREFIX)
@@ -53,26 +54,64 @@ pub(crate) fn is_eligible_local_principal(
         .is_some_and(|client| local_principal_eligible(tier_is_local, &client)))
 }
 
-/// Which sources one credentialed request may read (Amendment A §3). Chosen
-/// here from the tier and the principal; the state layer keeps returning the
-/// per-source grant list and never means "all".
+/// Which sources one credentialed request may read (Amendment A §3, MP-ADR-018
+/// Amendment 2). Chosen here from the tier and the principal; the state layer
+/// keeps returning lists and never means "all".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadScope {
     /// An eligible local principal: every source that is not redacted or
     /// forgotten, including ones saved later. Never materialized as a list.
     AllVisible { client_id: String },
-    /// Everyone else: exactly the owner's per-source grants (sorted), default
-    /// deny.
-    Sources(Vec<String>),
+    /// Everyone else: exactly the owner's per-source grants, default deny.
+    Sources(BTreeSet<String>),
+    /// A web app after the owner confirmed the sharing step: every source that
+    /// is not redacted or forgotten, except the private ones. It is not a local
+    /// principal and never opens staging or writing.
+    AllExceptPrivate { private: BTreeSet<String> },
 }
 
 impl ReadScope {
-    /// The hard source allow-list, or `None` when every visible source is in
-    /// scope. Redaction is enforced separately in both cases.
-    pub fn allow_list(&self) -> Option<&[String]> {
+    /// The hard source scope. Redaction is enforced separately in every case.
+    pub fn source_scope(&self) -> SourceScope<'_> {
         match self {
-            Self::AllVisible { .. } => None,
-            Self::Sources(sources) => Some(sources),
+            Self::AllVisible { .. } => SourceScope::All,
+            Self::Sources(sources) => SourceScope::Only(sources),
+            Self::AllExceptPrivate { private } => SourceScope::Except(private),
+        }
+    }
+
+    /// Whether this one chat is in scope.
+    pub fn permits(&self, source_id: &str) -> bool {
+        self.source_scope().permits(source_id)
+    }
+
+    /// Whether the owner granted this chat to this client one by one. Only such
+    /// a client already knew the chat existed, so only it may be told that the
+    /// chat was forgotten; under a default-open scope a forgotten chat must
+    /// behave like an unknown one.
+    fn granted_one_by_one(&self, source_id: &str) -> bool {
+        match self {
+            Self::Sources(sources) => sources.contains(source_id),
+            Self::AllVisible { .. } | Self::AllExceptPrivate { .. } => false,
+        }
+    }
+
+    /// The scope of a request that is not an eligible local principal's.
+    fn for_others(local_listener: bool, scope: ClientReadScope) -> Self {
+        let mut granted: BTreeSet<String> = scope.sources.into_iter().collect();
+        match scope.web {
+            // The listener decides, not a product name: only a web app on the
+            // gateway listener, after confirmation, reads by default.
+            Some(web) if web.confirmed && !local_listener => Self::AllExceptPrivate {
+                private: web.private,
+            },
+            // A web app that has not confirmed keeps its per-chat list, less
+            // the private chats: those are hidden from every web app.
+            Some(web) => {
+                granted.retain(|source| !web.private.contains(source));
+                Self::Sources(granted)
+            }
+            None => Self::Sources(granted),
         }
     }
 }
@@ -226,6 +265,40 @@ impl<'a> ClientAuthority<'a> {
         self.security.validate_lease(lease)?;
         Ok(sources)
     }
+    /// MP-ADR-018 Amendment 2, owner-only. The one private list shared by
+    /// every web app.
+    pub fn private_sources(&self) -> Result<BTreeSet<String>> {
+        let lease = self.security.require_unlocked()?;
+        let sources = self.state.private_sources()?;
+        self.security.validate_lease(lease)?;
+        Ok(sources)
+    }
+    /// How many private chats still exist (forgotten ones are not counted).
+    pub fn private_source_count(&self) -> Result<usize> {
+        let lease = self.security.require_unlocked()?;
+        let count = self.state.visible_private_source_count()?;
+        self.security.validate_lease(lease)?;
+        Ok(count)
+    }
+    pub fn set_private_sources(&self, add: &[String], remove: &[String]) -> Result<usize> {
+        let lease = self.security.require_unlocked()?;
+        let changed = self.state.set_private_sources(add, remove)?;
+        self.security.validate_lease(lease)?;
+        Ok(changed)
+    }
+    /// The owner finished the sharing step for one web app.
+    pub fn confirm_web_sharing(&self, id: &str, add: &[String], remove: &[String]) -> Result<()> {
+        let lease = self.security.require_unlocked()?;
+        self.state.confirm_web_sharing(id, add, remove)?;
+        self.security.validate_lease(lease)?;
+        Ok(())
+    }
+    pub fn web_sharing_confirmed(&self, id: &str) -> Result<bool> {
+        let lease = self.security.require_unlocked()?;
+        let confirmed = self.state.web_sharing_confirmed(id)?;
+        self.security.validate_lease(lease)?;
+        Ok(confirmed)
+    }
     /// Retired by Amendment A (decision Y): curated staging needs no per-topic
     /// grant, so this fails closed with no side effect. Existing
     /// `curate_topic:` rows are inert; they can still be listed and revoked.
@@ -313,10 +386,10 @@ fn reject_redacted_sources(state: &StateStore, value: &Value) -> Result<()> {
 }
 
 /// MP-7MCP-02 defense in depth: no result may name a source outside the
-/// client's read grants, even if an upstream filter were bypassed.
-fn reject_out_of_scope_results(scope: &[String], value: &Value) -> Result<()> {
+/// client's scope, even if an upstream filter were bypassed.
+fn reject_out_of_scope_results(read: &ReadScope, value: &Value) -> Result<()> {
     for_each_source_ref(value, |source| {
-        if scope.binary_search(&source.to_owned()).is_err() {
+        if !read.permits(source) {
             return Err(IntegrationError::AccessDenied);
         }
         Ok(())
@@ -409,10 +482,11 @@ impl IntegrationCore<'_> {
         let _privacy = self.disclosure_fence()?;
         self.security.require_unlocked()?;
         let hash = hash.to_owned();
-        // One consistent snapshot of the credential, its policy revision and
-        // its read grants. Outside the eligible local principals a credential
-        // with no grants reads nothing (default deny) but is otherwise a
-        // normal, authenticated client.
+        // One consistent snapshot of the credential, its policy revision, its
+        // read grants and, for a web app, its sharing step and the private
+        // list. A credential with no grants and no confirmed sharing step reads
+        // nothing (default deny) but is otherwise a normal, authenticated
+        // client.
         let scope = match state.authorize_client_read_scope(&hash)? {
             Some(scope) => scope,
             None => {
@@ -430,26 +504,19 @@ impl IntegrationCore<'_> {
                 client_id: client.clone(),
             }
         } else {
-            let mut granted = scope.sources;
-            granted.sort();
-            granted.dedup();
-            ReadScope::Sources(granted)
+            ReadScope::for_others(local_listener, scope)
         };
         state.audit_client_read(Some(&client), "read_attempt")?;
         // Check direct source filters before accessing any raw/index bytes.
-        // Only ids the client is GRANTED are tested for redaction: an ungranted
-        // id must behave exactly like an unknown one (empty result or
+        // Only ids the client was GRANTED one by one are tested for redaction:
+        // any other id must behave exactly like an unknown one (empty result or
         // InvalidQuery), so a forgotten source it never had access to is not
-        // distinguishable from a source that was merely never granted. Under
-        // `AllVisible` every id would count as granted, so nothing is tested
-        // here: a forgotten source must behave like an unknown one.
+        // distinguishable from a source that was merely never granted. Under a
+        // read-all or all-except-private scope nothing is tested here: a
+        // forgotten or private source must behave like an unknown one.
         for call in &batch.calls {
             for_each_source_ref(&call.arguments, |source| {
-                if read
-                    .allow_list()
-                    .is_some_and(|granted| granted.binary_search(&source.to_owned()).is_ok())
-                    && state.source_is_redacted(source)?
-                {
+                if read.granted_one_by_one(source) && state.source_is_redacted(source)? {
                     return Err(IntegrationError::AccessDenied);
                 }
                 Ok(())
@@ -499,9 +566,7 @@ impl IntegrationCore<'_> {
         let result = result.and_then(|response| {
             for item in &response.results {
                 reject_redacted_sources(state, &item.result)?;
-                if let Some(granted) = read.allow_list() {
-                    reject_out_of_scope_results(granted, &item.result)?;
-                }
+                reject_out_of_scope_results(&read, &item.result)?;
             }
             authorize()?;
             Ok(response)
@@ -521,6 +586,51 @@ impl IntegrationCore<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_confirmed_web_app_on_the_gateway_reads_by_default() {
+        use mind_place_state::WebSharing;
+        let ids = |list: &[&str]| {
+            list.iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let scope = |web: Option<WebSharing>| ClientReadScope {
+            client_id: "client".into(),
+            policy_revision: 1,
+            sources: vec!["a".into(), "b".into()],
+            web,
+        };
+        let web = |confirmed| {
+            Some(WebSharing {
+                confirmed,
+                private: ids(&["b"]),
+            })
+        };
+        let open = ReadScope::for_others(false, scope(web(true)));
+        assert_eq!(
+            open,
+            ReadScope::AllExceptPrivate {
+                private: ids(&["b"])
+            }
+        );
+        assert!(open.permits("a") && open.permits("never-listed") && !open.permits("b"));
+        for (listener, state) in [(false, web(false)), (true, web(true)), (true, web(false))] {
+            assert_eq!(
+                ReadScope::for_others(listener, scope(state)),
+                ReadScope::Sources(ids(&["a"]))
+            );
+        }
+        // Not a web registration (the hosted tunnel, a local key): exactly its
+        // grants, and no grant means nothing.
+        for listener in [false, true] {
+            assert_eq!(
+                ReadScope::for_others(listener, scope(None)),
+                ReadScope::Sources(ids(&["a", "b"]))
+            );
+        }
+        assert!(!ReadScope::Sources(BTreeSet::new()).permits("a"));
+    }
 
     #[test]
     fn hashed_credentials_are_exactly_the_random_generators_output() {

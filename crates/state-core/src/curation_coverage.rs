@@ -11,7 +11,7 @@ use crate::topics::{
     fetch_topic_any_lifecycle, resolve_topic_by_id_or_slug, AssertionSource, Topic, TopicLifecycle,
     TopicMemberRole,
 };
-use crate::{valid_id, Result, StateError, StateStore};
+use crate::{valid_id, Result, SourceScope, StateError, StateStore};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -162,30 +162,26 @@ impl StateStore {
     pub fn topic_source_members(
         &self,
         topic_id_or_slug: &str,
-        granted_sources: Option<&[String]>,
+        scope: SourceScope<'_>,
     ) -> Result<Vec<TopicSourceMember>> {
-        Ok(self
-            .topic_coverage_scoped(topic_id_or_slug, granted_sources)?
-            .members)
+        Ok(self.topic_coverage_scoped(topic_id_or_slug, scope)?.members)
     }
 
     /// Returns topic-level curation coverage counts and source member states.
     pub fn topic_coverage(&self, topic_id_or_slug: &str) -> Result<TopicCoverageSummary> {
-        self.topic_coverage_scoped(topic_id_or_slug, None)
+        self.topic_coverage_scoped(topic_id_or_slug, SourceScope::All)
     }
 
     /// Scoped variant of [`StateStore::topic_coverage`] enforcing client read grants.
     pub fn topic_coverage_scoped(
         &self,
         topic_id_or_slug: &str,
-        granted_sources: Option<&[String]>,
+        scope: SourceScope<'_>,
     ) -> Result<TopicCoverageSummary> {
         let db = self.read_connection()?;
         let topic =
             resolve_topic_by_id_or_slug(&db, topic_id_or_slug)?.ok_or(StateError::InvalidValue)?;
-        let granted = granted_sources
-            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
-        let (counts, members, _) = inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
+        let (counts, members, _) = inspect_topic_coverage(&db, &topic, scope, None)?;
         Ok(TopicCoverageSummary {
             topic_id: topic.id,
             topic_slug: topic.slug,
@@ -206,16 +202,13 @@ impl StateStore {
         &self,
         client_id: &str,
         generation_id: &str,
-        granted_sources: Option<&[String]>,
+        scope: SourceScope<'_>,
     ) -> Result<TopicCoverageSummary> {
         valid_id(client_id)?;
         valid_id(generation_id)?;
         let db = self.read_connection()?;
         let (topic, _) = load_client_staged_package_topic(&db, client_id, generation_id)?;
-        let granted = granted_sources
-            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
-        let (counts, members, _) =
-            inspect_topic_coverage(&db, &topic, granted.as_ref(), Some(generation_id))?;
+        let (counts, members, _) = inspect_topic_coverage(&db, &topic, scope, Some(generation_id))?;
         Ok(TopicCoverageSummary {
             topic_id: topic.id,
             topic_slug: topic.slug,
@@ -234,7 +227,7 @@ impl StateStore {
     pub fn topic_index(
         &self,
         request: &TopicIndexRequest,
-        granted_sources: Option<&[String]>,
+        scope: SourceScope<'_>,
     ) -> Result<TopicIndexResponse> {
         if request.limit == 0 || request.limit > MAX_TOPIC_INDEX_LIMIT {
             return Err(StateError::InvalidValue);
@@ -242,10 +235,7 @@ impl StateStore {
         let db = self.read_connection()?;
         let topic =
             resolve_topic_by_id_or_slug(&db, &request.topic)?.ok_or(StateError::InvalidValue)?;
-        let granted = granted_sources
-            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
-        let (coverage, _, visible_nodes) =
-            inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
+        let (coverage, _, visible_nodes) = inspect_topic_coverage(&db, &topic, scope, None)?;
 
         let mut filtered: Vec<TopicIndexEntry> = visible_nodes
             .into_iter()
@@ -299,10 +289,11 @@ impl StateStore {
         let db = self.read_connection()?;
         let topic =
             resolve_topic_by_id_or_slug(&db, topic_id_or_slug)?.ok_or(StateError::InvalidValue)?;
-        let active_source_ids = load_active_visible_topic_sources(&db, &topic.id, None)?
-            .into_iter()
-            .map(|(source_id, _, _)| source_id)
-            .collect::<BTreeSet<String>>();
+        let active_source_ids =
+            load_active_visible_topic_sources(&db, &topic.id, SourceScope::All)?
+                .into_iter()
+                .map(|(source_id, _, _)| source_id)
+                .collect::<BTreeSet<String>>();
         build_topic_snapshot(&db, topic, active_source_ids)
     }
 
@@ -325,7 +316,7 @@ impl StateStore {
         let db = self.read_connection()?;
         let (topic, _) = load_client_staged_package_topic(&db, client_id, &pkg_gen_id)?;
         let active_source_ids =
-            load_package_visible_topic_sources(&db, &topic.id, &pkg_gen_id, None)?
+            load_package_visible_topic_sources(&db, &topic.id, &pkg_gen_id, SourceScope::All)?
                 .into_iter()
                 .map(|(source_id, _, _)| source_id)
                 .collect::<BTreeSet<String>>();
@@ -484,7 +475,7 @@ fn build_topic_snapshot(
 fn load_active_visible_topic_sources(
     db: &Connection,
     topic_id: &str,
-    granted: Option<&BTreeSet<&str>>,
+    scope: SourceScope<'_>,
 ) -> Result<Vec<(String, TopicMemberRole, i64)>> {
     let mut stmt = db.prepare(
         "SELECT tm.source_ref, tm.role, tm.valid_from_ms
@@ -505,14 +496,14 @@ fn load_active_visible_topic_sources(
             Ok((source_id, role_raw, valid_from_ms))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    filter_visible_topic_sources(db, rows, granted)
+    filter_visible_topic_sources(db, rows, scope)
 }
 
 fn load_package_visible_topic_sources(
     db: &Connection,
     topic_id: &str,
     generation_id: &str,
-    granted: Option<&BTreeSet<&str>>,
+    scope: SourceScope<'_>,
 ) -> Result<Vec<(String, TopicMemberRole, i64)>> {
     let mut stmt = db.prepare(
         "SELECT tm.source_ref, tm.role, tm.valid_from_ms
@@ -542,20 +533,18 @@ fn load_package_visible_topic_sources(
             deduped.push(row);
         }
     }
-    filter_visible_topic_sources(db, deduped, granted)
+    filter_visible_topic_sources(db, deduped, scope)
 }
 
 fn filter_visible_topic_sources(
     db: &Connection,
     rows: Vec<(String, String, i64)>,
-    granted: Option<&BTreeSet<&str>>,
+    scope: SourceScope<'_>,
 ) -> Result<Vec<(String, TopicMemberRole, i64)>> {
     let mut out = Vec::with_capacity(rows.len());
     for (source_id, role_raw, valid_from_ms) in rows {
-        if let Some(allow) = granted {
-            if !allow.contains(source_id.as_str()) {
-                continue;
-            }
+        if !scope.permits(&source_id) {
+            continue;
         }
         if source_is_redacted(db, &source_id)? {
             continue;
@@ -643,12 +632,12 @@ fn load_topic_node_rows(db: &Connection, topic_id: &str) -> Result<Vec<NodeRow>>
 fn inspect_topic_coverage(
     db: &Connection,
     topic: &Topic,
-    granted: Option<&BTreeSet<&str>>,
+    scope: SourceScope<'_>,
     package_generation_id: Option<&str>,
 ) -> Result<(TopicCoverageCounts, Vec<TopicSourceMember>, Vec<NodeRow>)> {
     let raw_members = match package_generation_id {
-        Some(gen_id) => load_package_visible_topic_sources(db, &topic.id, gen_id, granted)?,
-        None => load_active_visible_topic_sources(db, &topic.id, granted)?,
+        Some(gen_id) => load_package_visible_topic_sources(db, &topic.id, gen_id, scope)?,
+        None => load_active_visible_topic_sources(db, &topic.id, scope)?,
     };
     let node_rows = load_topic_node_rows(db, &topic.id)?;
 
@@ -668,14 +657,9 @@ fn inspect_topic_coverage(
         if node_redacted {
             continue;
         }
-        if let Some(allow) = granted {
-            if !node
-                .all_sources
-                .iter()
-                .all(|src| allow.contains(src.as_str()))
-            {
-                continue;
-            }
+        // A note citing any chat outside the scope stays hidden whole.
+        if !node.all_sources.iter().all(|src| scope.permits(src)) {
+            continue;
         }
         if node.status != CuratedNodeStatus::Retired {
             for src in &node.all_sources {
@@ -717,11 +701,9 @@ fn inspect_topic_coverage(
                 edge_visible = false;
                 break;
             }
-            if let Some(allow) = granted {
-                if !allow.contains(span.src.as_str()) {
-                    edge_visible = false;
-                    break;
-                }
+            if !scope.permits(&span.src) {
+                edge_visible = false;
+                break;
             }
         }
         if !edge_visible {
@@ -911,7 +893,7 @@ fn visible_topic_edges(
     db: &Connection,
     topic_id: &str,
     visible_node_ids: &HashSet<String>,
-    granted: Option<&BTreeSet<&str>>,
+    scope: SourceScope<'_>,
 ) -> Result<Vec<VisibleEdge>> {
     let mut stmt = db.prepare(
         "SELECT id, from_node_id, rel, to_node_id, asserted_by, confidence
@@ -943,9 +925,7 @@ fn visible_topic_edges(
         }
         let mut visible = true;
         for span in &evidence {
-            if source_is_redacted(db, &span.src)?
-                || granted.is_some_and(|allow| !allow.contains(span.src.as_str()))
-            {
+            if source_is_redacted(db, &span.src)? || !scope.permits(&span.src) {
                 visible = false;
                 break;
             }
@@ -974,20 +954,18 @@ impl StateStore {
     pub fn curated_topics(
         &self,
         request: &CuratedTopicsRequest,
-        granted_sources: Option<&[String]>,
+        scope: SourceScope<'_>,
     ) -> Result<CuratedTopicsResponse> {
         if request.limit == 0 || request.limit > MAX_CURATED_TOPICS_LIMIT {
             return Err(StateError::InvalidValue);
         }
         let topics = self.list_topics(None, false, crate::topics::MAX_TOPICS_PAGE)?;
         let page_full = topics.len() == crate::topics::MAX_TOPICS_PAGE;
-        let granted = granted_sources
-            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
         let db = self.read_connection()?;
         let mut out = Vec::new();
         let mut truncated = page_full;
         for topic in topics {
-            let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
+            let (_, _, nodes) = inspect_topic_coverage(&db, &topic, scope, None)?;
             let active_ids: HashSet<String> = nodes
                 .iter()
                 .filter(|node| node.status == CuratedNodeStatus::Active)
@@ -1002,8 +980,7 @@ impl StateStore {
                 break;
             }
             // The same edges `curated_edges` lists: both ends Active.
-            let active_edges =
-                visible_topic_edges(&db, &topic.id, &active_ids, granted.as_ref())?.len();
+            let active_edges = visible_topic_edges(&db, &topic.id, &active_ids, scope)?.len();
             out.push(CuratedTopicEntry {
                 topic_id: topic.id,
                 topic_slug: topic.slug,
@@ -1027,7 +1004,7 @@ impl StateStore {
     pub fn curated_node_read(
         &self,
         request: &CuratedNodeReadRequest,
-        granted_sources: Option<&[String]>,
+        scope: SourceScope<'_>,
     ) -> Result<CuratedNodeReadResponse> {
         if request.key.is_empty() || request.key.len() > 512 {
             return Err(StateError::InvalidValue);
@@ -1035,9 +1012,7 @@ impl StateStore {
         let db = self.read_connection()?;
         let topic =
             resolve_topic_by_id_or_slug(&db, &request.topic)?.ok_or(StateError::InvalidValue)?;
-        let granted = granted_sources
-            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
-        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
+        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, scope, None)?;
         let visible_ids: HashSet<String> = nodes
             .iter()
             .filter(|node| node.status == CuratedNodeStatus::Active)
@@ -1056,7 +1031,7 @@ impl StateStore {
             .ok_or(StateError::InvalidValue)?;
 
         let mut links = Vec::new();
-        for edge in visible_topic_edges(&db, &topic.id, &visible_ids, granted.as_ref())? {
+        for edge in visible_topic_edges(&db, &topic.id, &visible_ids, scope)? {
             let (direction, other) = if edge.from_id == node.id {
                 ("outgoing", &edge.to_id)
             } else if edge.to_id == node.id {
@@ -1122,7 +1097,7 @@ impl StateStore {
     pub fn curated_edges(
         &self,
         request: &CuratedEdgesRequest,
-        granted_sources: Option<&[String]>,
+        scope: SourceScope<'_>,
     ) -> Result<CuratedEdgesResponse> {
         if request.limit == 0 || request.limit > MAX_CURATED_EDGES_LIMIT {
             return Err(StateError::InvalidValue);
@@ -1130,9 +1105,7 @@ impl StateStore {
         let db = self.read_connection()?;
         let topic =
             resolve_topic_by_id_or_slug(&db, &request.topic)?.ok_or(StateError::InvalidValue)?;
-        let granted = granted_sources
-            .map(|items| items.iter().map(String::as_str).collect::<BTreeSet<&str>>());
-        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, granted.as_ref(), None)?;
+        let (_, _, nodes) = inspect_topic_coverage(&db, &topic, scope, None)?;
         let visible_ids: HashSet<String> = nodes
             .iter()
             .filter(|node| node.status == CuratedNodeStatus::Active)
@@ -1143,7 +1116,7 @@ impl StateStore {
             .map(|node| (node.id.as_str(), node.canonical_key.as_str()))
             .collect();
         let mut all: Vec<CuratedEdgeView> =
-            visible_topic_edges(&db, &topic.id, &visible_ids, granted.as_ref())?
+            visible_topic_edges(&db, &topic.id, &visible_ids, scope)?
                 .into_iter()
                 .filter_map(|edge| {
                     Some(CuratedEdgeView {

@@ -9,8 +9,10 @@
 use mind_place_archive::ArchiveStore;
 use mind_place_index::{ContextRequest, FetchRequest, IndexError, IndexStore, RetrievalRequest};
 use mind_place_security::{SecurityError, SecurityGate, UnlockLease};
+use mind_place_state::SourceScope;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 pub mod clients;
@@ -54,29 +56,37 @@ pub(crate) enum BatchScope<'a> {
     /// Trusted internal caller: no allow-list.
     Owner,
     /// Trusted internal caller with a server-derived allow-list.
-    Allow(&'a [String]),
+    Allow(&'a BTreeSet<String>),
     /// A credentialed client, scope chosen by `clients` (Amendment A).
     Client(&'a ReadScope),
 }
 
 impl<'a> BatchScope<'a> {
-    fn internal(scope: Option<&'a [String]>) -> Self {
+    fn internal(scope: Option<&'a BTreeSet<String>>) -> Self {
         scope.map_or(Self::Owner, Self::Allow)
     }
 
-    pub(crate) fn allow_list(self) -> Option<&'a [String]> {
+    pub(crate) fn source_scope(self) -> SourceScope<'a> {
         match self {
-            Self::Owner => None,
-            Self::Allow(sources) => Some(sources),
-            Self::Client(read) => read.allow_list(),
+            Self::Owner => SourceScope::All,
+            Self::Allow(sources) => SourceScope::Only(sources),
+            Self::Client(read) => read.source_scope(),
         }
     }
 
-    /// Under read-all there is no allow-list to hide a forgotten source behind,
-    /// so it has to be made to look unknown explicitly.
+    /// Under a default-open scope there is no allow-list to hide a forgotten
+    /// source behind, so it has to be made to look unknown explicitly.
     fn conceals_hidden_ids(self) -> bool {
-        matches!(self, Self::Client(ReadScope::AllVisible { .. }))
+        match self {
+            Self::Owner | Self::Allow(_) | Self::Client(ReadScope::Sources(_)) => false,
+            Self::Client(ReadScope::AllVisible { .. } | ReadScope::AllExceptPrivate { .. }) => true,
+        }
     }
+}
+
+/// A trusted caller's allow-list as the set a `SourceScope` borrows.
+fn allow_set(scope: Option<&[String]>) -> Option<BTreeSet<String>> {
+    scope.map(|ids| ids.iter().cloned().collect())
 }
 
 /// A canonical source id, the only form redaction authority accepts.
@@ -492,13 +502,14 @@ impl<'a> IntegrationCore<'a> {
         visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
         scope: Option<&[String]>,
     ) -> Result<ToolBatchResponse> {
+        let scope = allow_set(scope);
         self.execute_batch_disclosing(
             Disclosure::Local,
             None,
             batch,
             authorize_read,
             visible,
-            BatchScope::internal(scope),
+            BatchScope::internal(scope.as_ref()),
         )
     }
 
@@ -512,13 +523,14 @@ impl<'a> IntegrationCore<'a> {
         visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
         scope: Option<&[String]>,
     ) -> Result<ToolBatchResponse> {
+        let scope = allow_set(scope);
         self.execute_batch_disclosing(
             Disclosure::Local,
             Some(state),
             batch,
             authorize_read,
             visible,
-            BatchScope::internal(scope),
+            BatchScope::internal(scope.as_ref()),
         )
     }
 
@@ -531,7 +543,7 @@ impl<'a> IntegrationCore<'a> {
         visible: &mut (impl mind_place_index::SourceVisibility + ?Sized),
         batch_scope: BatchScope<'_>,
     ) -> Result<ToolBatchResponse> {
-        let scope = batch_scope.allow_list();
+        let scope = batch_scope.source_scope();
         if batch.calls.is_empty() || batch.calls.len() > MAX_BATCH_CALLS {
             return Err(IntegrationError::InvalidRequest);
         }
@@ -573,6 +585,10 @@ impl<'a> IntegrationCore<'a> {
                         serde_json::to_value(found).map_err(|_| IntegrationError::Serialization)?;
                     if let Some(masked) = shielded {
                         value["secret_shield"] = serde_json::json!({"masked": masked});
+                        // bm25 statistics cover the whole index, private
+                        // chats included, so no score number leaves a remote
+                        // reply (MP-ADR-018 Amendment 2). Hit order stays.
+                        remote_read::strip_scores(&mut value);
                     }
                     value
                 }
@@ -583,11 +599,9 @@ impl<'a> IntegrationCore<'a> {
                         // No whole-revision reads and a smaller byte cap.
                         remote_read::check_cloud_fetch(&request)?;
                     }
-                    if let Some(granted) = scope {
-                        // Indistinguishable from an unknown source id.
-                        if granted.binary_search(&request.source_id).is_err() {
-                            return Err(IntegrationError::Index(IndexError::InvalidQuery));
-                        }
+                    // Indistinguishable from an unknown source id.
+                    if !scope.permits(&request.source_id) {
+                        return Err(IntegrationError::Index(IndexError::InvalidQuery));
                     }
                     // Amendment A §3.3: a forgotten source fails exactly like
                     // an unknown one, before any stale index row is followed.
@@ -635,24 +649,26 @@ impl<'a> IntegrationCore<'a> {
                         .map_err(|_| IntegrationError::InvalidArguments)?;
                     let mut check = || self.check_index(lease, &mut authorize_read);
                     let context = match (self.archive, scope) {
-                        (ArchiveSource::Legacy(archive), None) => self
+                        (ArchiveSource::Legacy(archive), SourceScope::All) => self
                             .index
                             .build_context_with_check(archive, &request, &mut check)?,
-                        (ArchiveSource::Legacy(archive), Some(granted)) => {
-                            self.index.build_context_scoped_with_check(
-                                archive, &request, granted, &mut check,
-                            )?
-                        }
+                        (
+                            ArchiveSource::Legacy(archive),
+                            SourceScope::Only(_) | SourceScope::Except(_),
+                        ) => self.index.build_context_scoped_with_check(
+                            archive, &request, scope, &mut check,
+                        )?,
                         #[cfg(feature = "vault-mcp")]
-                        (ArchiveSource::Vault(archive), None) => self
+                        (ArchiveSource::Vault(archive), SourceScope::All) => self
                             .index
                             .build_context_vault_with_check(archive, &request, &mut check)?,
                         #[cfg(feature = "vault-mcp")]
-                        (ArchiveSource::Vault(archive), Some(granted)) => {
-                            self.index.build_context_vault_scoped_with_check(
-                                archive, &request, granted, &mut check,
-                            )?
-                        }
+                        (
+                            ArchiveSource::Vault(archive),
+                            SourceScope::Only(_) | SourceScope::Except(_),
+                        ) => self.index.build_context_vault_scoped_with_check(
+                            archive, &request, scope, &mut check,
+                        )?,
                     };
                     serde_json::to_value(context).map_err(|_| IntegrationError::Serialization)?
                 }
