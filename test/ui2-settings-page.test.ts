@@ -127,7 +127,7 @@ test("default view: three cards, plain words, nothing technical outside the coll
   await r.settle();
   const titles = [...r.page.element.querySelectorAll(".ui2-settings-card h3")].map((h) => h.textContent);
   assert.deepEqual(titles, ["Preferences", "Privacy & lock", "Storage & maintenance"]);
-  assert.match(r.rowText("Encryption"), /Your archive is encrypted on this computer.*On/);
+  assert.match(r.rowText("Encryption"), /Your archive is encrypted for this Windows account.*On/);
   assert.match(r.rowText("Search"), /Search covers 3 chats\..*Ready/);
   assert.match(r.rowText("Restore from a backup"), /Restore \(coming later\)/);
   assert.equal(r.control("restore")!.disabled, true, "restore is not faked");
@@ -210,8 +210,8 @@ test("Lock and Start recovery use the shell's lock; recovery asks first", async 
   await legacy.settle();
   assert.equal(legacy.control("recovery")!.disabled, true);
   assert.equal(legacy.control("backup")!.disabled, true);
-  assert.match(legacy.rowText("Encryption"), /not yet encrypted.*Off/);
-  assert.match(legacy.rowText("Backup"), /Available after encryption is turned on/);
+  assert.match(legacy.rowText("Encryption"), /is not encrypted.*Off/);
+  assert.match(legacy.rowText("Backup"), /Only for an encrypted archive/);
   legacy.page.destroy();
 });
 
@@ -244,7 +244,7 @@ test("Back up: Choose, Review, then one call into a new folder; the path is neve
 
 test("Back up errors become fixed sentences and never echo native text", async () => {
   for (const [error, sentence] of [
-    [new Error("MP_VAULT_ENCRYPTED_OWNER_ONLY"), /Backup needs encryption to be turned on\./],
+    [new Error("MP_VAULT_ENCRYPTED_OWNER_ONLY"), /Backup needs an encrypted archive\./],
     [new Error(`MP_INDEX_UNSAFE_PATH:${PARENT}\\Mind Place backup exists`), /Could not save the backup there\./],
     [new Error("MP_VAULT_BACKUP_ABSOLUTE_DESTINATION_REQUIRED"), /Type the full folder path/],
   ] as const) {

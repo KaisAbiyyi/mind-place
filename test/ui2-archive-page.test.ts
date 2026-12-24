@@ -897,7 +897,7 @@ test("Export: Markdown only; a saved file shows where, an in-memory result offer
   const aside2 = [...inMemory.page.element.querySelectorAll<HTMLElement>(".ui2-chats-aside")].find((a) => !a.hidden)!;
   [...aside2.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Markdown")!.click();
   await inMemory.settle();
-  assert.match(aside2.textContent ?? "", /Ready\. Nothing was saved to disk yet\./);
+  assert.match(aside2.textContent ?? "", /Ready\. Nothing was saved to disk yet\. Pictures are left out, and the text says where\./);
   const saveAs = [...aside2.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Save as...")!;
   saveAs.click();
   await inMemory.settle();

@@ -700,3 +700,29 @@ fn backup_verification_fails_when_a_live_capture_asset_is_missing_or_corrupted()
         );
     }
 }
+
+/// MP-R1-WP09.8 U3: a chat with a picture exports its text, and says where the
+/// picture was left out. The picture itself stays in the vault.
+#[test]
+fn a_chat_with_a_picture_exports_text_that_says_the_picture_was_left_out() {
+    let png = format!("data:image/png;base64,{PNG_1X1}");
+    let (_home, gate, lease, vault, _recovery, _manifest, root) =
+        fresh_vault(b"synthetic-wp09-8-export-secret");
+    let store = VaultCaptureStore::open(&root, vault, &gate, lease).unwrap();
+    let saved = store
+        .save(parity_capture("claude", "2026-12-15T03:00:00Z", Some(&png)))
+        .unwrap();
+    let text = store.export_markdown(&saved.id, None).unwrap().markdown;
+    assert!(text.contains("synthetic claude parityneedle question"));
+    assert!(text.contains("Synthetic **answer**"));
+    assert!(text.contains("Attachment: diagram.png"));
+    assert!(text.contains("picture left out of this file"));
+    // No link to a file that is not there, and no picture data.
+    assert!(!text.contains("assets/") && !text.contains("base64"));
+    let kept = store.read(&saved.id, None).unwrap();
+    let name = kept.capture.messages[0].attachments[0]
+        .asset_path
+        .clone()
+        .unwrap();
+    assert!(store.asset(&saved.id, &name).is_ok());
+}

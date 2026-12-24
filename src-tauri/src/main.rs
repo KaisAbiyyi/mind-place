@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_log;
 #[cfg(windows)]
 mod browser_registration;
 mod cloud_gateway;
@@ -12,6 +13,7 @@ mod import_commands;
 mod mcp_commands;
 mod native_capture_ipc;
 mod sign_in_notice;
+mod startup;
 mod state_migration_commands;
 mod vault_commands;
 
@@ -1028,10 +1030,7 @@ fn post_capture_index_sync(
             })
         });
         if let Err(error) = synced {
-            eprintln!(
-                "mind-place: post-capture index sync deferred ({})",
-                error.code()
-            );
+            app_log::record("MP_SEARCH_UPDATE_FAILED", error.code());
         }
     })
 }
@@ -1772,98 +1771,171 @@ fn require_nested_data_dir(root: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Everything the app needs from the data folder before it opens a window.
+struct Profile {
+    root: PathBuf,
+    vault_root: PathBuf,
+    legacy_path: PathBuf,
+    state_path: PathBuf,
+    index_path: PathBuf,
+    store: Option<ArchiveStore>,
+    security: SecurityGate,
+}
+
+fn open_profile(root: PathBuf) -> Result<Profile, startup::StartFailure> {
+    let data_dir = root.parent().unwrap_or(&root).to_owned();
+    let fail = |code| startup::StartFailure::new(code, Some(&data_dir));
+    let mut state_path = data_dir.join("state.sqlite3");
+    let mut index_path = data_dir.join("index.sqlite3");
+    let security =
+        SecurityGate::open(data_dir.join("security-v1.json")).map_err(|e| fail(e.code()))?;
+    let vault_root = data_dir.join("encrypted-vault-v1");
+    // New installations must not create legacy plaintext archive
+    // directories before an independently verified encrypted vault is
+    // provisioned. Existing users remain in their legacy profile
+    // pending an explicitly consented migration.
+    let legacy_exists = root.exists() || state_path.exists() || index_path.exists();
+    let vault_exists = data_dir.join("vault-v1.json").exists()
+        || mind_place_security::vault_first_run::FirstRunJournal::has_vault_evidence(&vault_root)
+            .map_err(|e| fail(e.code()))?;
+    let store = if legacy_exists && !vault_exists {
+        Some(ArchiveStore::open(&root).map_err(|_| fail("MP_START_ARCHIVE"))?)
+    } else {
+        None
+    };
+    if store.is_none() {
+        state_path = vault_root.join("state.sqlite3");
+        index_path = vault_root.join("index.sqlite3");
+    }
+    Ok(Profile {
+        legacy_path: data_dir.join("sessions"),
+        root,
+        vault_root,
+        state_path,
+        index_path,
+        store,
+        security,
+    })
+}
+
+/// Unminimize, show and focus the one window there is.
+fn bring_to_front(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn open_window(app: &mut tauri::App, profile: Profile) -> Result<(), Box<dyn std::error::Error>> {
+    let Profile {
+        root,
+        vault_root,
+        legacy_path,
+        state_path,
+        index_path,
+        store,
+        security,
+    } = profile;
+    let host_path = std::env::current_exe()?
+        .parent()
+        .unwrap()
+        .join(if cfg!(windows) {
+            "mind-place-capture-host.exe"
+        } else {
+            "mind-place-capture-host"
+        });
+    let extension_path = if cfg!(debug_assertions) {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../extension")
+    } else {
+        app.path().resource_dir()?.join("extension")
+    };
+    let window_events = app.handle().clone();
+    native_capture_ipc::on_archive_updated(move |notice| {
+        // A missed event only means the list is reloaded by hand.
+        let _ = window_events.emit(native_capture_ipc::ARCHIVE_UPDATED_EVENT, notice);
+    });
+    app.manage(AppState {
+        store,
+        archive_root: root,
+        vault_root,
+        pending_vault: Arc::new(Mutex::new(None)),
+        vault: Arc::new(Mutex::new(None)),
+        native_capture: Arc::new(Mutex::new(None)),
+        security,
+        owner_unlock_gate: Arc::new(Mutex::new(())),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        state_path,
+        index_path,
+        archive_index_write_gate: Arc::new(Mutex::new(())),
+        authority_ready: Arc::new(AtomicBool::new(false)),
+        document_authority_gate: Arc::new(Mutex::new(())),
+        document_refresh: Arc::new(DocumentRefreshRegistry::default()),
+        mcp: Arc::new(Mutex::new(None)),
+        hosted: Arc::new(Mutex::new(None)),
+        gateway: Arc::new(Mutex::new(None)),
+        gateway_oauth: Arc::new(Mutex::new(None)),
+        gateway_sessions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        running_import: Arc::new(Mutex::new(None)),
+        picking_dialog: import_commands::PickingDialog::default(),
+        forget_intents: forget_commands::ForgetIntents::default(),
+        extension_path,
+        host_path,
+        legacy_path,
+    });
+    tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+        // A saved chat may hold any link. No window opens inside the app.
+        .on_new_window(|url, _features| {
+            startup::open_outside(&url);
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .on_navigation(|url| {
+            (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+                || matches!(
+                    url.origin().ascii_serialization().as_str(),
+                    "http://tauri.localhost" | "https://tauri.localhost"
+                )
+                || (cfg!(debug_assertions)
+                    && url.origin().ascii_serialization() == "http://127.0.0.1:1420")
+        })
+        .build()?;
+    Ok(())
+}
+
 fn main() {
     if let Some(code) = hosted_tunnel::maybe_run_supervisor_from_args() {
         std::process::exit(code);
     }
-    configure_plugins(tauri::Builder::default())
-        .setup(|app| {
-            let root = mind_place_archive::data_root()?;
-            require_nested_data_dir(&root)?;
-            let data_dir = root.parent().unwrap_or(&root);
-            hosted_tunnel::sweep_orphaned_helpers_at_startup(data_dir);
-            let security_path = data_dir.join("security-v1.json");
-            let mut state_path = root.parent().unwrap_or(&root).join("state.sqlite3");
-            let mut index_path = root.parent().unwrap_or(&root).join("index.sqlite3");
-            let security = SecurityGate::open(security_path)?;
-            let vault_root = root.parent().unwrap_or(&root).join("encrypted-vault-v1");
-            let legacy_path = root.parent().unwrap_or(&root).join("sessions");
-            // New installations must not create legacy plaintext archive
-            // directories before an independently verified encrypted vault is
-            // provisioned. Existing users remain in their legacy profile
-            // pending an explicitly consented migration.
-            let parent = root.parent().unwrap_or(&root);
-            let legacy_exists = root.exists() || state_path.exists() || index_path.exists();
-            let vault_exists = parent.join("vault-v1.json").exists()
-                || mind_place_security::vault_first_run::FirstRunJournal::has_vault_evidence(
-                    &vault_root,
-                )?;
-            let store = if legacy_exists && !vault_exists {
-                Some(ArchiveStore::open(&root)?)
-            } else {
-                None
-            };
-            if store.is_none() {
-                state_path = vault_root.join("state.sqlite3");
-                index_path = vault_root.join("index.sqlite3");
+    let root = mind_place_archive::data_root()
+        .unwrap_or_else(|_| startup::StartFailure::new("MP_START_DATA_FOLDER", None).exit());
+    if require_nested_data_dir(&root).is_err() {
+        startup::StartFailure::new("MP_START_DATA_FOLDER", Some(&root)).exit();
+    }
+    let data_dir = root.parent().unwrap_or(&root).to_owned();
+    app_log::set_folder(&data_dir);
+    // Before anything else touches the data folder: a second start must not
+    // sweep the helpers of the app that is already open.
+    let mut instance = match startup::claim(&data_dir, 10_000) {
+        Some(startup::Claim::AlreadyOpen) => return,
+        Some(startup::Claim::First(instance)) => Some(instance),
+        None => None,
+    };
+    hosted_tunnel::sweep_orphaned_helpers_at_startup(&data_dir);
+    let profile = open_profile(root).unwrap_or_else(|failure| failure.exit());
+    let window_failure =
+        move || -> ! { startup::StartFailure::new("MP_START_WINDOW", Some(&data_dir)).exit() };
+    let setup_failure = window_failure.clone();
+    let built = configure_plugins(tauri::Builder::default())
+        .setup(move |app| {
+            if open_window(app, profile).is_err() {
+                setup_failure();
             }
-            let host_path = std::env::current_exe()?
-                .parent()
-                .unwrap()
-                .join(if cfg!(windows) {
-                    "mind-place-capture-host.exe"
-                } else {
-                    "mind-place-capture-host"
-                });
-            let extension_path = if cfg!(debug_assertions) {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../extension")
-            } else {
-                app.path().resource_dir()?.join("extension")
-            };
-            let window_events = app.handle().clone();
-            native_capture_ipc::on_archive_updated(move |notice| {
-                // A missed event only means the list is reloaded by hand.
-                let _ = window_events.emit(native_capture_ipc::ARCHIVE_UPDATED_EVENT, notice);
-            });
-            app.manage(AppState {
-                store,
-                archive_root: root,
-                vault_root,
-                pending_vault: Arc::new(Mutex::new(None)),
-                vault: Arc::new(Mutex::new(None)),
-                native_capture: Arc::new(Mutex::new(None)),
-                security,
-                owner_unlock_gate: Arc::new(Mutex::new(())),
-                shutdown_requested: Arc::new(AtomicBool::new(false)),
-                state_path,
-                index_path,
-                archive_index_write_gate: Arc::new(Mutex::new(())),
-                authority_ready: Arc::new(AtomicBool::new(false)),
-                document_authority_gate: Arc::new(Mutex::new(())),
-                document_refresh: Arc::new(DocumentRefreshRegistry::default()),
-                mcp: Arc::new(Mutex::new(None)),
-                hosted: Arc::new(Mutex::new(None)),
-                gateway: Arc::new(Mutex::new(None)),
-                gateway_oauth: Arc::new(Mutex::new(None)),
-                gateway_sessions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                running_import: Arc::new(Mutex::new(None)),
-                picking_dialog: import_commands::PickingDialog::default(),
-                forget_intents: forget_commands::ForgetIntents::default(),
-                extension_path,
-                host_path,
-                legacy_path,
-            });
-            tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
-                .on_navigation(|url| {
-                    (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
-                        || matches!(
-                            url.origin().ascii_serialization().as_str(),
-                            "http://tauri.localhost" | "https://tauri.localhost"
-                        )
-                        || (cfg!(debug_assertions)
-                            && url.origin().ascii_serialization() == "http://127.0.0.1:1420")
-                })
-                .build()?;
+            if let Some(instance) = instance.as_mut() {
+                let handle = app.handle().clone();
+                instance.on_started_again(move || bring_to_front(&handle));
+            }
+            // Its lock must outlive the window, so it stays until the process ends.
+            std::mem::forget(instance);
             Ok(())
         })
         // CloseRequested is handled while AppState and its native receiver are
@@ -1964,8 +2036,9 @@ fn main() {
             inspect_retrieval_context,
             inspect_retrieval_fetch
         ])
-        .build(tauri::generate_context!())
-        .expect("Mind Place failed to build")
+        .build(tauri::generate_context!());
+    built
+        .unwrap_or_else(|_| window_failure())
         .run(|app, event| {
             // Also cover application-level exits that do not originate from a
             // webview window close. This is idempotent after CloseRequested.

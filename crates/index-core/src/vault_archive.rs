@@ -1480,8 +1480,8 @@ impl VaultCaptureStore {
 
     /// A vault export stays in owner memory. The caller can explicitly copy or
     /// save it using the desktop UI; never silently create a plaintext file.
-    /// Captures referencing media that was not stored in the vault cannot be
-    /// represented by a complete self-contained Markdown export.
+    /// Pictures stay in the vault. The text says at each place that one was
+    /// left out, so an export never looks complete when it is not (U3).
     pub fn export_markdown(
         &self,
         archive_id: &str,
@@ -1491,7 +1491,7 @@ impl VaultCaptureStore {
         let _privacy = VaultWriterFence::privacy_reader(&self.root)
             .map_err(|_| IndexError::InvalidEvidence)?;
         let authority = self.open_state_store()?;
-        let conversation = self.read_under_privacy(archive_id, revision, || {})?;
+        let mut conversation = self.read_under_privacy(archive_id, revision, || {})?;
         let _writer =
             VaultWriterFence::writer(&self.root).map_err(|_| IndexError::InvalidEvidence)?;
         self.require_visible(
@@ -1499,13 +1499,15 @@ impl VaultCaptureStore {
             &conversation.capture.provider,
             &conversation.capture.conversation_id,
         )?;
-        if conversation.capture.messages.iter().any(|message| {
-            message
-                .attachments
-                .iter()
-                .any(|attachment| attachment.asset_path.is_some())
-        }) {
-            return Err(IndexError::InvalidEvidence);
+        for message in &mut conversation.capture.messages {
+            for attachment in &mut message.attachments {
+                if attachment.asset_path.take().is_some() {
+                    attachment.unavailable_reason = Some(
+                        "picture left out of this file; it is still in your Mind Place archive"
+                            .into(),
+                    );
+                }
+            }
         }
         let rendered = markdown(&conversation.capture);
         self.gate
