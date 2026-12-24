@@ -72,6 +72,8 @@ export interface GrantableChat {
   provider: string;
   captured_at: string;
   granted: boolean;
+  /** Set for a web app: the chat is on the private list, so it is not shared. */
+  private?: boolean;
 }
 
 export interface GrantableChats {
@@ -95,5 +97,70 @@ export function listGrantableChats(
     query: options.query ?? null,
     offset: options.offset ?? 0,
     limit: Math.min(options.limit ?? 25, MAX_GRANTABLE_PAGE),
+  });
+}
+
+// MP-ADR-018 Amendment 2: what web apps read. One private list is shared by
+// every web app; an app reads by default only after the owner confirms it.
+
+export interface WebSharingStatus {
+  /** Web apps whose sharing step the owner finished. */
+  confirmed: string[];
+  /** Private chats that still exist. */
+  private: number;
+}
+
+export interface SharingChat {
+  source_id: string;
+  title: string;
+  provider: string;
+  captured_at: string;
+  private: boolean;
+}
+
+export interface SharingChats {
+  total: number;
+  /** How many of `total` are private. */
+  private: number;
+  rows: SharingChat[];
+}
+
+export function getWebSharing(invoke: Invoke, clientIds: readonly string[]): Promise<WebSharingStatus> {
+  return invoke<WebSharingStatus>("get_web_sharing", { clientIds: [...clientIds] });
+}
+
+export function listWebSharingChats(
+  invoke: Invoke,
+  options: { query?: string; offset?: number; limit?: number } = {},
+): Promise<SharingChats> {
+  return invoke<SharingChats>("list_web_sharing_chats", {
+    query: options.query ?? null,
+    offset: options.offset ?? 0,
+    limit: Math.min(options.limit ?? 25, MAX_GRANTABLE_PAGE),
+  });
+}
+
+/** Saves the chosen private-list changes and the app's confirmation together. */
+export function confirmWebSharing(
+  invoke: Invoke,
+  clientId: string,
+  addPrivate: readonly string[],
+  removePrivate: readonly string[],
+): Promise<void> {
+  return invoke<void>("confirm_web_sharing", {
+    clientId,
+    addPrivate: canonicalSourceIds(addPrivate),
+    removePrivate: canonicalSourceIds(removePrivate),
+  });
+}
+
+export function setPrivateChats(
+  invoke: Invoke,
+  addPrivate: readonly string[],
+  removePrivate: readonly string[],
+): Promise<number> {
+  return invoke<number>("set_private_chats", {
+    addPrivate: canonicalSourceIds(addPrivate),
+    removePrivate: canonicalSourceIds(removePrivate),
   });
 }

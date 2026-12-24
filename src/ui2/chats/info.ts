@@ -1,6 +1,6 @@
 import type { Capture, CaptureSnapshot, ConversationSummary } from "../../contracts.js";
 import type { Ui2I18nController } from "../i18n/index.js";
-import { createUi2Button, createUi2Tag, createUi2TechnicalDetails, type Ui2TechnicalEntry } from "../ui-kit/index.js";
+import { createUi2Button, createUi2SettingsRow, createUi2Switch, createUi2Tag, createUi2TechnicalDetails, type Ui2TechnicalEntry } from "../ui-kit/index.js";
 import { messagesLabel, providerName, safeHttpHost } from "./format.js";
 
 /** Saved copies listed before "Show more". */
@@ -13,6 +13,11 @@ export interface InfoState {
   busy: boolean;
   /** Opening a copy failed: say so, change nothing. */
   copyFailed: boolean;
+  /** Whether web apps may not read this chat; null when not known or not readable by any app. */
+  webPrivate: boolean | null;
+  webPrivateBusy: boolean;
+  /** Reading or saving that setting failed. */
+  webPrivateFailed: boolean;
 }
 
 export interface InfoDeps {
@@ -25,6 +30,7 @@ export interface InfoDeps {
   state: InfoState;
   onSelectCopy(snapshotId: string): void;
   onShowMoreCopies(): void;
+  onSetWebPrivate(value: boolean): void;
 }
 
 export interface InfoBody {
@@ -158,6 +164,33 @@ export function buildInfoBody(deps: InfoDeps): InfoBody {
   completeText.textContent = i18n.t(partial ? "arch.info.completePartial" : "arch.info.completeFull");
   complete.section.append(completeText);
   root.append(complete.section);
+
+  // Web apps (MP-ADR-018 Amendment 2)
+  if (state.webPrivate !== null || state.webPrivateFailed) {
+    const sharing = group(doc, i18n.t("arch.info.sharing"));
+    if (state.webPrivate !== null) {
+      const toggle = createUi2Switch(doc, {
+        ariaLabel: i18n.t("arch.info.private"),
+        checked: state.webPrivate,
+        disabled: state.webPrivateBusy,
+        onChange: (checked) => deps.onSetWebPrivate(checked),
+      });
+      toggle.dataset.ui2WebPrivate = "true";
+      sharing.section.append(createUi2SettingsRow(doc, {
+        title: i18n.t("arch.info.private"),
+        description: i18n.t("arch.info.privateHint"),
+        control: toggle,
+      }));
+    }
+    if (state.webPrivateFailed) {
+      const failed = doc.createElement("p");
+      failed.className = "ui2-chats-note ui2-chats-note-warn";
+      failed.setAttribute("role", "alert");
+      failed.textContent = i18n.t("arch.info.privateError");
+      sharing.section.append(failed);
+    }
+    root.append(sharing.section);
+  }
 
   // Technical details (collapsed)
   const entries: Ui2TechnicalEntry[] = [{ label: i18n.t("arch.info.chatId"), value: summary.id }];

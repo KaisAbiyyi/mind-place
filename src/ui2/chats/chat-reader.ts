@@ -52,7 +52,10 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
   let activeSnapshotId: string | null = null;
   let pageIndex = 0;
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
-  const info: InfoState = { copiesShown: COPIES_PAGE, busy: false, copyFailed: false };
+  const info: InfoState = {
+    copiesShown: COPIES_PAGE, busy: false, copyFailed: false,
+    webPrivate: null, webPrivateBusy: false, webPrivateFailed: false,
+  };
 
   let titleEl: HTMLElement | undefined;
   let infoAside: Ui2AsideHandle | undefined;
@@ -98,8 +101,47 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
         info.copiesShown += COPIES_PAGE;
         renderInfo();
       },
+      onSetWebPrivate: (value) => { void setWebPrivate(value); },
     });
     infoAside.body.replaceChildren(infoBody.element);
+  }
+
+  const chatRef = (): { provider: string; conversationId: string } => ({
+    provider: conversation?.summary.provider ?? summary.provider,
+    conversationId: conversation?.summary.conversation_id ?? summary.conversation_id,
+  });
+
+  async function loadWebPrivate(): Promise<void> {
+    try {
+      const value = await invoke<boolean | null>("get_chat_private", chatRef());
+      if (!alive) return;
+      info.webPrivate = typeof value === "boolean" ? value : null;
+      info.webPrivateFailed = false;
+    } catch {
+      if (!alive) return;
+      info.webPrivate = null;
+      info.webPrivateFailed = true;
+    }
+    renderInfo();
+  }
+
+  async function setWebPrivate(value: boolean): Promise<void> {
+    if (info.webPrivateBusy || info.webPrivate === null) return;
+    info.webPrivateBusy = true;
+    info.webPrivateFailed = false;
+    renderInfo();
+    let saved = true;
+    try {
+      await invoke("set_chat_private", { ...chatRef(), private: value });
+    } catch {
+      saved = false;
+    }
+    if (!alive) return;
+    info.webPrivateBusy = false;
+    if (saved) info.webPrivate = value;
+    else info.webPrivateFailed = true;
+    renderInfo();
+    infoAside?.body.querySelector<HTMLElement>("[data-ui2-web-private]")?.focus();
   }
 
   async function copyTranscript(): Promise<void> {
@@ -343,6 +385,7 @@ export function createChatReader(deps: ChatReaderDeps): ChatReaderHandle {
       render();
       deps.onTitle(title());
       titleEl?.focus();
+      void loadWebPrivate();
     } catch {
       if (!alive || version !== loadVersion) return;
       phase = "error";

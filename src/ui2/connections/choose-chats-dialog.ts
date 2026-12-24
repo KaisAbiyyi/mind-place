@@ -1,9 +1,12 @@
 import type { Invoke } from "../../reader.js";
 import {
+  confirmWebSharing,
   grantMcpClientSources,
   listGrantableChats,
+  listWebSharingChats,
   revokeAllMcpClientSources,
   revokeMcpClientSources,
+  setPrivateChats,
   type GrantableChat,
 } from "../../mcp-read-grants.js";
 import type { Ui2I18nController } from "../i18n/index.js";
@@ -43,6 +46,13 @@ export interface ChooseChatsOptions {
    * says so in plain words on both steps (MP-ADR-018 Amendment 1).
    */
   remote?: boolean;
+  /**
+   * Choose chats to keep private instead of allowing chats one by one
+   * (MP-ADR-018 Amendment 2). A switch that is on means shared with web apps.
+   * `setup` is the confirmation step of one web app: nothing is readable until
+   * it is confirmed, so it can be confirmed with every switch left on.
+   */
+  privacy?: { setup: boolean };
 }
 
 const PAGE_SIZE = 25;
@@ -51,9 +61,10 @@ const SEARCH_DELAY_MS = 250;
 export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHandle {
   const { doc, i18n, invoke, client } = options;
   const app = client.displayName;
+  const privacy = options.privacy;
 
   const dialog = createUi2Dialog(doc, {
-    title: i18n.t("grants.title", { app }),
+    title: privacy ? i18n.t("grants.private.title") : i18n.t("grants.title", { app }),
     closeLabel: i18n.t("action.close"),
     onClose: () => dialog.destroy(),
   });
@@ -82,11 +93,13 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
         return i18n.t("grants.provider.generic");
     }
   };
-  const metaFor = (chat: GrantableChat): string =>
-    i18n.t("grants.rowMeta", {
+  const metaFor = (chat: GrantableChat): string => {
+    const details = i18n.t("grants.rowMeta", {
       provider: providerLabel(chat.provider),
       date: i18n.formatDate(chat.captured_at, "medium"),
     });
+    return chat.private ? i18n.t("grants.rowPrivate", { details }) : details;
+  };
 
   const desired = (chat: GrantableChat): boolean => pending.get(chat.source_id) ?? chat.granted;
 
@@ -96,17 +109,20 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
   // ----- Choose step ------------------------------------------------------
   const lead = doc.createElement("p");
   lead.className = "ui2-lead";
-  lead.textContent = i18n.t("grants.lead", { app });
+  lead.textContent = i18n.t(privacy ? "grants.private.lead" : "grants.lead", { app });
+  const scopeNote = doc.createElement("p");
+  scopeNote.className = "ui2-field-hint";
+  scopeNote.textContent = i18n.t("grants.private.scope");
 
   // Remote apps only: the plain-words notice that allowed chats are sent to
   // the AI provider, with best-effort hiding of passwords and keys.
   const remoteNotice = (): HTMLElement[] =>
-    options.remote
+    options.remote || privacy
       ? [
           createUi2Banner(doc, {
             tone: "neutral",
-            title: i18n.t("grants.remoteNoticeTitle", { app }),
-            message: i18n.t("grants.remoteNoticeBody", { app }),
+            title: i18n.t(privacy ? "grants.private.noticeTitle" : "grants.remoteNoticeTitle", { app }),
+            message: i18n.t(privacy ? "grants.private.noticeBody" : "grants.remoteNoticeBody", { app }),
           }),
         ]
       : [];
@@ -174,6 +190,13 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
     onClick: () => renderReview(),
   });
 
+  /** Private chats after the pending changes (privacy mode). */
+  function privateCount(): number {
+    let count = total - allowed;
+    for (const shared of pending.values()) count += shared ? -1 : 1;
+    return count;
+  }
+
   function showChooseError(message: string): void {
     chooseMessage.hidden = false;
     chooseMessage.replaceChildren(
@@ -183,9 +206,15 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
 
   function updateChrome(): void {
     summary.textContent =
-      loadState === "ready" ? i18n.t("grants.summary", { count: allowed, total }) : "";
-    reviewButton.disabled = pending.size === 0;
-    removeAll.element.hidden = !(loadState === "ready" && allowed > 0);
+      loadState !== "ready"
+        ? ""
+        : privacy
+          ? i18n.t("grants.private.summary", { count: privateCount(), total })
+          : i18n.t("grants.summary", { count: allowed, total });
+    // The setup step can be confirmed with everything on, but never before the
+    // owner could see the list.
+    reviewButton.disabled = privacy?.setup ? loadState !== "ready" : pending.size === 0;
+    removeAll.element.hidden = !(!privacy && loadState === "ready" && allowed > 0);
     moreButton.hidden = !(loadState === "ready" && loaded < total);
   }
 
@@ -194,7 +223,7 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
       doc,
       rows.map((chat) => {
         const sw = createUi2Switch(doc, {
-          ariaLabel: i18n.t("grants.rowSwitch", { title: chat.title }),
+          ariaLabel: i18n.t(privacy ? "grants.private.rowSwitch" : "grants.rowSwitch", { title: chat.title }),
           checked: desired(chat),
           onChange: (checked) => {
             if (checked === chat.granted) pending.delete(chat.source_id);
@@ -202,7 +231,9 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
             updateChrome();
           },
         });
-        return createUi2ListRow(doc, { title: chat.title, meta: metaFor(chat), trailing: sw });
+        // In privacy mode the switch itself says whether the chat is shared.
+        const meta = metaFor(privacy ? { ...chat, private: false } : chat);
+        return createUi2ListRow(doc, { title: chat.title, meta, trailing: sw });
       }),
     );
   }
@@ -237,7 +268,7 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
           : createUi2EmptyState(doc, {
               icon: "chat",
               title: i18n.t("grants.emptyTitle"),
-              body: i18n.t("grants.emptyBody"),
+              body: i18n.t(privacy ? "grants.private.emptyBody" : "grants.emptyBody"),
             }),
       );
       return;
@@ -257,11 +288,18 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
     paintList();
     updateChrome();
     try {
-      const page = await listGrantableChats(invoke, client.id, {
-        query,
-        offset: loaded,
-        limit: PAGE_SIZE,
-      });
+      const request = { query, offset: loaded, limit: PAGE_SIZE };
+      let page: { total: number; allowed: number; rows: GrantableChat[] };
+      if (privacy) {
+        const list = await listWebSharingChats(invoke, request);
+        page = {
+          total: list.total,
+          allowed: list.total - list.private,
+          rows: list.rows.map(({ private: hidden, ...chat }) => ({ ...chat, granted: !hidden })),
+        };
+      } else {
+        page = await listGrantableChats(invoke, client.id, request);
+      }
       if (token !== requestToken) return;
       total = page.total;
       allowed = page.allowed;
@@ -282,6 +320,7 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
   function renderChoose(): void {
     body.replaceChildren(
       lead,
+      ...(privacy ? [scopeNote] : []),
       ...remoteNotice(),
       search.element,
       summary,
@@ -312,11 +351,16 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
     head.textContent = i18n.t("grants.reviewTitle");
     const intro = doc.createElement("p");
     intro.className = "ui2-lead";
-    intro.textContent = i18n.t("grants.reviewBody", { app });
+    intro.textContent = i18n.t(privacy ? "grants.private.reviewBody" : "grants.reviewBody", { app });
     const reviewMessage = doc.createElement("div");
     reviewMessage.hidden = true;
     const sections: HTMLElement[] = [head, intro, ...remoteNotice()];
-    const section = (key: "grants.willAllow" | "grants.willRemove", rows: GrantableChat[]) => {
+    type SectionKey =
+      | "grants.willAllow"
+      | "grants.willRemove"
+      | "grants.private.willShare"
+      | "grants.private.willHide";
+    const section = (key: SectionKey, rows: GrantableChat[]) => {
       if (rows.length === 0) return;
       const line = doc.createElement("p");
       line.className = "ui2-field-label";
@@ -329,8 +373,14 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
         ),
       );
     };
-    section("grants.willAllow", adds);
-    section("grants.willRemove", removes);
+    section(privacy ? "grants.private.willShare" : "grants.willAllow", adds);
+    section(privacy ? "grants.private.willHide" : "grants.willRemove", removes);
+    if (privacy && pending.size === 0) {
+      const unchanged = doc.createElement("p");
+      unchanged.className = "ui2-field-hint";
+      unchanged.textContent = i18n.t("grants.private.noChange");
+      sections.push(unchanged);
+    }
     sections.push(reviewMessage);
     body.replaceChildren(...sections);
 
@@ -340,18 +390,22 @@ export function openChooseChatsDialog(options: ChooseChatsOptions): Ui2DialogHan
       onClick: () => renderChoose(),
     });
     const approve = createUi2Button(doc, {
-      label: i18n.t("grants.approve"),
+      label: i18n.t(privacy?.setup ? "grants.private.confirm" : "grants.approve"),
       variant: "primary",
       onClick: () => {
         approve.disabled = true;
         back.disabled = true;
         void (async () => {
           try {
-            if (adds.length > 0) {
-              await grantMcpClientSources(invoke, client.id, adds.map((c) => c.source_id));
-            }
-            if (removes.length > 0) {
-              await revokeMcpClientSources(invoke, client.id, removes.map((c) => c.source_id));
+            const added = adds.map((c) => c.source_id);
+            const removed = removes.map((c) => c.source_id);
+            if (privacy) {
+              // Switched off means "add to the private list".
+              if (privacy.setup) await confirmWebSharing(invoke, client.id, removed, added);
+              else await setPrivateChats(invoke, removed, added);
+            } else {
+              if (added.length > 0) await grantMcpClientSources(invoke, client.id, added);
+              if (removed.length > 0) await revokeMcpClientSources(invoke, client.id, removed);
             }
             pending.clear();
             options.onSaved?.();
