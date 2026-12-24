@@ -78,4 +78,4 @@ Raw capture records preserve source identity, timestamps when exposed by the pro
 
 Windows x64 is the qualified build target. The source layout is portable, but browser registration, packaging, and installed-app behavior on macOS/Linux are not currently qualified.
 
-Desktop version **0.2.5** and extension version **1.3.1** are the current milestone described by this repository baseline.
+Desktop version **1.0.0** (Release 1 candidate, not published) and extension version **1.4.2** are the current milestone described by this repository baseline. The last published desktop release is 0.2.5.

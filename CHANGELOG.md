@@ -20,7 +20,7 @@ Release 1 is accepted only after the owner's Gate L, the 100K qualification and 
 
 ### Changed
 
-- **The password now protects the archive key.** Unlocking needs the password and this Windows account, or the recovery code. New passwords need at least 12 characters; older, shorter ones still unlock.
+- **The password now protects the archive key.** Unlocking needs the password and this Windows account, or the recovery code. New passwords need at least 12 characters; older, shorter ones still unlock. A copy of an older encrypted archive made before the upgrade can still be opened without the password by the same Windows account, so keep such a copy somewhere safe and delete it when you no longer need it. Only an archive created with this version has the full guarantee.
 - Local AI apps you add can read all saved chats. Remove apps you no longer use in Connections.
 - Mind Place is a single window: opening it twice brings the first window forward.
 - Extension version 1.4.2. Load it again from the folder shown in Connections.
@@ -47,7 +47,7 @@ Release 1 is accepted only after the owner's Gate L, the 100K qualification and 
 
 - Target first-party license: MIT, replacing AGPL-3.0-or-later for source revisions distributed after the relicensing rights and third-party review gate passes.
 - Existing AGPL-licensed source/binary distributions remain valid under their original grants; there is no retroactive revocation.
-- Bundled dependencies and the OpenAI tunnel helper remain under their respective upstream license terms; the Windows package must continue including third-party notices.
+- Bundled dependencies remain under their respective upstream license terms; the Windows package must continue including third-party notices. The OpenAI tunnel helper is no longer bundled.
 - See [MIT transition audit](./docs/licensing/MIT-TRANSITION.md) for remaining provenance gates and the effective commit/tag to record after approval. No new MIT release tag has been published by this change.
 
 ### Import into the encrypted vault (MP-R1-WP01 phase 2)
