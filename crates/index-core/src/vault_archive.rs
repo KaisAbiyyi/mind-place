@@ -1799,16 +1799,36 @@ impl VaultCaptureStore {
             }
         }
         if !learned.is_empty() {
-            let mut db = self.connection()?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for (archive_id, snapshot_id, date) in &learned {
-                Self::store_chat_date(&tx, archive_id, snapshot_id, date)?;
+            use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, DiskFull, ReadOnly};
+            match self.store_learned_dates(&learned) {
+                // A derived cache that cannot be written now is learned again
+                // next time. Damage, Lock and every other error still fail.
+                Err(IndexError::Sql(error))
+                    if matches!(
+                        error.sqlite_error_code(),
+                        Some(DatabaseBusy | DatabaseLocked | DiskFull | ReadOnly)
+                    ) =>
+                {
+                    self.gate
+                        .validate_lease(self.lease)
+                        .map_err(|_| IndexError::Revoked)?;
+                }
+                stored => stored?,
             }
-            self.gate
-                .validate_lease(self.lease)
-                .map_err(|_| IndexError::Revoked)?;
-            tx.commit()?;
         }
+        Ok(())
+    }
+
+    fn store_learned_dates(&self, learned: &[(String, String, ChatDate)]) -> Result<()> {
+        let mut db = self.connection()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (archive_id, snapshot_id, date) in learned {
+            Self::store_chat_date(&tx, archive_id, snapshot_id, date)?;
+        }
+        self.gate
+            .validate_lease(self.lease)
+            .map_err(|_| IndexError::Revoked)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3865,6 +3885,42 @@ mod privacy_capture_race_tests {
         assert_eq!(filled[0].conversation_date, first[0].conversation_date);
         assert_eq!(filled[0].date_source, first[0].date_source);
         assert_eq!(stored(), 1);
+    }
+
+    /// The stored date is only a cache: the list is still returned when it
+    /// cannot be written, and still fails for any other error.
+    #[test]
+    fn a_chat_date_that_cannot_be_stored_does_not_fail_the_list() {
+        let (_home, _gate, _lease, _manifest, _recovery, archive, _admin, _secret) = fixture();
+        let mut dated = synthetic_capture("dated");
+        dated.conversation_created_at = Some("2026-10-02T03:04:05Z".into());
+        archive.save(dated).unwrap();
+        let execute = |sql: &str| archive.connection().unwrap().execute_batch(sql).unwrap();
+        let stored = || {
+            archive
+                .connection()
+                .unwrap()
+                .query_row("SELECT count(*) FROM vault_chat_dates", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        execute("DELETE FROM vault_chat_dates");
+
+        // Another writer keeps the catalog busy for longer than the wait.
+        let other = Connection::open(archive.db_path()).unwrap();
+        archive.cipher.unlock(&other).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let listed = archive.list("").unwrap();
+        assert!(listed[0].conversation_date.is_some());
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(stored(), 0);
+
+        execute(
+            "CREATE TRIGGER refuse_dates BEFORE INSERT ON vault_chat_dates
+             BEGIN SELECT RAISE(ABORT, 'synthetic'); END",
+        );
+        assert!(matches!(archive.list(""), Err(IndexError::Sql(_))));
     }
 
     /// Forgotten-source reimport through the owner one-time confirmation:
