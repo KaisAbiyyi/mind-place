@@ -600,6 +600,8 @@ impl NativeCaptureIpc {
                             let provider = capture.provider.clone();
                             let receipt = writer.save(capture).map_err(|_| ())?;
                             security.validate_lease(lease).map_err(|_| ())?;
+                            // A browser save is use: it postpones the idle lock.
+                            security.note_use();
                             new_revision = (!receipt.unchanged).then(|| receipt.id.clone());
                             committed = Some(ArchiveUpdated {
                                 provider,

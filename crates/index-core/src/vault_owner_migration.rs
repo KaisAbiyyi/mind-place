@@ -82,13 +82,15 @@ impl OfflineLegacyRoot {
         &self,
         gate: &SecurityGate,
         lease: UnlockLease,
+        password: &[u8],
     ) -> Result<PreparedOwnerMigration> {
         gate.validate_lease(lease)?;
         let plan = LegacyMigrationPreflight::inspect(&self.root, &self.target())?;
         if plan.authorization_root().exists() {
             return Err(SecurityError::AlreadyConfigured);
         }
-        let (_, recovery, manifest) = CryptoVault::provision(gate, lease)?;
+        let (vault, recovery, manifest) = CryptoVault::provision(gate, lease)?;
+        let manifest = vault.bind_password(&manifest, password)?;
         Ok(PreparedOwnerMigration {
             recovery,
             manifest,

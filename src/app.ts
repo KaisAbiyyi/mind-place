@@ -1,5 +1,6 @@
 import type { ClipboardWriter, Invoke } from "./reader.js";
 import { mountSecurityGate, renderGateLockUnconfirmed, renderGateLocking, type SecurityStatus } from "./security.js";
+import { reportUserActivity } from "./ui2/security/activity.js";
 import type { ArchiveUpdates } from "./ui2/chats/page.js";
 import type { Ui2ShellHandle } from "./ui2/shell/shell.js";
 
@@ -9,6 +10,8 @@ interface ApplicationOptions {
   clipboard?: ClipboardWriter;
   /** Desktop signal that a browser capture was saved. */
   archiveUpdates?: ArchiveUpdates;
+  /** Desktop signal that it locked on its own (sleep, Windows lock, idle). */
+  autoLocks?: (listener: () => void) => () => void;
   /**
    * Upper bound before the derived archive index refresh starts when no page
    * has listed conversations yet. Tests pass a short value.
@@ -28,11 +31,13 @@ export async function mountApplication({
   invoke,
   clipboard,
   archiveUpdates,
+  autoLocks,
   indexRefreshFallbackMs = INDEX_REFRESH_FALLBACK_MS,
 }: ApplicationOptions): Promise<void> {
   let ui2Shell: Ui2ShellHandle | undefined;
   let generation = 0;
   let locking = false;
+  let stopActivity: (() => void) | undefined;
 
   const showGate = async (requireLocked = false) => {
     const expectedGeneration = generation;
@@ -71,6 +76,8 @@ export async function mountApplication({
             }
           };
           const pageClipboard = clipboard ?? root.ownerDocument.defaultView?.navigator.clipboard;
+          const view = root.ownerDocument.defaultView;
+          if (view) stopActivity = reportUserActivity(view, fenced);
           ui2Shell = mountUi2Shell(root, {
             pages: createUi2Pages({
               invoke: pageInvoke,
@@ -93,6 +100,8 @@ export async function mountApplication({
     if (locking) return;
     locking = true;
     generation++;
+    stopActivity?.();
+    stopActivity = undefined;
     ui2Shell?.destroy();
     ui2Shell = undefined;
     renderGateLocking(root);
@@ -108,6 +117,8 @@ export async function mountApplication({
     }
   };
 
+  // The desktop already locked; this shows the locked gate and confirms it.
+  autoLocks?.(() => { void lock(); });
   await showGate();
 }
 

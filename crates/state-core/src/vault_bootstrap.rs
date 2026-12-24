@@ -23,7 +23,14 @@ pub struct PreparedFirstRunVault {
 }
 
 impl PreparedFirstRunVault {
-    pub fn prepare(root: &Path, gate: &SecurityGate, lease: UnlockLease) -> Result<Self> {
+    /// `password` is the owner's password, which the new vault key is wrapped
+    /// under; nothing on disk can open the vault without it or the recovery code.
+    pub fn prepare(
+        root: &Path,
+        gate: &SecurityGate,
+        lease: UnlockLease,
+        password: &[u8],
+    ) -> Result<Self> {
         gate.validate_lease(lease)
             .map_err(|_| StateError::Corrupt)?;
         if !root.is_absolute() || root.exists() {
@@ -52,6 +59,9 @@ impl PreparedFirstRunVault {
         }
         let (vault, recovery, manifest) =
             CryptoVault::provision(gate, lease).map_err(|_| StateError::Corrupt)?;
+        let manifest = vault
+            .bind_password(&manifest, password)
+            .map_err(|_| StateError::Corrupt)?;
         Ok(Self {
             target: root.to_owned(),
             vault,
@@ -133,10 +143,23 @@ impl PreparedFirstRunVault {
 mod tests {
     use super::*;
 
+    /// Made at run time, never written in the source; the same value for the
+    /// whole test run.
+    fn test_password() -> Vec<u8> {
+        static PASSWORD: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        PASSWORD
+            .get_or_init(|| {
+                let mut bytes = [0u8; 24];
+                getrandom::fill(&mut bytes).unwrap();
+                bytes.iter().map(|byte| b'a' + byte % 26).collect()
+            })
+            .clone()
+    }
+
     fn fixture() -> (tempfile::TempDir, SecurityGate, UnlockLease) {
         let home = tempfile::tempdir().unwrap();
         let gate = SecurityGate::open(home.path().join("security.json")).unwrap();
-        gate.initialize(b"synthetic-first-run-password").unwrap();
+        gate.initialize(&test_password()).unwrap();
         let lease = gate.require_unlocked().unwrap();
         (home, gate, lease)
     }
@@ -145,8 +168,9 @@ mod tests {
     fn confirmation_required_before_any_ciphertext_published() {
         let (home, gate, lease) = fixture();
         let vault_root = home.path().join("new-vault");
-        FirstRunJournal::ensure_start(&vault_root, b"synthetic-first-run-password", false).unwrap();
-        let pending = PreparedFirstRunVault::prepare(&vault_root, &gate, lease).unwrap();
+        FirstRunJournal::ensure_start(&vault_root, &test_password(), false).unwrap();
+        let pending =
+            PreparedFirstRunVault::prepare(&vault_root, &gate, lease, &test_password()).unwrap();
         let code = pending.recovery_code();
         assert!(!vault_root.exists());
         assert!(pending
@@ -154,7 +178,8 @@ mod tests {
             .is_err());
         assert!(!vault_root.exists());
 
-        let pending = PreparedFirstRunVault::prepare(&vault_root, &gate, lease).unwrap();
+        let pending =
+            PreparedFirstRunVault::prepare(&vault_root, &gate, lease, &test_password()).unwrap();
         let right_code = pending.recovery_code();
         let state = pending
             .confirm_and_provision(&right_code, &gate, lease)
@@ -184,12 +209,13 @@ mod tests {
     fn interrupted_first_run_requires_original_secret_and_new_confirmation() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("encrypted-vault-v1");
-        let secret = b"synthetic-first-run-password";
+        let secret = &test_password();
         FirstRunJournal::ensure_start(&root, secret, false).unwrap();
         let original = SecurityGate::open(home.path().join("security.json")).unwrap();
         original.initialize(secret).unwrap();
         let lease = original.require_unlocked().unwrap();
-        let abandoned = PreparedFirstRunVault::prepare(&root, &original, lease).unwrap();
+        let abandoned =
+            PreparedFirstRunVault::prepare(&root, &original, lease, &test_password()).unwrap();
         let original_code = abandoned.recovery_code();
         assert!(!root.exists());
         drop(abandoned);
@@ -201,7 +227,8 @@ mod tests {
         let lease = restarted.require_unlocked().unwrap();
         assert!(FirstRunJournal::can_resume(&root, secret).unwrap());
         FirstRunJournal::ensure_start(&root, secret, true).unwrap();
-        let resumed = PreparedFirstRunVault::prepare(&root, &restarted, lease).unwrap();
+        let resumed =
+            PreparedFirstRunVault::prepare(&root, &restarted, lease, &test_password()).unwrap();
         let new_code = resumed.recovery_code();
         assert_ne!(original_code.as_str(), new_code.as_str());
         assert!(resumed
@@ -225,18 +252,20 @@ mod tests {
     fn repeated_abort_and_committing_boundary_never_replaces_keys() {
         let (home, gate, lease) = fixture();
         let root = home.path().join("encrypted-vault-v1");
-        let secret = b"synthetic-first-run-password";
+        let secret = &test_password();
         FirstRunJournal::ensure_start(&root, secret, false).unwrap();
         for _ in 0..3 {
-            let pending = PreparedFirstRunVault::prepare(&root, &gate, lease).unwrap();
+            let pending =
+                PreparedFirstRunVault::prepare(&root, &gate, lease, &test_password()).unwrap();
             drop(pending);
             assert!(FirstRunJournal::can_resume(&root, secret).unwrap());
             FirstRunJournal::ensure_start(&root, secret, true).unwrap();
         }
         FirstRunJournal::mark_committing(&root).unwrap();
         assert!(FirstRunJournal::can_resume(&root, secret).is_err());
-        assert!(PreparedFirstRunVault::prepare(&root, &gate, lease).is_ok());
-        let prepared = PreparedFirstRunVault::prepare(&root, &gate, lease).unwrap();
+        assert!(PreparedFirstRunVault::prepare(&root, &gate, lease, &test_password()).is_ok());
+        let prepared =
+            PreparedFirstRunVault::prepare(&root, &gate, lease, &test_password()).unwrap();
         let code = prepared.recovery_code();
         assert!(prepared
             .confirm_and_provision(code.as_str(), &gate, lease)
@@ -251,10 +280,21 @@ mod tests {
         let (home, gate, lease) = fixture();
         let state = home.path().join("state.sqlite3");
         StateStore::open(&state).unwrap();
-        assert!(PreparedFirstRunVault::prepare(&home.path().join("vault"), &gate, lease).is_err());
+        assert!(PreparedFirstRunVault::prepare(
+            &home.path().join("vault"),
+            &gate,
+            lease,
+            &test_password()
+        )
+        .is_err());
         fs::remove_file(state).unwrap();
-        let pending =
-            PreparedFirstRunVault::prepare(&home.path().join("vault"), &gate, lease).unwrap();
+        let pending = PreparedFirstRunVault::prepare(
+            &home.path().join("vault"),
+            &gate,
+            lease,
+            &test_password(),
+        )
+        .unwrap();
         let code = pending.recovery_code();
         gate.lock();
         assert!(pending.confirm_and_provision(&code, &gate, lease).is_err());

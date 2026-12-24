@@ -22,7 +22,13 @@ const archiveUpdates: ArchiveUpdates = (listener) => {
   return () => { void stop.then((unlisten) => unlisten()); };
 };
 
-mountApplication({ root, invoke: tauriInvoke, archiveUpdates }).catch(() => {
+// Emitted by the desktop after it locks on its own (see auto_lock.rs).
+const autoLocks = (listener: () => void) => {
+  const stop = listen("mind-place://auto-locked", () => listener()).catch(() => () => {});
+  return () => { void stop.then((unlisten) => unlisten()); };
+};
+
+mountApplication({ root, invoke: tauriInvoke, archiveUpdates, autoLocks }).catch(() => {
   // Fail closed: no archive, no unlock form, only a restart instruction.
   renderGateStartupFailure(root);
 });

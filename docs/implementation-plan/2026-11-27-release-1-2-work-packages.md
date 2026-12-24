@@ -49,9 +49,12 @@ grants merge authority.
   2026 decision point for Gemini in MP-7MCP-07). ChatGPT hosted write stays deferred.
 - **Not in R1/R2 scope:** Gemini CLI and Claude Desktop qualification, ChatGPT MCP read
   (MP-7MCP-04). They stay eligible and come after.
-- **Moved after R2, unchanged in scope:** MP-9C2, MP-9C3, MP-9F, MP-10D, MP-SEC-13, MP-SEC-15,
+- **Moved after R2, unchanged in scope:** MP-9C2, MP-9C3, MP-9F, MP-10D, MP-SEC-15,
   MP-11B1, MP-11C, MP-REL-01, MP-CI-QUAL-01, MP-JOB-01, MP-11D, MP-7MCP-04 and the rest of the
   v1.0 list. They keep their Release label and are ordered after the work packages.
+- **Moved back into R1 (owner decision 2026-12-22, O1):** MP-SEC-13, as Unit 2 of the
+  [MP-R1-WP09.8 brief](2026-12-22-mp-r1-wp09-8-pre-release-audit-hardening-brief.md) (Part G).
+  It must be integrated before MP-R1-WP10 freezes.
 - **Not relaxed:** locked-by-default startup, approved-root filesystem boundary, immutable raw
   evidence, sanitized transcripts, grant-scoped, masked, read-only cloud tier, OAuth on any public URL, independent
   review on the security-critical locks in MAIN-PLAN §2, owner-controlled merge.

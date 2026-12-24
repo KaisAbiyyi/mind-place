@@ -100,14 +100,13 @@ mod owner_console {
         let secret = input("Existing Mind Place unlock password (hidden): ", true)?;
         gate.unlock(secret.as_bytes())
             .map_err(|e| e.code().to_owned())?;
-        drop(secret);
         let result = (|| {
             let lease = gate.require_unlocked().map_err(|e| e.code().to_owned())?;
             let offline =
                 OfflineLegacyRoot::acquire(root, &gate, lease).map_err(|e| e.code().to_owned())?;
             if action == "begin" {
                 let prepared = offline
-                    .prepare(&gate, lease)
+                    .prepare(&gate, lease, secret.as_bytes())
                     .map_err(|e| e.code().to_owned())?;
                 let code = prepared.recovery_code();
                 println!(
@@ -127,6 +126,7 @@ mod owner_console {
             }
             Ok::<(), String>(())
         })();
+        drop(secret);
         gate.lock();
         result?;
         println!("Offline action complete. Source retained. Restart Mind Place; it starts locked.");
