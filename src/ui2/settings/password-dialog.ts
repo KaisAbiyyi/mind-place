@@ -23,7 +23,7 @@ const ERRORS: ReadonlyArray<readonly [RegExp, Ui2TranslationKey]> = [
   [/\bMP_SECURITY_INVALID_CREDENTIALS\b/, "set.pw.errCurrent"],
   [/\bMP_SECURITY_RATE_LIMITED\b/, "gate.err.wait"],
   [/\bMP_SECURITY_WEAK_SECRET\b/, "gate.err.weak"],
-  [/\bMP_SECURITY_CHANGE_PENDING\b/, "gate.err.changePending"],
+  [/\bMP_SECURITY_CHANGE_PENDING\b/, "set.pw.pending"],
 ];
 
 /** Change the password. Entries are cleared from the fields before any await. */

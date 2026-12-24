@@ -787,6 +787,7 @@ export const ID_CATALOG: Record<Ui2TranslationKey, string> = {
   "set.pw.saving": "Mengganti…",
   "set.pw.changed": "Kata sandi sudah diganti.",
   "set.pw.errCurrent": "Kata sandi sekarang tidak cocok.",
+  "set.pw.pending": "Kata sandi barumu sudah tersimpan. Kunci Mind Place, lalu buka dengan kata sandi itu untuk menyelesaikannya.",
   "set.pw.failed": "Kata sandi tidak diganti.",
   "set.enc": "Enkripsi",
   "set.encV": "Arsip lama ini tidak dienkripsi, dan Mind Place tidak bisa mengubahnya. Arsip baru yang terenkripsi butuh folder data yang kosong. Arsip lama tidak pernah dihapus.",

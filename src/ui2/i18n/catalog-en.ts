@@ -785,6 +785,7 @@ export const EN_CATALOG = {
   "set.pw.saving": "Changing…",
   "set.pw.changed": "Password changed.",
   "set.pw.errCurrent": "The current password is not right.",
+  "set.pw.pending": "Your new password is saved. Lock Mind Place, then unlock with it to finish.",
   "set.pw.failed": "The password was not changed.",
   "set.enc": "Encryption",
   "set.encV": "This older archive is not encrypted, and Mind Place cannot convert it. A new, encrypted archive needs an empty data folder. The old one is never deleted.",
