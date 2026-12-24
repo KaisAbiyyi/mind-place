@@ -66,6 +66,12 @@ function rig(options: RigOptions = {}) {
         if (value instanceof Error) throw value;
         return undefined as T;
       }
+      case "get_auto_lock_settings":
+        return { lock_with_windows: true } as T;
+      case "set_lock_with_windows":
+        return { lock_with_windows: args.enabled } as T;
+      case "change_password":
+        return undefined as T;
       case "get_local_mcp_status":
         return { running: true } as T;
       case "get_hosted_tunnel_status":
@@ -137,7 +143,7 @@ test("default view: three cards, plain words, nothing technical outside the coll
   await r.settle();
   const titles = [...r.page.element.querySelectorAll(".ui2-settings-card h3")].map((h) => h.textContent);
   assert.deepEqual(titles, ["Preferences", "Privacy & lock", "Storage & maintenance"]);
-  assert.match(r.rowText("Encryption"), /Your archive is encrypted for this Windows account.*On/);
+  assert.match(r.rowText("Encryption"), /needs your password on this Windows account, or your recovery code\. It does not stop malware.*On/);
   assert.match(r.rowText("Search"), /Search covers 3 chats\..*Ready/);
   assert.match(r.rowText("Restore from a backup"), /Restore \(coming later\)/);
   assert.equal(r.control("restore")!.disabled, true, "restore is not faked");
@@ -149,6 +155,46 @@ test("default view: three cards, plain words, nothing technical outside the coll
   assert.match(details.textContent ?? "", /Local AI access listener.*Running/);
   assert.match(details.textContent ?? "", /Remote connection verified.*No/);
   assert.doesNotMatch(details.textContent ?? "", new RegExp(`${EPOCH}|c3ludGhl`), "no epoch or vault ID even in details");
+  r.page.destroy();
+});
+
+test("Lock with Windows is on by default, says what off means, and saves at once", async () => {
+  const r = rig();
+  await r.settle();
+  assert.equal(r.control("lock-windows")!.getAttribute("aria-checked"), "true");
+  assert.match(r.rowText("Lock with Windows"), /cannot read your archive and your browser cannot save/);
+  r.control("lock-windows")!.click();
+  await r.settle();
+  assert.deepEqual(r.calls.at(-1), { command: "set_lock_with_windows", args: { enabled: false } });
+  assert.equal(r.control("lock-windows")!.getAttribute("aria-checked"), "false");
+  assert.match(r.rowText("Lock with Windows"), /anyone who gets into your Windows session finds the archive open/);
+  r.page.destroy();
+});
+
+test("changing the password needs 12 characters twice and clears the fields", async () => {
+  const r = rig();
+  await r.settle();
+  r.control("password")!.click();
+  const dialog = () => r.page.element.querySelector<HTMLElement>('[data-ui2-dialog="password"]')!;
+  const field = (name: string) => dialog().querySelector<HTMLInputElement>(`[data-ui2-control="password-${name}"]`)!;
+  const fill = (current: string, next: string, again: string) => {
+    r.type(field("current"), current);
+    r.type(field("new"), next);
+    r.type(field("again"), again);
+    dialog().querySelector<HTMLButtonElement>('[data-ui2-control="password-save"]')!.click();
+  };
+  const sent = () => r.calls.filter((call) => call.command === "change_password");
+  fill("old password", "elevenchars", "elevenchars");
+  assert.match(dialog().textContent ?? "", /Use 12 characters or more\./);
+  fill("old password", "a brand new password", "a brand new passwort");
+  assert.match(dialog().textContent ?? "", /do not match/);
+  assert.equal(sent().length, 0);
+  fill("old password", "a brand new password", "a brand new password");
+  await r.settle();
+  assert.deepEqual(sent().map((call) => call.args), [{ currentPassword: "old password", newPassword: "a brand new password" }]);
+  assert.match(r.page.element.textContent ?? "", /Password changed\./);
+  assert.doesNotMatch(r.page.element.innerHTML, /a brand new password/);
+  assert.equal(dialog().querySelector("input"), null, "closing drops the fields");
   r.page.destroy();
 });
 
@@ -368,12 +414,12 @@ test("every call goes through the injected, epoch-fenced invoke; a lock stops la
   let current = true;
   const r = rig({ invokeWrap: (invoke) => fenceUi2EpochInvoke(invoke, () => current) });
   await r.settle();
-  assert.equal(r.calls.length, 6);
+  assert.equal(r.calls.length, 7);
   current = false; // the owner locks
   r.control("rebuild")!.click();
   [...r.page.element.querySelectorAll<HTMLButtonElement>(".ui2-inline-confirm-box button")].find((b) => b.textContent?.trim() === "Rebuild")!.click();
   await r.settle();
-  assert.equal(r.calls.length, 6, "nothing reaches the backend after the lock");
+  assert.equal(r.calls.length, 7, "nothing reaches the backend after the lock");
   assert.match(r.page.element.textContent ?? "", /Could not rebuild search/);
   assertNoRaw(defaultView(r.page.element));
   r.page.destroy();
@@ -422,7 +468,7 @@ test("the shell mounts /settings, uses the chosen map name and passes its lock",
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(doc.documentElement.hasAttribute("data-theme"), false, "System preference applied while the shell lives");
   assert.ok(doc.querySelector('[data-ui2-page="settings"]'));
-  assert.deepEqual([...seen].sort(), ["get_archive_index_stats", "get_hosted_tunnel_status", "get_local_mcp_status", "get_security_status", "get_storage_use", "get_vault_state_migration_status"]);
+  assert.deepEqual([...seen].sort(), ["get_archive_index_stats", "get_auto_lock_settings", "get_hosted_tunnel_status", "get_local_mcp_status", "get_security_status", "get_storage_use", "get_vault_state_migration_status"]);
   preferences.set({ mapName: "Synapse" });
   assert.match(doc.querySelector(".ui2-shell-nav")?.textContent ?? doc.body.textContent ?? "", /Synapse/);
   assert.doesNotMatch(doc.querySelector(".ui2-shell-nav")?.textContent ?? "", /Constellation/);

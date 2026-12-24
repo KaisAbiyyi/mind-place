@@ -18,10 +18,12 @@ import {
 import { createBackupDialog } from "./backup-dialog.js";
 import { asMigrationStatus, type MigrationStatus } from "./migration.js";
 import { createMigrationDialog } from "./migration-dialog.js";
+import { createPasswordDialog } from "./password-dialog.js";
 import {
   asHelperStatus,
   asIndexStats,
   asListenerStatus,
+  asLockWithWindows,
   asStorageUse,
   asVaultMode,
   type HelperStatus,
@@ -60,6 +62,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
   let helper: Loaded<HelperStatus> = { state: "loading" };
   let migration: Loaded<MigrationView> = { state: "loading" };
   let storage: Loaded<StorageUse> = { state: "loading" };
+  let lockWithWindows: Loaded<boolean> = { state: "loading" };
   let rebuilding = false;
   let clearing = false;
   let notice: { kind: "ok" | "warn"; text: () => string } | null = null;
@@ -104,6 +107,15 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
       if (recheck) void recheckMigration();
     },
     onFailed: (recheck) => { if (recheck) void recheckMigration(); },
+  });
+
+  const passwords = createPasswordDialog({
+    doc,
+    i18n,
+    invoke,
+    host: root,
+    onChanged: () => { setNotice("ok", () => i18n.t("set.pw.changed")); },
+    onFailedClosed: (key) => { setNotice("warn", () => i18n.t(key)); },
   });
 
   function setNotice(kind: "ok" | "warn", text: () => string): void {
@@ -230,6 +242,43 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     return createUi2Tag(doc, { label: i18n.t("set.checking"), tone: "muted" });
   }
 
+  async function setLockWithWindows(enabled: boolean): Promise<void> {
+    let saved: Loaded<boolean> = { state: "failed" };
+    try {
+      const value = asLockWithWindows(await invoke<unknown>("set_lock_with_windows", { enabled }));
+      if (value !== null) saved = { state: "ready", value };
+    } catch {
+      // Keep what was there and say it was not saved.
+    }
+    if (!alive) return;
+    if (saved.state === "ready") lockWithWindows = saved;
+    else notice = { kind: "warn", text: () => i18n.t("set.lockWin.failed") };
+    paint();
+    refocus("lock-windows");
+  }
+
+  function lockWithWindowsRow(): Ui2SettingsRowOptions {
+    const title = i18n.t("set.lockWin");
+    if (lockWithWindows.state !== "ready") {
+      const loading = lockWithWindows.state === "loading";
+      return {
+        title,
+        description: i18n.t(loading ? "set.checking" : "set.unknownV"),
+        control: loading ? checkingTag() : createUi2Tag(doc, { label: i18n.t("state.unknown"), tone: "muted" }),
+      };
+    }
+    const on = lockWithWindows.value;
+    return {
+      title,
+      description: i18n.t(on ? "set.lockWin.onV" : "set.lockWin.offV"),
+      control: control(createUi2Switch(doc, {
+        ariaLabel: title,
+        checked: on,
+        onChange: (next) => { void setLockWithWindows(next); },
+      }), "lock-windows"),
+    };
+  }
+
   function securityRows(): Ui2SettingsRowOptions[] {
     const encrypted = vault.state === "ready" && vault.value === "encrypted";
     const lockButton = control(createUi2Button(doc, {
@@ -253,8 +302,16 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
     }), "backup");
     const restoreButton = control(createUi2Button(doc, { label: i18n.t("set.restoreBtn"), disabled: true }), "restore");
 
+    const passwordButton = control(createUi2Button(doc, {
+      label: i18n.t("set.pw.btn"),
+      disabled: vault.state !== "ready",
+      onClick: () => passwords.open(passwordButton),
+    }), "password");
+
     return [
       { title: i18n.t("set.lock"), description: i18n.t("set.lockV"), control: lockButton },
+      lockWithWindowsRow(),
+      { title: i18n.t("set.pw"), description: i18n.t("set.pwV"), control: passwordButton },
       { title: i18n.t("set.enc"), description: encText, control: encTag },
       {
         title: i18n.t("set.backup"),
@@ -461,17 +518,19 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
   }
 
   async function refresh(): Promise<void> {
-    const [nextVault, nextStats, nextListener, nextHelper, nextMigration] = await Promise.all([
+    const [nextVault, nextStats, nextListener, nextHelper, nextMigration, nextLockWithWindows] = await Promise.all([
       load("get_security_status", asVaultMode),
       load("get_archive_index_stats", asIndexStats),
       load("get_local_mcp_status", asListenerStatus),
       load("get_hosted_tunnel_status", asHelperStatus),
       load("get_vault_state_migration_status", asMigrationStatus),
+      load("get_auto_lock_settings", asLockWithWindows),
     ]);
     if (!alive) return;
     vault = nextVault;
     migration = migrationFor(nextVault, nextMigration);
     stats = nextStats;
+    lockWithWindows = nextLockWithWindows;
     listener = nextListener;
     helper = nextHelper;
     paint();
@@ -567,6 +626,7 @@ export function createSettingsPage(deps: SettingsPageDeps): Ui2PageHandle {
       unsubscribePreferences();
       backup.destroy();
       upgrade.destroy();
+      passwords.destroy();
       root.replaceChildren();
       root.remove();
     },

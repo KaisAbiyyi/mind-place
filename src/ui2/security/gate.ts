@@ -1,6 +1,7 @@
 import type { Invoke } from "../../reader.js";
 import { createI18nController, type Ui2I18nController, type Ui2TranslationKey } from "../i18n/index.js";
 import { createUi2Preferences } from "../shell/preferences.js";
+import { addStrengthHint, isLongEnough, NEW_SECRET_MIN, SECRET_MAX } from "./password.js";
 
 /**
  * MP-UI2 security gate (lock screen, first-run setup, offline recovery).
@@ -32,9 +33,6 @@ export interface SecurityGateOptions {
   i18n?: Ui2I18nController;
 }
 
-const SECRET_MIN = 8;
-const SECRET_MAX = 256;
-
 /** Backend reasons the gate understands; anything else is the generic message. */
 const ERROR_WORDS: ReadonlyArray<readonly [RegExp, Ui2TranslationKey]> = [
   [/\bMP_SECURITY_RATE_LIMITED\b/, "gate.err.wait"],
@@ -42,6 +40,9 @@ const ERROR_WORDS: ReadonlyArray<readonly [RegExp, Ui2TranslationKey]> = [
   [/\bMP_SECURITY_WEAK_SECRET\b/, "gate.err.weak"],
   [/\bMP_SECURITY_ALREADY_CONFIGURED\b/, "gate.err.alreadySet"],
   [/\bMP_SECURITY_(?:INVALID_CONFIG|UNSUPPORTED_SCHEMA)\b/, "gate.err.badState"],
+  [/\bMP_SECURITY_CRYPTO\b/, "gate.err.cannotOpen"],
+  [/\bMP_SECURITY_VAULT_DOWNGRADE\b/, "gate.err.oldFile"],
+  [/\bMP_SECURITY_CHANGE_PENDING\b/, "gate.err.changePending"],
   [/\bMP_VAULT_IPC_OWNER_DACL_FAILED\b/, "gate.err.folderPerms"],
 ];
 const VAULT_SETUP_NEEDED = /\bMP_VAULT_(?:PROVISION_REQUIRED|NOT_READY|INCOMPLETE_FIRST_RUN)\b/;
@@ -296,7 +297,11 @@ async function presentVaultRecovery(root: HTMLElement, invoke: Invoke, code: str
   entered.input.focus();
 }
 
-/** Offline recovery: owner-local; never sent to MCP, the extension, logs, storage or a URL. */
+/**
+ * Offline recovery: a forgotten password, or an archive moved from another
+ * computer. The code sets a new password, then that password unlocks. Owner
+ * local; never sent to MCP, the extension, logs, storage or a URL.
+ */
 function mountRecoveryPanel(frame: GateFrame, invoke: Invoke, root: HTMLElement, onUnlocked: () => void, i18n: Ui2I18nController, mainForm: HTMLFormElement): void {
   const doc = root.ownerDocument;
   const panel = el(doc, "section", "ui2-stack ui2-gate-recovery");
@@ -309,20 +314,26 @@ function mountRecoveryPanel(frame: GateFrame, invoke: Invoke, root: HTMLElement,
   form.hidden = true;
   const lead = el(doc, "p", "ui2-field-hint");
   lead.textContent = i18n.t("gate.recover.lead");
-  const password = secretField(doc, "vault-recover-password", i18n.t("gate.field.secret"), "off");
   const recoveryCode = secretField(doc, "vault-recover-code", i18n.t("gate.recover.code"), "off");
-  password.input.required = true;
-  recoveryCode.input.required = true;
+  const password = secretField(doc, "vault-recover-password", i18n.t("gate.recover.newSecret"), "new-password", i18n.t("gate.setup.hint"));
+  const again = secretField(doc, "vault-recover-password-again", i18n.t("gate.field.confirm"), "new-password");
+  const repaintStrength = addStrengthHint(doc, i18n, password.wrap, password.input);
+  for (const field of [recoveryCode, password, again]) {
+    field.input.required = true;
+    field.input.maxLength = SECRET_MAX;
+  }
   const error = errorLine(doc, "vault-recover-error");
   const submit = button(doc, null, i18n.t("gate.recover.action"), "primary", "submit");
   const cancel = button(doc, "vault-recover-cancel", i18n.t("gate.recover.cancel"), "ghost", "button");
-  form.append(lead, password.wrap, recoveryCode.wrap, error.node, submit, cancel);
+  form.append(lead, recoveryCode.wrap, password.wrap, again.wrap, error.node, submit, cancel);
   panel.append(open, form);
   frame.card.append(panel);
 
   const clear = () => {
     password.input.value = "";
+    again.input.value = "";
     recoveryCode.input.value = "";
+    repaintStrength();
   };
   const close = () => {
     clear();
@@ -336,7 +347,7 @@ function mountRecoveryPanel(frame: GateFrame, invoke: Invoke, root: HTMLElement,
     form.hidden = false;
     mainForm.hidden = true;
     open.hidden = true;
-    password.input.focus();
+    recoveryCode.input.focus();
   });
   cancel.addEventListener("click", close);
   form.addEventListener("keydown", (event) => {
@@ -348,28 +359,43 @@ function mountRecoveryPanel(frame: GateFrame, invoke: Invoke, root: HTMLElement,
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (submit.disabled) return;
-    const secret = password.input.value;
-    const code = recoveryCode.input.value;
-    clear();
-    if (!secret || !code) {
-      error.set(i18n.t("gate.recover.err"));
-      password.input.focus();
+    const newPassword = password.input.value;
+    const repeated = again.input.value;
+    const code = recoveryCode.input.value.trim();
+    const problem: Ui2TranslationKey | null = !code ? "gate.recover.err"
+      : !isLongEnough(newPassword) ? "gate.err.weak"
+        : newPassword !== repeated ? "gate.err.mismatch" : null;
+    if (problem) {
+      // Nothing was sent; keep the typed code and ask for the passwords again.
+      password.input.value = "";
+      again.input.value = "";
+      repaintStrength();
+      error.set(i18n.t(problem));
+      (code ? password.input : recoveryCode.input).focus();
       return;
     }
+    clear();
+    error.set("");
     submit.disabled = true;
     cancel.disabled = true;
     form.setAttribute("aria-busy", "true");
+    let changed = false;
     try {
-      const next = await invoke<SecurityStatus>("unlock_vault_with_recovery", { secret, code });
+      await invoke("reset_password_with_recovery", { code, newPassword });
+      changed = true;
+      const next = await invoke<SecurityStatus>("unlock_security", { secret: newPassword });
       if (next.locked) throw new Error("MP_LOCKED");
       root.replaceChildren();
       onUnlocked();
-    } catch {
-      error.set(i18n.t("gate.recover.err"));
+    } catch (cause) {
+      const reason = reasonOf(cause);
+      error.set(i18n.t(changed ? "gate.recover.changedLocked"
+        : /\b(?:MP_SECURITY_INVALID_CREDENTIALS|MP_VAULT_RECOVERY_CODE)\b/.test(reason) ? "gate.recover.err"
+          : securityErrorKey(cause)));
       submit.disabled = false;
       cancel.disabled = false;
       form.setAttribute("aria-busy", "false");
-      password.input.focus();
+      recoveryCode.input.focus();
     }
   });
 }
@@ -416,17 +442,18 @@ export async function mountSecurityGate({ root, invoke, onUnlocked, i18n: provid
   form.id = "security-form";
   form.autocomplete = "off";
   form.noValidate = true;
-  const secret = secretField(doc, "security-secret", i18n.t("gate.field.secret"),
+  const secret = secretField(doc, "security-secret", i18n.t(firstRun ? "gate.field.newSecret" : "gate.field.secret"),
     firstRun ? "new-password" : "current-password", firstRun ? i18n.t("gate.setup.hint") : undefined);
-  secret.input.minLength = SECRET_MIN;
+  if (firstRun) secret.input.minLength = NEW_SECRET_MIN;
   secret.input.maxLength = SECRET_MAX;
   secret.input.required = true;
   const confirm = secretField(doc, "security-secret-confirm", i18n.t("gate.field.confirm"), "new-password");
   confirm.wrap.id = "security-confirm-row";
-  confirm.input.minLength = SECRET_MIN;
+  if (firstRun) confirm.input.minLength = NEW_SECRET_MIN;
   confirm.input.maxLength = SECRET_MAX;
   confirm.wrap.hidden = !firstRun;
   confirm.input.required = firstRun;
+  if (firstRun) addStrengthHint(doc, i18n, secret.wrap, secret.input);
   const error = errorLine(doc, "security-error");
   const submit = button(doc, "security-submit", i18n.t(firstRun ? "gate.setup.action" : "gate.unlock.action"), "primary", "submit");
   form.append(secret.wrap, confirm.wrap, error.node, submit);
@@ -460,7 +487,7 @@ export async function mountSecurityGate({ root, invoke, onUnlocked, i18n: provid
     error.set("");
 
     // Empty or short input never reaches the backend (and its rate limiter).
-    if (value.length === 0 || (firstRun && new TextEncoder().encode(value).length < SECRET_MIN)) {
+    if (value.length === 0 || (firstRun && !isLongEnough(value))) {
       error.set(i18n.t(firstRun ? "gate.err.weak" : "gate.err.wrong"));
       secret.input.focus();
       return;

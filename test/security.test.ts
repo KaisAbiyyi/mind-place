@@ -41,7 +41,7 @@ test("first run confirms and creates a secret before opening the reader", async 
 
   await mountSecurityGate({ root, invoke, onUnlocked: () => { opened += 1; } });
   assert.match(root.textContent ?? "", /Protect Mind Place/);
-  assert.match(root.textContent ?? "", /does not encrypt chats you already saved/i);
+  assert.match(root.textContent ?? "", /new archive is encrypted with your password. It cannot stop malware/i);
 
   const input = root.querySelector<HTMLInputElement>("#security-secret")!;
   const confirm = root.querySelector<HTMLInputElement>("#security-secret-confirm")!;

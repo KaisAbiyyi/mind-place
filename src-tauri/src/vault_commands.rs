@@ -2,9 +2,8 @@
 //! This does not enable legacy archive, native capture or plaintext fallback.
 //! No remote MCP endpoints call these commands.
 use super::AppState;
-use mind_place_index::vault_archive::VaultCaptureStore;
-use mind_place_security::vault::{CryptoVault, RecoverySecret, VaultManifest};
-use mind_place_security::{vault_first_run::FirstRunJournal, SecurityStatus};
+use mind_place_security::vault::RecoverySecret;
+use mind_place_security::{vault_first_run::FirstRunJournal, SecurityError};
 use mind_place_state::vault_bootstrap::PreparedFirstRunVault;
 use std::sync::{Arc, Mutex};
 use tauri::State;
@@ -35,6 +34,11 @@ pub(super) async fn begin_vault_setup(
         // A durable authenticated intent MUST precede the verifier. Otherwise
         // a crash creates an indistinguishable orphan verifier and missing vault.
         let configured = security.status().configured;
+        // Checked before anything is written, so a short password cannot
+        // leave an intent that only it could resume.
+        if !configured && secret.chars().count() < mind_place_security::MIN_NEW_SECRET_CHARS {
+            return Err(super::security_error(SecurityError::WeakSecret));
+        }
         if configured {
             security
                 .unlock(secret.as_bytes())
@@ -55,7 +59,12 @@ pub(super) async fn begin_vault_setup(
         let lease = security
             .require_unlocked()
             .map_err(|error| format!("{}:{}", error.code(), error))?;
-        let prepared = match PreparedFirstRunVault::prepare(&vault_root, &security, lease) {
+        let prepared = match PreparedFirstRunVault::prepare(
+            &vault_root,
+            &security,
+            lease,
+            secret.as_bytes(),
+        ) {
             Ok(prepared) => prepared,
             Err(error) => {
                 security.lock();
@@ -117,99 +126,66 @@ pub(super) async fn confirm_vault_setup(
     .map_err(|_| "MP_VAULT_SETUP_WORKER_FAILED".to_owned())?
 }
 
+/// Forgotten password, or this vault moved to another computer: the offline
+/// recovery code sets a new password. Locked gate only; it does not unlock.
 #[tauri::command]
-pub(super) async fn unlock_vault_with_recovery(
+pub(super) async fn reset_password_with_recovery(
     state: State<'_, AppState>,
-    secret: String,
     code: String,
-) -> Result<SecurityStatus, String> {
+    new_password: String,
+) -> Result<(), String> {
+    let code = Zeroizing::new(code);
+    let new_password = Zeroizing::new(new_password);
     if state.store.is_some() {
         return Err("MP_VAULT_LEGACY_MIGRATION_REQUIRED".into());
     }
     let security = state.security.clone();
-    let request_epoch = security.status().epoch;
     let owner_unlock_gate = state.owner_unlock_gate.clone();
     let root = state.vault_root.clone();
     let holder = state.vault.clone();
-    let ready = state.authority_ready.clone();
     let native_capture = state.native_capture.clone();
-    let archive_root = state.archive_root.clone();
-    let active_hosted_id = super::hosted_tunnel::active_client_id(&state);
-    let commit_gate = state.document_authority_gate.clone();
-    let index_write_gate = state.archive_index_write_gate.clone();
-    let shutdown_requested = state.shutdown_requested.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _attempt = owner_unlock_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        super::reject_superseded_unlock(&security, request_epoch)?;
-        if shutdown_requested.load(std::sync::atomic::Ordering::Acquire) {
-            return Err("MP_APP_SHUTTING_DOWN".to_owned());
-        }
-        let secret = Zeroizing::new(secret);
-        let code = Zeroizing::new(code);
-        let status = security
-            .unlock(secret.as_bytes())
-            .map_err(|error| format!("{}:{}", error.code(), error))?;
-        let lease = security
-            .require_unlocked()
-            .map_err(|error| format!("{}:{}", error.code(), error))?;
-        if shutdown_requested.load(std::sync::atomic::Ordering::Acquire) {
-            security.lock_if_lease(lease);
-            return Err("MP_APP_SHUTTING_DOWN".to_owned());
-        }
-        if super::owner_session_present(&native_capture, &holder) {
+        if !security.status().locked || super::owner_session_present(&native_capture, &holder) {
             return Err("MP_VAULT_IPC_SESSION_ALREADY_PRESENT".to_owned());
         }
-        let opened = (|| -> Result<Arc<VaultCaptureStore>, String> {
-            let parsed = RecoverySecret::from_export_code(code.as_str())
-                .map_err(|error| format!("{}:{}", error.code(), error))?;
-            let manifest = VaultManifest::read(&root)
-                .map_err(|error| format!("{}:{}", error.code(), error))?;
-            let crypto = CryptoVault::restore_with_recovery(&security, lease, &manifest, &parsed)
-                .map_err(|error| format!("{}:{}", error.code(), error))?;
-            VaultCaptureStore::open(&root, crypto, &security, lease)
-                .map(Arc::new)
-                .map_err(|error| format!("{}:{}", error.code(), error))
-        })();
-        match opened {
-            Ok(adapter) => {
-                let data_dir = archive_root.parent().unwrap_or(&archive_root);
-                if let Err(error) = super::hosted_tunnel::revoke_orphaned_credentials_for_vault(
-                    &adapter,
-                    &root,
-                    data_dir,
-                    active_hosted_id.as_deref(),
-                ) {
-                    security.lock_if_lease(lease);
-                    return Err(error);
-                }
-                // Same shutdown/publication fence as ordinary password unlock.
-                if let Err(error) = super::publish_owner_capture(
-                    archive_root,
-                    adapter,
-                    &security,
-                    lease,
-                    &commit_gate,
-                    &index_write_gate,
-                    &shutdown_requested,
-                    &native_capture,
-                    &holder,
-                    &ready,
-                ) {
-                    security.lock_if_lease(lease);
-                    return Err(error);
-                }
-                Ok(status)
-            }
-            Err(error) => {
-                security.lock_if_lease(lease);
-                Err(error)
-            }
-        }
+        let recovery = RecoverySecret::from_export_code(code.as_str())
+            .map_err(|_| "MP_VAULT_RECOVERY_CODE".to_owned())?;
+        security
+            .reset_password_with_recovery(&recovery, new_password.as_bytes(), &root)
+            .map_err(super::security_error)
     })
     .await
     .map_err(|_| "MP_VAULT_RECOVERY_WORKER_FAILED".to_owned())?
+}
+
+/// Change the password from Settings. The session stays open.
+#[tauri::command]
+pub(super) async fn change_password(
+    state: State<'_, AppState>,
+    current_password: String,
+    new_password: String,
+) -> Result<(), String> {
+    let current = Zeroizing::new(current_password);
+    let new = Zeroizing::new(new_password);
+    let lease = super::begin_unlocked(&state)?;
+    let security = state.security.clone();
+    let owner_unlock_gate = state.owner_unlock_gate.clone();
+    // An older, unencrypted profile has only the password check.
+    let root = state.store.is_none().then(|| state.vault_root.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let _attempt = owner_unlock_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // MP_SECURITY_CHANGE_PENDING: decided, finished at the next unlock.
+        security
+            .change_password(lease, current.as_bytes(), new.as_bytes(), root.as_deref())
+            .map_err(super::security_error)
+    })
+    .await
+    .map_err(|_| "MP_VAULT_PASSWORD_WORKER_FAILED".to_owned())?
 }
 
 #[tauri::command]
@@ -237,6 +213,7 @@ pub(super) async fn create_vault_online_backup(
         .ok_or_else(|| "MP_VAULT_NOT_READY".to_owned())?;
     let security = state.security.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = super::auto_lock::hold_idle_lock();
         security
             .validate_lease(lease)
             .map_err(|error| format!("{}:{}", error.code(), error))?;
