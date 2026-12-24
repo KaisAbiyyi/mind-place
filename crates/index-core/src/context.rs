@@ -5,6 +5,7 @@ use crate::{
     IndexStore, QueryTerm, Result, RetrievalFilters, RetrievalHit, RetrievalRequest,
 };
 use mind_place_archive::{parse_rfc3339, ArchiveStore};
+use mind_place_state::SourceScope;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -249,19 +250,20 @@ impl IndexStore {
         request: &ContextRequest,
         check: impl FnMut() -> Result<()>,
     ) -> Result<ContextPack> {
-        self.build_context_generic_with_check(archive, request, None, check)
+        self.build_context_generic_with_check(archive, request, SourceScope::All, check)
     }
 
     /// MP-7MCP-02: context restricted to a client's server-derived read-grant
-    /// allow-list (see `retrieve_scoped`); `Some(&[])` yields an empty pack.
+    /// source scope (see `retrieve_scoped`); an empty `Only` yields an empty
+    /// pack.
     pub fn build_context_scoped_with_check(
         &self,
         archive: &ArchiveStore,
         request: &ContextRequest,
-        scope: &[String],
+        scope: SourceScope<'_>,
         check: impl FnMut() -> Result<()>,
     ) -> Result<ContextPack> {
-        self.build_context_generic_with_check(archive, request, Some(scope), check)
+        self.build_context_generic_with_check(archive, request, scope, check)
     }
 
     #[cfg(feature = "sqlcipher-preview")]
@@ -269,10 +271,10 @@ impl IndexStore {
         &self,
         archive: &crate::vault_archive::VaultCaptureStore,
         request: &ContextRequest,
-        scope: &[String],
+        scope: SourceScope<'_>,
         check: impl FnMut() -> Result<()>,
     ) -> Result<ContextPack> {
-        self.build_context_generic_with_check(archive, request, Some(scope), check)
+        self.build_context_generic_with_check(archive, request, scope, check)
     }
 
     #[cfg(feature = "sqlcipher-preview")]
@@ -282,14 +284,14 @@ impl IndexStore {
         request: &ContextRequest,
         check: impl FnMut() -> Result<()>,
     ) -> Result<ContextPack> {
-        self.build_context_generic_with_check(archive, request, None, check)
+        self.build_context_generic_with_check(archive, request, SourceScope::All, check)
     }
 
     pub(crate) fn build_context_generic_with_check(
         &self,
         archive: &impl CaptureArchiveReader,
         request: &ContextRequest,
-        scope: Option<&[String]>,
+        scope: SourceScope<'_>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<ContextPack> {
         let started = Instant::now();

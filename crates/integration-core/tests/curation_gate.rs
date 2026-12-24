@@ -7,6 +7,7 @@ use mind_place_integration::{
     ToolName,
 };
 use mind_place_security::SecurityGate;
+use mind_place_state::SourceScope;
 use mind_place_state::{
     AssertionSource, AttrValue, ClientCapability, CnfRecord, CuratedEdgeRel, CuratedNodeKind,
     CurationProfile, EvidenceSpan, GenerationStatus, NewTopic, NewTopicMembership, StateStore,
@@ -836,7 +837,7 @@ fn parallel_shards_converge_by_key_and_alias_and_detect_base_rev_conflicts() {
                 offset: 0,
                 limit: 50,
             },
-            None,
+            SourceScope::All,
         )
         .unwrap();
     assert_eq!(index.coverage.total_sources, 3);
@@ -939,7 +940,7 @@ fn parallel_shards_converge_by_key_and_alias_and_detect_base_rev_conflicts() {
                 offset: 0,
                 limit: 10,
             },
-            None,
+            SourceScope::All,
         )
         .unwrap();
     assert_eq!(updated_tokio.nodes[0].rev, 2);

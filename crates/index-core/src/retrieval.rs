@@ -2,6 +2,7 @@
 //! No derived rowid is returned as a durable source reference.
 use crate::{assert_projection_current, IndexError, IndexStore, Result, SourceVisibility};
 use mind_place_archive::parse_rfc3339;
+use mind_place_state::SourceScope;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -237,25 +238,27 @@ impl IndexStore {
         request: &RetrievalRequest,
         visible: &mut (impl SourceVisibility + ?Sized),
     ) -> Result<RetrievalResponse> {
-        self.retrieve_scoped(request, visible, None)
+        self.retrieve_scoped(request, visible, SourceScope::All)
     }
 
-    /// MP-7MCP-02: retrieval restricted to a server-derived allow-list of
-    /// source ids (a client's read grants). The allow-list is a hard SQL
-    /// constraint applied before ranking and `LIMIT`, so ungranted sources can
-    /// neither appear nor displace granted hits; it is never taken from the
-    /// request. `Some(&[])` is deny-all and returns an empty, ordinary result.
-    /// Residual: `bm25` uses corpus-wide statistics, so scores are computed
-    /// over the whole projection (not only the allow-list).
+    /// MP-7MCP-02: retrieval restricted to a server-derived source scope (a
+    /// client's read grants, or every chat except the private ones). The scope
+    /// is a hard SQL constraint applied before ranking and `LIMIT`, so sources
+    /// outside it can neither appear nor displace hits in scope; it is never
+    /// taken from the request. An empty `Only` is deny-all and returns an
+    /// empty, ordinary result. Residual: `bm25` uses corpus-wide statistics,
+    /// so scores are computed over the whole projection (not only the scope).
     pub fn retrieve_scoped(
         &self,
         request: &RetrievalRequest,
         visible: &mut (impl SourceVisibility + ?Sized),
-        scope: Option<&[String]>,
+        scope: SourceScope<'_>,
     ) -> Result<RetrievalResponse> {
-        let scope_json = match scope {
-            Some(ids) => Some(serde_json::to_string(ids).map_err(|_| IndexError::InvalidQuery)?),
-            None => None,
+        let encode = |ids| serde_json::to_string(ids).map_err(|_| IndexError::InvalidQuery);
+        let (allow_json, deny_json) = match scope {
+            SourceScope::All => (None, None),
+            SourceScope::Only(ids) => (Some(encode(ids)?), None),
+            SourceScope::Except(ids) => (None, Some(encode(ids)?)),
         };
         if request.queries.is_empty()
             || request.queries.len() > MAX_QUERIES
@@ -300,6 +303,7 @@ impl IndexStore {
               AND (?11 IS NULL OR julianday(r.captured_at) >= julianday(?11))
               AND (?12 IS NULL OR julianday(r.captured_at) <= julianday(?12))
               AND (?14 IS NULL OR c.source_id IN (SELECT value FROM json_each(?14)))
+              AND (?15 IS NULL OR c.source_id NOT IN (SELECT value FROM json_each(?15)))
             ORDER BY bm25(chunks_fts),c.source_id,c.snapshot_id,c.message_id,c.part
             LIMIT ?13";
 
@@ -328,7 +332,8 @@ impl IndexStore {
                     request.filters.captured_from.as_deref(),
                     request.filters.captured_to.as_deref(),
                     per_query_limit,
-                    scope_json.as_deref(),
+                    allow_json.as_deref(),
+                    deny_json.as_deref(),
                 ],
                 |row| {
                     let bm25: f64 = row.get(15)?;
