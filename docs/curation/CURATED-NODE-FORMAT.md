@@ -117,7 +117,7 @@ For the active chat, Mind Place first stores the excerpt the client sent as a ne
 revision, and the records must cite that revision. The ingest gate is shared.
 
 Release 1 also lets the hosted apps **read** the accepted curated layer (topics, nodes, edges,
-evidence excerpts) over the remote gateway. Only `Active` nodes and links between them are read remotely. Hosted apps may also search and read the raw chats the owner allowed for them (MP-ADR-018 Amendment 1, layer 3); bulk packing and curation plans stay local-tier only.
+evidence excerpts) over the remote gateway. Only `Active` nodes and links between them are read remotely. Hosted apps may also search and read raw chats, except the ones the owner keeps private (MP-ADR-018 Amendment 1, layer 3, and Amendment 2); bulk packing and curation plans stay local-tier only.
 
 ## 7. Updating one node
 

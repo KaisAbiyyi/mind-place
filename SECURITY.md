@@ -16,7 +16,7 @@ Mind Place stores archives locally, renders saved content through a restricted d
 
 A new archive is encrypted on disk. Its key is protected by the Windows account (DPAPI), and the password locks the app. The password does not yet protect the key itself: a program that runs as the same Windows user can obtain it (`MP-SEC-13`). The recovery code opens the archive on another computer together with the password; it does not reset a password. An archive made by an older version stays unencrypted.
 
-AI tools can read the archive only after the owner approves each one. Tools on this computer use a local connection. Web tools use an optional remote connection that is off by default and closes when the app locks. They read what the owner allowed, and obvious secrets are masked before an answer leaves the computer. Masking recognizes common shapes only; it is not a guarantee.
+AI tools can read the archive only after the owner approves each one. Tools on this computer use a local connection. Web tools use an optional remote connection that is off by default and closes when the app locks. Web tools read every saved chat except the ones the owner keeps private, once the owner confirms sharing for that tool. Obvious secrets are masked before an answer leaves the computer. Masking recognizes common shapes only; it is not a guarantee.
 
 A link in a saved chat opens in the default browser, and only for `http` and `https`. The local log `mind-place.log` holds times and error codes, never chat text, titles, passwords or keys.
 
