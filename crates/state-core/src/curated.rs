@@ -3039,73 +3039,314 @@ pub(crate) fn append_staged_ops_in_tx(
     }
 }
 
-/// Shared partitioning for draft-package ops: separates ops to apply from ops
-/// withheld due to removed package members (`discarded_sources`) or redacted
-/// sources, including ops in the same generation that depend on a node whose
-/// creation was withheld.
-fn partition_package_op_reasons<'a>(
-    db: &Connection,
-    ops: &'a [StoredOp],
-    discarded_sources: &std::collections::HashSet<String>,
-    published_key_exists: &mut dyn FnMut(&str) -> Result<bool>,
-) -> Result<(Vec<&'a StoredOp>, Vec<(&'a StoredOp, &'static str)>)> {
-    let mut ops_to_apply: Vec<&StoredOp> = Vec::with_capacity(ops.len());
-    let mut withheld_ops: Vec<(&StoredOp, &'static str)> = Vec::new();
-    let mut withheld_new_keys: HashMap<String, &'static str> = HashMap::new();
-    for op in ops {
-        let mut reason: Option<&'static str> = None;
-        for ev in op.record.evidence() {
-            if discarded_sources.contains(&ev.src) {
-                reason = Some("member_removed");
-                break;
-            }
-            if crate::source_redaction::source_is_redacted(db, &ev.src)? {
-                reason = Some("source_redacted");
-            }
-        }
-        if reason.is_none() {
-            let dep_keys: Vec<&str> = match &op.record {
-                CnfRecord::Patch { key, .. } | CnfRecord::Retire { key, .. } => {
-                    vec![key.as_str()]
-                }
-                CnfRecord::Supersede { supersedes, .. } => vec![supersedes.as_str()],
-                CnfRecord::Link { from, to, .. } | CnfRecord::Unlink { from, to, .. } => {
-                    vec![from.as_str(), to.as_str()]
-                }
-                CnfRecord::Upsert { .. } => Vec::new(),
-            };
-            for k in dep_keys {
-                if !published_key_exists(k)? {
-                    if let Some(&r) = withheld_new_keys.get(k) {
-                        reason = Some(r);
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(r) = reason {
-            match &op.record {
-                CnfRecord::Upsert { key, .. } | CnfRecord::Supersede { key, .. } => {
-                    if !published_key_exists(key.as_str())? {
-                        withheld_new_keys.entry(key.clone()).or_insert(r);
-                    }
-                }
-                _ => {}
-            }
-            withheld_ops.push((op, r));
-        } else {
-            ops_to_apply.push(op);
-        }
-    }
-    Ok((ops_to_apply, withheld_ops))
+/// Published records that lean on a forgotten chat. They stay stored but no
+/// reader sees them, so nothing may resolve to, change or replace them.
+#[derive(Default)]
+pub(crate) struct HiddenCuratedRecords {
+    keys: std::collections::HashSet<String>,
+    /// Aliases the hidden nodes of the topic still own.
+    aliases: std::collections::HashSet<String>,
+    /// Active or not; hidden by their own evidence. An edge with a hidden end
+    /// is covered by `keys`.
+    edges: std::collections::HashSet<EdgeKey>,
 }
 
-/// Keys `(shard_id, seq)` of staged ops in `generation` that will be withheld at
-/// publish because they cite a removed package member or a redacted source.
-pub(crate) fn package_withheld_op_keys(
+/// `(from canonical key, relation, to canonical key)`.
+type EdgeKey = (String, &'static str, String);
+
+fn canonical(key: &str) -> Result<String> {
+    Ok(CuratedKey::parse(key)?.canonical)
+}
+
+fn edge_key(from: &str, rel: CuratedEdgeRel, to: &str) -> Result<EdgeKey> {
+    Ok((canonical(from)?, rel.as_str(), canonical(to)?))
+}
+
+impl HiddenCuratedRecords {
+    pub(crate) fn load(db: &Connection, topic_id: &str) -> Result<Self> {
+        let redacted = crate::source_redaction::redacted_source_ids_connection(db)?;
+        if redacted.is_empty() {
+            return Ok(Self::default());
+        }
+        let redacted = serde_json::to_string(&redacted).map_err(|_| StateError::Corrupt)?;
+        let mut out = Self::default();
+        let mut stmt = db.prepare(
+            "SELECT n.canonical_key, a.alias
+             FROM curated_nodes n
+             LEFT JOIN curated_node_aliases a ON a.node_id=n.id AND n.topic_id=?2
+             WHERE n.id IN (SELECT node_id FROM curated_node_evidence_spans
+                            WHERE source_ref IN (SELECT value FROM json_each(?1)))",
+        )?;
+        let mut rows = stmt.query(params![redacted, topic_id])?;
+        while let Some(row) = rows.next()? {
+            out.keys.insert(row.get(0)?);
+            if let Some(alias) = row.get(1)? {
+                out.aliases.insert(alias);
+            }
+        }
+        let mut stmt = db.prepare(
+            "SELECT f.canonical_key, e.rel, t.canonical_key
+             FROM curated_edges e
+             JOIN curated_nodes f ON f.id=e.from_node_id
+             JOIN curated_nodes t ON t.id=e.to_node_id
+             WHERE e.id IN (SELECT edge_id FROM curated_edge_evidence_spans
+                            WHERE source_ref IN (SELECT value FROM json_each(?1)))",
+        )?;
+        let mut rows = stmt.query([redacted])?;
+        while let Some(row) = rows.next()? {
+            let rel = CuratedEdgeRel::parse(&row.get::<_, String>(1)?)?;
+            out.edges.insert((row.get(0)?, rel.as_str(), row.get(2)?));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn has_key(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
+
+    /// Whether applying `record` would touch, or claim the key or alias of, a
+    /// hidden record.
+    fn touched_by(&self, record: &CnfRecord) -> Result<bool> {
+        if self.keys.is_empty() && self.edges.is_empty() {
+            return Ok(false);
+        }
+        let has_alias = |aliases: &[String]| -> Result<bool> {
+            Ok(normalize_aliases(aliases)?
+                .iter()
+                .any(|alias| self.aliases.contains(alias)))
+        };
+        Ok(match record {
+            CnfRecord::Upsert { key, aliases, .. } => {
+                self.has_key(&canonical(key)?) || has_alias(aliases)?
+            }
+            CnfRecord::Patch { key, aliases, .. } => {
+                self.has_key(&canonical(key)?) || has_alias(aliases.as_deref().unwrap_or(&[]))?
+            }
+            CnfRecord::Retire { key, .. } => self.has_key(&canonical(key)?),
+            CnfRecord::Supersede {
+                key,
+                supersedes,
+                aliases,
+                ..
+            } => {
+                let edge = edge_key(key, CuratedEdgeRel::Supersedes, supersedes)?;
+                self.has_key(&edge.0)
+                    || self.has_key(&edge.2)
+                    || self.edges.contains(&edge)
+                    || has_alias(aliases)?
+            }
+            CnfRecord::Link { from, rel, to, .. } | CnfRecord::Unlink { from, rel, to, .. } => {
+                let edge = edge_key(from, *rel, to)?;
+                self.has_key(&edge.0) || self.has_key(&edge.2) || self.edges.contains(&edge)
+            }
+        })
+    }
+}
+
+/// Why publish leaves one staged op out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WithheldCause {
+    /// Cites a chat the owner removed from the package.
+    MemberRemoved,
+    /// Cites a forgotten chat.
+    SourceRedacted,
+    /// Would touch a record that is hidden because of a forgotten chat.
+    HiddenRecord,
+}
+
+impl WithheldCause {
+    /// The stored reason. A hidden record is hidden by a redacted source, so it
+    /// shares that reason and needs no new schema value.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::MemberRemoved => "member_removed",
+            Self::SourceRedacted | Self::HiddenRecord => "source_redacted",
+        }
+    }
+}
+
+type PartitionedOps<'a> = (Vec<&'a StoredOp>, Vec<(&'a StoredOp, WithheldCause)>);
+
+/// Separates the ops of a generation to apply from the ops to withhold: those
+/// that would touch a hidden record and, in a draft package, those citing a
+/// removed (`discarded_sources`) or forgotten chat. An op that only makes sense
+/// on top of a withheld one is withheld with it, so the rest always applies.
+/// Outside a package a forgotten citation still refuses the whole publish (see
+/// `publish_generation`), so it is not partitioned here.
+fn partition_ops<'a>(
+    db: &Connection,
+    ops: &'a [StoredOp],
+    topic_id: &str,
+    is_package: bool,
+    discarded_sources: &std::collections::HashSet<String>,
+) -> Result<PartitionedOps<'a>> {
+    let hidden = HiddenCuratedRecords::load(db, topic_id)?;
+    let mut rev_stmt =
+        db.prepare_cached("SELECT current_rev FROM curated_nodes WHERE canonical_key=?1")?;
+    let mut edge_stmt = db.prepare_cached(
+        "SELECT EXISTS(
+           SELECT 1 FROM curated_edges e
+           JOIN curated_nodes f ON f.id=e.from_node_id
+           JOIN curated_nodes t ON t.id=e.to_node_id
+           WHERE f.canonical_key=?1 AND e.rel=?2 AND t.canonical_key=?3 AND e.status='active')",
+    )?;
+    // Revisions as they stand after the ops kept so far; `None` = no such node.
+    let mut revs: HashMap<String, Option<i64>> = HashMap::new();
+    let mut withheld_nodes: HashMap<String, WithheldCause> = HashMap::new();
+    let mut withheld_edges: HashMap<EdgeKey, WithheldCause> = HashMap::new();
+    // Alias ownership in the topic after the ops kept so far.
+    let mut alias_owner: HashMap<String, String> = HashMap::new();
+    let mut aliases_of: HashMap<String, Vec<String>> = HashMap::new();
+    let mut alias_stmt = db.prepare(
+        "SELECT a.alias, n.canonical_key FROM curated_node_aliases a
+         JOIN curated_nodes n ON n.id=a.node_id WHERE a.topic_id=?1",
+    )?;
+    let mut alias_rows = alias_stmt.query([topic_id])?;
+    while let Some(row) = alias_rows.next()? {
+        let (alias, key): (String, String) = (row.get(0)?, row.get(1)?);
+        aliases_of
+            .entry(key.clone())
+            .or_default()
+            .push(alias.clone());
+        alias_owner.insert(alias, key);
+    }
+    let mut apply: Vec<&StoredOp> = Vec::with_capacity(ops.len());
+    let mut withheld: Vec<(&StoredOp, WithheldCause)> = Vec::new();
+    for op in ops {
+        // (node written, its base revision), nodes that must exist, edge.
+        let (written, needs, edge) = match &op.record {
+            CnfRecord::Upsert { key, base_rev, .. } => {
+                (Some((canonical(key)?, *base_rev)), vec![], None)
+            }
+            CnfRecord::Patch { key, base_rev, .. } | CnfRecord::Retire { key, base_rev, .. } => {
+                let key = canonical(key)?;
+                (Some((key.clone(), *base_rev)), vec![key], None)
+            }
+            CnfRecord::Supersede {
+                key,
+                supersedes,
+                base_rev,
+                ..
+            } => {
+                let edge = edge_key(key, CuratedEdgeRel::Supersedes, supersedes)?;
+                (
+                    Some((edge.0.clone(), *base_rev)),
+                    vec![edge.2.clone()],
+                    Some(edge),
+                )
+            }
+            CnfRecord::Link { from, rel, to, .. } | CnfRecord::Unlink { from, rel, to, .. } => {
+                let edge = edge_key(from, *rel, to)?;
+                (None, vec![edge.0.clone(), edge.2.clone()], Some(edge))
+            }
+        };
+        for key in needs.iter().chain(written.iter().map(|(key, _)| key)) {
+            if !revs.contains_key(key) {
+                let rev = rev_stmt.query_row([key], |r| r.get(0)).optional()?;
+                revs.insert(key.clone(), rev);
+            }
+        }
+
+        let mut cause = None;
+        if is_package {
+            for ev in op.record.evidence() {
+                if discarded_sources.contains(&ev.src) {
+                    cause = Some(WithheldCause::MemberRemoved);
+                    break;
+                }
+                if crate::source_redaction::source_is_redacted(db, &ev.src)? {
+                    cause = Some(WithheldCause::SourceRedacted);
+                }
+            }
+        }
+        if cause.is_none() && hidden.touched_by(&op.record)? {
+            cause = Some(WithheldCause::HiddenRecord);
+        }
+        // A node this op needs was never created because its op was withheld.
+        for key in &needs {
+            if cause.is_none() && revs[key].is_none() {
+                cause = withheld_nodes.get(key).copied();
+            }
+        }
+        // It builds on a revision that a withheld op would have made.
+        if let Some((key, base_rev)) = &written {
+            if cause.is_none() && revs[key].unwrap_or(0) != *base_rev {
+                cause = withheld_nodes.get(key).copied();
+            }
+        }
+        // It takes an alias that a withheld op would have given up.
+        let new_aliases = match &op.record {
+            CnfRecord::Upsert { aliases, .. } | CnfRecord::Supersede { aliases, .. } => {
+                Some(normalize_aliases(aliases)?)
+            }
+            CnfRecord::Patch { aliases, .. } => {
+                aliases.as_deref().map(normalize_aliases).transpose()?
+            }
+            _ => None,
+        };
+        if let (Some((key, _)), Some(aliases)) = (&written, &new_aliases) {
+            for owner in aliases.iter().filter_map(|alias| alias_owner.get(alias)) {
+                if cause.is_none() && owner != key {
+                    cause = withheld_nodes.get(owner).copied();
+                }
+            }
+        }
+        // It removes a link that a withheld op would have made.
+        if let (None, CnfRecord::Unlink { .. }, Some(edge)) = (cause, &op.record, &edge) {
+            if let Some(earlier) = withheld_edges.get(edge) {
+                let active: bool =
+                    edge_stmt.query_row(params![edge.0, edge.1, edge.2], |r| r.get(0))?;
+                if !active {
+                    cause = Some(*earlier);
+                }
+            }
+        }
+
+        // A supersedes link also gives the replaced node a new revision.
+        let replaces = edge
+            .as_ref()
+            .filter(|edge| {
+                edge.1 == CuratedEdgeRel::Supersedes.as_str()
+                    && !matches!(op.record, CnfRecord::Unlink { .. })
+            })
+            .map(|edge| edge.2.clone());
+        if let Some(cause) = cause {
+            for key in written.map(|(key, _)| key).into_iter().chain(replaces) {
+                withheld_nodes.entry(key).or_insert(cause);
+            }
+            if let (false, Some(edge)) = (matches!(op.record, CnfRecord::Unlink { .. }), edge) {
+                withheld_edges.entry(edge).or_insert(cause);
+            }
+            withheld.push((op, cause));
+            continue;
+        }
+        if let Some((key, base_rev)) = written {
+            if let Some(aliases) = new_aliases {
+                for alias in aliases_of.remove(&key).unwrap_or_default() {
+                    alias_owner.remove(&alias);
+                }
+                for alias in &aliases {
+                    alias_owner.insert(alias.clone(), key.clone());
+                }
+                aliases_of.insert(key.clone(), aliases);
+            }
+            revs.insert(key, Some(base_rev + 1));
+        }
+        if let Some(Some(rev)) = replaces.and_then(|key| revs.get_mut(&key)) {
+            *rev += 1;
+        }
+        apply.push(op);
+    }
+    Ok((apply, withheld))
+}
+
+/// Staged ops of `generation`, by `(shard_id, seq)`, that publish will leave
+/// out, with the cause. The same partition `publish_generation` applies.
+pub(crate) fn withheld_op_causes(
     db: &Connection,
     generation: &CurationGeneration,
-) -> Result<std::collections::HashSet<(String, i64)>> {
+    is_package: bool,
+) -> Result<HashMap<(String, i64), WithheldCause>> {
     let mut mem_stmt = db.prepare(
         "SELECT member_id FROM topic_memberships
          WHERE staged_generation_id=?1 AND member_kind='source' AND status='discarded'",
@@ -3115,14 +3356,16 @@ pub(crate) fn package_withheld_op_keys(
         .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
     drop(mem_stmt);
     let ops = load_generation_ops(db, generation)?;
-    let mut key_stmt =
-        db.prepare_cached("SELECT EXISTS(SELECT 1 FROM curated_nodes WHERE canonical_key=?1)")?;
-    let (_, withheld) = partition_package_op_reasons(db, &ops, &discarded_sources, &mut |k| {
-        key_stmt.query_row([k], |r| r.get(0)).map_err(Into::into)
-    })?;
+    let (_, withheld) = partition_ops(
+        db,
+        &ops,
+        &generation.topic_id,
+        is_package,
+        &discarded_sources,
+    )?;
     Ok(withheld
         .into_iter()
-        .map(|(op, _)| (op.shard_id.clone(), op.seq))
+        .map(|(op, cause)| ((op.shard_id.clone(), op.seq), cause))
         .collect())
 }
 
@@ -3130,8 +3373,10 @@ impl StateStore {
     /// Publishes a staged generation atomically into the accepted curated store.
     /// For draft packages, also promotes the staged topic and non-removed,
     /// non-redacted memberships, withholding ops that cite removed or forgotten
-    /// chats and refusing (without mutating anything) if the topic slug is now
-    /// taken by another active topic.
+    /// chats. Any generation withholds ops that would touch a record hidden by a
+    /// forgotten chat, whenever it was staged or the chat was forgotten. Refuses
+    /// (without mutating anything) if the topic slug is now taken by another
+    /// active topic.
     pub fn publish_generation(&self, generation_id: &str) -> Result<PublishedGenerationReceipt> {
         valid_id(generation_id)?;
         let mut db = self.connection()?;
@@ -3226,20 +3471,13 @@ impl StateStore {
         }
 
         let mut state = load_published_projection_from_db(&tx)?;
-        let (ops_to_apply, withheld_ops) = if is_package {
-            partition_package_op_reasons(&tx, &ops, &discarded_sources, &mut |k| {
-                Ok(state.nodes_by_key.contains_key(k))
-            })?
-        } else {
-            let mut apply = Vec::with_capacity(ops.len());
-            for op in &ops {
-                for ev in op.record.evidence() {
-                    crate::source_redaction::assert_source_not_redacted(&tx, &ev.src)?;
-                }
-                apply.push(op);
+        if !is_package {
+            for ev in ops.iter().flat_map(|op| op.record.evidence()) {
+                crate::source_redaction::assert_source_not_redacted(&tx, &ev.src)?;
             }
-            (apply, Vec::new())
-        };
+        }
+        let (ops_to_apply, withheld_ops) =
+            partition_ops(&tx, &ops, &topic.id, is_package, &discarded_sources)?;
 
         let mut min_clock = ops
             .iter()
@@ -3296,11 +3534,11 @@ impl StateStore {
             }
         }
 
-        for (op, reason) in &withheld_ops {
+        for (op, cause) in &withheld_ops {
             tx.execute(
                 "INSERT INTO curated_published_withheld_ops(generation_id,shard_id,seq,reason)
                  VALUES(?1,?2,?3,?4)",
-                params![generation_id, op.shard_id, op.seq, reason],
+                params![generation_id, op.shard_id, op.seq, cause.reason()],
             )?;
         }
 

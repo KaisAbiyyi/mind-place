@@ -140,3 +140,9 @@ changed. Old revisions remain readable for audit.
 - A worker cannot cite a source the plan did not hand out, so a poisoned record cannot pull in
   unrelated private material.
 - Accepted nodes are `asserted_by=model` with the run id, model id and generation recorded.
+- Notes and links that rest on a forgotten chat are absent from every answer to a submission, as they
+  are from reads. A new item that overlaps with one is accepted like any other and left out when the
+  owner publishes, also when the chat was forgotten after the draft was staged. The stored record does
+  not change, operations that depend on the left-out one go with it, and the rest is published. The
+  review shows the owner a count and a general reason, without a title or key. The submitting app is
+  not told: that the item never appears is the only signal left, as when the owner discards a draft.

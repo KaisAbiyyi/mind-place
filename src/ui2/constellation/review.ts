@@ -606,13 +606,15 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
       }
     }
 
-    if ((data.withheld ?? 0) > 0) {
+    const heldBack = data.held_back ?? 0;
+    const citesForgotten = (data.withheld ?? 0) - heldBack;
+    if (citesForgotten > 0) {
       if (isPkg) {
         root.append(
           createUi2Banner(doc, {
             tone: "warn",
             title: i18n.t("constellation.review.packageWithheldTitle", {
-              count: summaryCount(i18n, data.withheld),
+              count: summaryCount(i18n, citesForgotten),
             }),
             message: i18n.t("constellation.review.packageWithheldBody"),
           }),
@@ -626,6 +628,23 @@ export function createReviewView(deps: ReviewDeps, pending: readonly StagedSumma
           }),
         );
       }
+    }
+
+    // Says that something was left out, never what it touched. A legacy draft
+    // that is blocked anyway only needs the banner above.
+    if (heldBack > 0 && (isPkg || citesForgotten === 0)) {
+      const nothingLeft = !isPkg && data.total === heldBack;
+      root.append(
+        createUi2Banner(doc, {
+          tone: "warn",
+          title: i18n.t(
+            nothingLeft ? "constellation.review.heldBackAllTitle" : "constellation.review.heldBackTitle",
+          ),
+          message: nothingLeft
+            ? i18n.t("constellation.review.heldBackAll")
+            : i18n.t("constellation.review.heldBack", { count: i18n.formatNumber(heldBack) }),
+        }),
+      );
     }
 
     if (!data.can_publish && data.conflict_count > 0) {

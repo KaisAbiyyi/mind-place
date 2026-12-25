@@ -185,6 +185,8 @@ export interface StagedReview {
   conflict_count: number;
   exception_total: number;
   withheld: number;
+  /** Part of `withheld` left out only because it touches a hidden record. */
+  held_back?: number;
   exceptions: ReviewItem[];
   exceptions_truncated: boolean;
   sample: ReviewItem[];

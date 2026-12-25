@@ -3,6 +3,8 @@
 // with a mocked native layer and synthetic data.
 // Output: docs/ui/evidence/mp-r1-wp05a/.
 // Usage: node scripts/ui2-wp05a-visual.mjs [outDir]  (CHROMIUM_PATH optional)
+// `--held-back` renders only the held-back suggestions states, into
+// docs/ui/evidence/curation-held-back/ unless outDir is given.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,9 +12,11 @@ import { chromium } from "@playwright/test";
 import { createServer } from "vite";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const outDir = process.argv[2]
-  ? path.resolve(process.argv[2])
-  : path.join(rootDir, "docs", "ui", "evidence", "mp-r1-wp05a");
+const heldBackOnly = process.argv.includes("--held-back");
+const outArg = process.argv.slice(2).find((arg) => !arg.startsWith("--"));
+const outDir = outArg
+  ? path.resolve(outArg)
+  : path.join(rootDir, "docs", "ui", "evidence", heldBackOnly ? "curation-held-back" : "mp-r1-wp05a");
 
 const PAGE_HTML = `<!DOCTYPE html>
 <html lang="en" data-theme="light" data-density="comfortable">
@@ -79,6 +83,29 @@ const PAGE_HTML = `<!DOCTYPE html>
     ];
 
     function buildReview() {
+      if (variant === "held-back-all") {
+        return {
+          generation_id: "gen:held-back-all",
+          topic_slug: "sibambo",
+          topic_name: "Sibambo",
+          asserted_by: "model",
+          created_at_ms: 1796650800000,
+          total: 2,
+          counts: { new: 0, changed: 0, replaced: 0, removed: 0, linked: 0, unlinked: 0 },
+          conflict_count: 0,
+          exception_total: 0,
+          withheld: 2,
+          held_back: 2,
+          exceptions: [],
+          exceptions_truncated: false,
+          sample: [],
+          can_publish: false,
+          staged_by_display_name: "Claude Code",
+          topic_is_new: false,
+          is_package: false,
+          package_members: [],
+        };
+      }
       if (isAllForgotten) {
         return {
           generation_id: "gen:pkg-all-forgotten",
@@ -133,10 +160,11 @@ const PAGE_HTML = `<!DOCTYPE html>
         asserted_by: "model",
         created_at_ms: 1796650800000,
         total: 6,
-        counts: { new: removedSecond ? 3 : 5, changed: 0, replaced: 0, removed: 0, linked: 1, unlinked: 0 },
+        counts: { new: removedSecond || variant === "held-back" ? 3 : 5, changed: 0, replaced: 0, removed: 0, linked: 1, unlinked: 0 },
         conflict_count: 0,
         exception_total: 1,
-        withheld: removedSecond ? 2 : 0,
+        withheld: removedSecond || variant === "held-back" ? 2 : 0,
+        held_back: variant === "held-back" ? 2 : 0,
         exceptions: [
           item("s:1", "new", "question", "Confirm deadline for quarterly filing", { reasons: ["low_confidence"], confidence: 0.35 }),
         ],
@@ -288,6 +316,20 @@ async function openPage(context, query) {
 try {
   for (const theme of ["light", "dark"]) {
     for (const locale of ["en", "id"]) {
+      if (heldBackOnly) {
+        for (const vp of viewports) {
+          for (const variant of ["held-back", "held-back-all"]) {
+            const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme: theme });
+            const { page, problems } = await openPage(context, `route=/constellation&variant=${variant}&theme=${theme}&locale=${locale}`);
+            await page.getByRole("button", { name: /^(Review|Tinjau)$/ }).click();
+            await page.waitForSelector(".ui2-banner-warn", { timeout: 30000 });
+            await shot(page, `${variant}-${theme}-${locale}-${vp.name}.png`);
+            if (problems.length > 0) throw new Error(`${variant} errors ${theme}/${locale}/${vp.name}: ${problems.join(" | ")}`);
+            await context.close();
+          }
+        }
+        continue;
+      }
       for (const vp of viewports) {
         // B1: Connections (local apps read all chats; hosted tunnel stays default deny).
         {

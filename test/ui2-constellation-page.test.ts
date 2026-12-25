@@ -490,6 +490,43 @@ test("items that cite forgotten chats are reported as hidden and block accepting
   assert.equal(r.button("Accept these changes")!.disabled, true);
 });
 
+test("suggestions held back for a hidden record are reported without detail and do not block the rest", async () => {
+  const r = rig({ staged: STAGED, review: reviewFixture({ withheld: 2, held_back: 2 }) });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  const text = () => r.page.element.textContent ?? "";
+  assert.match(text(), /Some suggestions will be left out/);
+  assert.match(text(), /The rest is not affected\. Left out: 2\./);
+  assert.doesNotMatch(text(), /Some items are hidden|cannot be accepted/);
+  assert.equal(r.button("Accept these changes")!.disabled, false);
+  r.i18n.setLocale("id");
+  assert.match(text(), /Sebagian saran tidak akan disertakan/);
+});
+
+test("a draft with only held-back suggestions says there is nothing to accept", async () => {
+  const r = rig({
+    staged: STAGED,
+    review: reviewFixture({ total: 2, withheld: 2, held_back: 2, exceptions: [], sample: [], can_publish: false }),
+  });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  assert.match(r.page.element.textContent ?? "", /Nothing left to accept/);
+  assert.equal(r.button("Accept these changes")!.disabled, true);
+  assert.equal(r.button("Discard")!.disabled, false);
+});
+
+test("a package counts summaries citing forgotten chats apart from held-back ones", async () => {
+  const r = rig({ staged: STAGED, review: reviewFixture({ withheld: 3, held_back: 2, is_package: true, package_members: [] }) });
+  await r.settle();
+  r.button("Review")!.click();
+  await r.settle();
+  assert.match(r.page.element.textContent ?? "", /1 summary will be withheld/);
+  assert.match(r.page.element.textContent ?? "", /Left out: 2\./);
+  assert.equal(r.button("Publish package")!.disabled, false);
+});
+
 test("a failed decision changes nothing on screen and says so; Back leaves without deciding", async () => {
   const r = rig({ staged: STAGED, decision: "fail" });
   await r.settle();

@@ -1083,7 +1083,12 @@ pub fn ingest_curation_submissions(
     }
 
     let snapshot = state
-        .published_topic_curation_snapshot(&request.plan.topic_id)
+        .published_topic_curation_snapshot_scoped(
+            &request.plan.topic_id,
+            caller_allow_set
+                .as_ref()
+                .map_or(SourceScope::All, SourceScope::Only),
+        )
         .map_err(map_coverage_error)?;
     if snapshot.topic.id != request.plan.topic_id || snapshot.topic.slug != request.plan.topic_slug
     {
@@ -2381,6 +2386,10 @@ pub(crate) fn map_stage_error(err: StateError) -> IntegrationError {
 /// later submit converges against (and conflicts with) what earlier submits
 /// of the same run staged. The op log is append-only, so convergence across
 /// calls is expressed as conflicts/patches, never as rewrites.
+///
+/// A staged change can outlive the visibility of the record it changes, when a
+/// chat is forgotten after it was staged. The hidden record stays absent here;
+/// publishing holds that change back.
 fn overlay_staged_ops(
     snapshot: &PublishedTopicSnapshot,
     staged: &[mind_place_state::StagedRunRecord],
@@ -2440,14 +2449,15 @@ fn overlay_staged_ops(
                     supersedes, key, ..
                 } = &item.record
                 {
-                    let old = out.nodes_by_key.get_mut(supersedes).ok_or_else(corrupt)?;
-                    old.status = CuratedNodeStatus::Superseded;
-                    old.current_rev += 1;
-                    out.active_edges.insert((
-                        key.clone(),
-                        CuratedEdgeRel::Supersedes,
-                        supersedes.clone(),
-                    ));
+                    if let Some(old) = out.nodes_by_key.get_mut(supersedes) {
+                        old.status = CuratedNodeStatus::Superseded;
+                        old.current_rev += 1;
+                        out.active_edges.insert((
+                            key.clone(),
+                            CuratedEdgeRel::Supersedes,
+                            supersedes.clone(),
+                        ));
+                    }
                 }
             }
             CnfRecord::Patch {
@@ -2459,7 +2469,9 @@ fn overlay_staged_ops(
                 aliases,
                 ..
             } => {
-                let head = out.nodes_by_key.get_mut(key).ok_or_else(corrupt)?;
+                let Some(head) = out.nodes_by_key.get_mut(key) else {
+                    continue;
+                };
                 head.current_rev += 1;
                 if let Some(title) = title {
                     head.title = title.trim().to_owned();
@@ -2477,12 +2489,18 @@ fn overlay_staged_ops(
                 }
             }
             CnfRecord::Retire { key, .. } => {
-                let head = out.nodes_by_key.get_mut(key).ok_or_else(corrupt)?;
-                head.status = CuratedNodeStatus::Retired;
-                head.current_rev += 1;
+                if let Some(head) = out.nodes_by_key.get_mut(key) {
+                    head.status = CuratedNodeStatus::Retired;
+                    head.current_rev += 1;
+                }
             }
             CnfRecord::Link { from, rel, to, .. } => {
-                out.active_edges.insert((from.clone(), *rel, to.clone()));
+                let known = |key: &String| {
+                    out.nodes_by_key.contains_key(key) || out.other_topic_keys.contains(key)
+                };
+                if known(from) && known(to) {
+                    out.active_edges.insert((from.clone(), *rel, to.clone()));
+                }
             }
             CnfRecord::Unlink { from, rel, to, .. } => {
                 out.active_edges.remove(&(from.clone(), *rel, to.clone()));
@@ -2542,7 +2560,7 @@ pub fn stage_curation_run_submission(
         return Err(IntegrationError::CurationRunClosed);
     }
     let snapshot = state
-        .curation_snapshot_for_run(input.client_id, &plan.run_id)
+        .curation_snapshot_for_run(input.client_id, &plan.run_id, coverage_scope)
         .map_err(map_coverage_error)?;
     if snapshot.topic.id != plan.topic_id || snapshot.topic.slug != plan.topic_slug {
         return Err(IntegrationError::InvalidArguments);
