@@ -1,10 +1,10 @@
 //! MP-R1-WP07: Constellation projection, node detail and staged-generation review.
 use mind_place_state::{
-    AssertionSource, CnfRecord, ConstellationQuery, CuratedEdgeRel, CuratedMemoryQuery,
-    CuratedNodeKind, CuratedNodeStatus, CurationProfile, EvidenceSpan, NewCurationGeneration,
-    NewTopic, ReviewChange, ReviewReason, SourceDescriptor, SourceKey, StateStore,
-    CONSTELLATION_MAX_EDGES, CONSTELLATION_MAX_NODES, MEMORY_FIND_MAX_CHARS, MEMORY_LIST_MAX_ITEMS,
-    REVIEW_MAX_EXCEPTIONS, REVIEW_SAMPLE_SIZE,
+    AssertionSource, CnfRecord, ConstellationGraph, ConstellationQuery, CuratedEdgeRel,
+    CuratedMemoryQuery, CuratedNodeKind, CuratedNodeStatus, CurationProfile, EvidenceSpan,
+    NewCurationGeneration, NewTopic, ReviewChange, ReviewReason, SourceDescriptor, SourceKey,
+    StateStore, CONSTELLATION_MAX_EDGES, CONSTELLATION_MAX_NODES, MEMORY_FIND_MAX_CHARS,
+    MEMORY_LIST_MAX_ITEMS, REVIEW_MAX_EXCEPTIONS, REVIEW_SAMPLE_SIZE,
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -463,6 +463,7 @@ fn redacted_sources_remove_nodes_edges_counts_and_detail() {
         .unwrap();
     assert_eq!(before.nodes.len(), 2);
     assert_eq!(before.edges.len(), 1);
+    assert!(before.nodes.iter().all(|n| n.degree == 1));
 
     tombstone(&fx.path, &fx.s2);
     let after = fx
@@ -472,6 +473,8 @@ fn redacted_sources_remove_nodes_edges_counts_and_detail() {
     assert_eq!(after.nodes.len(), 1);
     assert_eq!(after.nodes[0].title, "Public fact");
     assert!(after.edges.is_empty());
+    // The visible note must not keep counting its link to the hidden one.
+    assert_eq!(after.nodes[0].degree, 0);
     assert_eq!(after.topics[0].node_count, 1);
     assert!(fx
         .db
@@ -493,6 +496,192 @@ fn redacted_sources_remove_nodes_edges_counts_and_detail() {
         .unwrap();
     assert!(gone.nodes.is_empty() && gone.topics.is_empty());
     assert!(gone.store_empty);
+}
+
+fn fact(name: &str, src: &str) -> CnfRecord {
+    upsert(
+        &format!("sibambo/fact/{name}"),
+        CuratedNodeKind::Fact,
+        name,
+        src,
+        0,
+    )
+}
+
+fn default_graph(fx: &Fixture) -> ConstellationGraph {
+    fx.db
+        .constellation_graph(&ConstellationQuery::default())
+        .unwrap()
+}
+
+/// Holds whenever nothing was cut: a note counts exactly the links drawn on it.
+fn assert_degree_matches_edges(graph: &ConstellationGraph) {
+    assert!(!graph.truncated);
+    for node in &graph.nodes {
+        let drawn = graph
+            .edges
+            .iter()
+            .filter(|e| e.from_key == node.key || e.to_key == node.key)
+            .count();
+        assert_eq!(node.degree, drawn, "{}", node.key);
+    }
+}
+
+#[test]
+fn hidden_links_change_neither_note_order_nor_which_notes_survive_truncation() {
+    let fx = fixture();
+    let total = CONSTELLATION_MAX_NODES + 4;
+    let item = |i: usize| format!("item-{i:03}");
+    let key = |i: usize| format!("sibambo/fact/{}", item(i));
+    let mut records: Vec<CnfRecord> = (0..total).map(|i| fact(&item(i), &fx.s1)).collect();
+    records.push(fact("private", &fx.s2));
+    // Hidden because the note at the other end cites the forgotten chat.
+    records.push(link(
+        &key(0),
+        CuratedEdgeRel::RelatedTo,
+        "sibambo/fact/private",
+        &fx.s1,
+    ));
+    // Hidden because the link's own evidence cites it; both ends stay visible.
+    records.push(link(&key(1), CuratedEdgeRel::RelatedTo, &key(2), &fx.s2));
+    publish(&fx.db, "gen:order", "topic:sibambo", &records);
+
+    // While everything is visible the links lift the three oldest notes, which
+    // the limit would otherwise cut, to the top.
+    let before = default_graph(&fx);
+    assert!(before.nodes[..4].iter().all(|n| n.degree == 1));
+    for i in 0..3 {
+        assert!(before.nodes[..4].iter().any(|n| n.key == key(i)));
+    }
+
+    tombstone(&fx.path, &fx.s2);
+    let after = default_graph(&fx);
+    assert!(after.truncated);
+    assert!(after.edges.is_empty());
+    assert!(after.nodes.iter().all(|n| n.degree == 0));
+    // Exactly the order of a store that never held a link: newest first, so the
+    // oldest notes are the ones cut.
+    let keys: Vec<String> = after.nodes.iter().map(|n| n.key.clone()).collect();
+    let expected: Vec<String> = (4..total).rev().map(key).collect();
+    assert_eq!(keys, expected);
+}
+
+#[test]
+fn degree_equals_the_visible_links_of_a_note_when_nothing_is_cut() {
+    let fx = fixture();
+    let rel = CuratedEdgeRel::RelatedTo;
+    publish(
+        &fx.db,
+        "gen:garden",
+        "topic:garden",
+        &[upsert(
+            "garden/fact/soil",
+            CuratedNodeKind::Fact,
+            "Soil",
+            &fx.s1,
+            0,
+        )],
+    );
+    publish(
+        &fx.db,
+        "gen:1",
+        "topic:sibambo",
+        &[
+            fact("hub", &fx.s1),
+            fact("old", &fx.s1),
+            fact("leaf", &fx.s1),
+            fact("retired", &fx.s1),
+            fact("private", &fx.s2),
+            // Two different relations between the same pair are two links.
+            link("sibambo/fact/hub", rel, "sibambo/fact/leaf", &fx.s1),
+            link(
+                "sibambo/fact/hub",
+                CuratedEdgeRel::Supports,
+                "sibambo/fact/leaf",
+                &fx.s1,
+            ),
+            link("sibambo/fact/hub", rel, "garden/fact/soil", &fx.s1),
+            link("sibambo/fact/hub", rel, "sibambo/fact/retired", &fx.s1),
+            link("sibambo/fact/hub", rel, "sibambo/fact/private", &fx.s1),
+            link("sibambo/fact/leaf", rel, "sibambo/fact/old", &fx.s2),
+            link("sibambo/fact/leaf", rel, "garden/fact/soil", &fx.s1),
+        ],
+    );
+    publish(
+        &fx.db,
+        "gen:2",
+        "topic:sibambo",
+        &[
+            CnfRecord::Retire {
+                key: "sibambo/fact/retired".into(),
+                reason: None,
+                evidence: vec![span(&fx.s1, 5, None)],
+                base_rev: 1,
+            },
+            CnfRecord::Unlink {
+                from: "sibambo/fact/leaf".into(),
+                rel,
+                to: "garden/fact/soil".into(),
+                evidence: vec![span(&fx.s1, 6, None)],
+            },
+            link(
+                "sibambo/fact/hub",
+                CuratedEdgeRel::Supersedes,
+                "sibambo/fact/old",
+                &fx.s1,
+            ),
+        ],
+    );
+    let degree = |graph: &ConstellationGraph, name: &str| {
+        graph
+            .nodes
+            .iter()
+            .find(|n| n.key.ends_with(&format!("/{name}")))
+            .unwrap()
+            .degree
+    };
+
+    let before = default_graph(&fx);
+    assert_degree_matches_edges(&before);
+    // leaf x2, soil, private, old; the retired note is not on the map. The
+    // stored `supersedes` link and the implicit one count once together.
+    assert_eq!(degree(&before, "hub"), 5);
+
+    tombstone(&fx.path, &fx.s2);
+    let after = default_graph(&fx);
+    assert_degree_matches_edges(&after);
+    assert_eq!(degree(&after, "hub"), 4);
+    assert_eq!(degree(&after, "leaf"), 2);
+    assert_eq!(degree(&after, "old"), 1);
+    assert_eq!(degree(&after, "soil"), 1);
+
+    // Without the stored link the replacement is still drawn, so it still counts.
+    publish(
+        &fx.db,
+        "gen:3",
+        "topic:sibambo",
+        &[CnfRecord::Unlink {
+            from: "sibambo/fact/hub".into(),
+            rel: CuratedEdgeRel::Supersedes,
+            to: "sibambo/fact/old".into(),
+            evidence: vec![span(&fx.s1, 7, None)],
+        }],
+    );
+    let implicit = default_graph(&fx);
+    assert_degree_matches_edges(&implicit);
+    assert_eq!(degree(&implicit, "hub"), 4);
+    assert_eq!(degree(&implicit, "old"), 1);
+
+    // A topic filter draws fewer notes but does not change what a note counts.
+    let garden = fx
+        .db
+        .constellation_graph(&ConstellationQuery {
+            topic_slug: Some("garden"),
+            find: None,
+        })
+        .unwrap();
+    assert!(garden.edges.is_empty());
+    assert_eq!(degree(&garden, "soil"), 1);
 }
 
 #[test]
