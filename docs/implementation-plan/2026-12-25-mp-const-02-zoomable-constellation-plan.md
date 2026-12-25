@@ -1,6 +1,6 @@
 # MP-CONST-02: Constellation stage 1, a zoomable and readable map
 
-Status: implementation plan by a planner-class model (Claude Opus 5.6), 2026-12-25. Not an acceptance claim. No product code has been written. Revised the same day after testing its assumptions with throwaway scripts and synthetic data (section 6), and again after the independent review of `c2e536db`.
+Status: implementation plan by a planner-class model (Claude Opus 5.6), 2026-12-25. Not an acceptance claim. No product code has been written. Revised the same day after testing its assumptions with throwaway scripts and synthetic data (section 6), and again after the independent reviews of `c2e536db` and `5b10348f`.
 
 - **Notion card:** `MP-CONST-02 · Constellation stage 1: zoomable, readable map`
 - **Base:** `integration/r1-curation` at `ec549aa6688053cc790de888343c972c74c4c73d`. Rebase onto wherever that work lands after WP10.
@@ -44,14 +44,16 @@ Reference: the prototype the owner approved on 2026-12-25, with its colour switc
    - Each note gets a home position from a hash of its key, and a weak pull back to that home. A hash start without the pull was tested and rejected: one new note then moved half of the others by 8 to 9% of the topic's radius or more. Do not seed by list index either, because a new note shifts every index after it.
    - The topic's base radius uses size steps (each 1.5 times the last), not the exact count. A topic that crosses a step is laid out again at the new scale; that is expected.
    - Filtering dims or hides notes; it never moves them.
-6. **Notes are grouped by topic, and topics keep their places.** Each topic is laid out on its own and gets an equal-sized place, as large as the biggest topic needs. Places are filled outward from the centre in the order the topics were created (then slug). The backend returns topics with that order number. In a test with the owner's ten topic sizes, a new topic or a growing smaller topic moved no other topic; packing by size, the earlier idea, moved up to eight of ten. When the biggest topic crosses a size step the whole map scales up in the same arrangement. Removing a topic may move the later ones; that is accepted. The cost is a map about 20% wider.
+6. **Notes are grouped by topic, and topics keep their places.** Each topic is laid out on its own and gets an equal-sized place, as large as the biggest topic needs. Places are filled outward from the centre in the order the topics were first published: the earliest `published_at_ms` of a published generation, then slug. Do not use the topic's creation time; that is set when an AI app proposes it, so a topic published late would push others aside. In a test with the owner's ten topic sizes, a new topic or a growing smaller topic moved no other topic; packing by size, the earlier idea, moved up to eight of ten. When the biggest topic crosses a size step the whole map scales up in the same arrangement. Removing a topic may move the later ones; that is accepted. The cost is a map about 20% wider for those ten sizes, and much more when one topic is huge and many are tiny (section 8).
+   - The backend returns the topics already in this order, without an order number, because a gap in the numbers would reveal a topic whose notes were all forgotten.
+   - Every topic that has a drawn note gets a place, also when it holds only replaced notes or falls outside the 200 listed topics. The existing list omits those, so add a separate ordered list of the slugs of all drawn topics.
 7. **Layout must not freeze the page.** Repulsion uses a spatial grid with a cutoff instead of comparing every pair, and work is split into slices of at most 8 ms. Grid cells must grow with the drawn area so that far-off notes cannot create a huge grid. No Web Worker: the measurements do not call for one.
 8. **The list stays** as the accessible alternative and the default on narrow windows. It is paged, 100 rows at a time, because 1,178 rows at once breaks the "paginate or virtualize" rule.
 9. **Counts must agree.** Today the topic count covers active notes only, while the map also draws replaced ones. The number beside a topic name stays "active notes"; the screen reader text and tests must not claim it is the number of dots.
 10. **Truncation keeps a sensible part.** Notes are cut by the existing order: active first, then most linked. Links are cut in key order, which is arbitrary, so the page says when links are missing.
 11. **Forgotten chats leave no trace, including in link counts.** Notes, topic counts and returned links already exclude forgotten evidence before counting and truncating. `degree` does not, and it drives order, truncation, dot size and which titles appear first. Step 0 fixes that before the map relies on it.
 12. **Access and Lock stay as they are.** The command stays desktop-only and uses the same unlock and disclosure path. Lock must destroy the canvas, the loaded graph, the layout job and the label cache.
-13. **Moving the map draws fewer links on very large maps.** Up to 2,000 links are drawn while moving, chosen by the higher `degree` of their two ends, then key. All of them are drawn, in slices, once the map rests. The owner's current data is far below this. Each link is its own 1 px stroke: one long path with many crossing lines was clearly slower.
+13. **Moving the map draws fewer links on very large maps.** Up to 2,000 links are drawn while moving, chosen in this order: links of the selected, focused or hovered note, then the higher `degree` of their two ends, then key. Hovering redraws under the same cap. All of them are drawn, in slices, once the map rests. The owner's current data is far below this. Each link is its own stroke, one **device** pixel wide (`1 / devicePixelRatio` in CSS pixels): one long path with many crossing lines was clearly slower.
 14. **Arrows and link names stay, but only where they help.** Selecting or hovering a note shows arrows and relation names ("Replaces", "Depends on") on its links, and the aside keeps listing them in words. The rest of the map shows plain lines. "Replaces" lines stay dashed. The hover text on a single line is dropped, because the aside says the same.
 
 ## 4. Behaviour
@@ -138,8 +140,8 @@ Files: `crates/state-core/src/curated_graph.rs`, `crates/state-core/tests/curate
 - Keep `summary` in the response for now; the aside shows it while loading. Dropping it saves about 40% (section 6), but only do so if the load target is missed.
 - No new index is expected: in a copy of the relevant tables both link directions already use one (`UNIQUE(from_node_id, rel, to_node_id)` and `idx_curated_edges_to`). Confirm on the real schema. If one is needed after all, stop and ask: that is a migration and outside this package.
 - `graph_is_bounded_and_reports_truncation` and the 2,000-note timing test assume the default limit of 120. They stay valid because the default does not change; add separate tests for the map limit.
-- Add `nodes_truncated`, `edges_truncated` and the topic order number to the response and to `types.ts`.
-- Tests: all notes returned below the limit; exact truncation at limit and limit + 1, for notes and links separately; oversized requests clamped; forgotten-evidence notes still excluded before truncation; Search's limit unchanged; read time at 5,000 notes.
+- Add `nodes_truncated`, `edges_truncated` and the ordered slugs of the drawn topics to the response and to `types.ts`.
+- Tests: all notes returned below the limit; exact truncation at limit and limit + 1, for notes and links separately; topic order follows first publication, also when an older proposal is published later; a fully forgotten topic leaves no gap; topics with only replaced notes are included; oversized requests clamped; forgotten-evidence notes still excluded before truncation; Search's limit unchanged; read time at 5,000 notes.
 
 ### Step 2: map engine (no DOM)
 
@@ -161,7 +163,7 @@ Files: new `src/ui2/constellation/map/canvas-view.ts`; `page.ts`, `graph-view.ts
 - Existing tests that must change on purpose: "find a topic and topic chips ask the backend" (now filtered in the page), "layout is deterministic, bounded and keeps every item inside the frame" (old ring layout), and tests that look for SVG notes. Replace each with an equivalent check; do not just delete it. "A slow older answer never replaces a newer one" creates its race by typing, which no longer calls the backend; rebuild it around picking a topic when notes were cut. The retry, language-switch and Review tests must keep passing.
 - Draw only when something changed, through one `requestAnimationFrame`. No idle loop.
 - Skip notes, links and labels outside the window.
-- Measure drawing at 10,000 links in WebView2 at the start of this step, before building on it. If decision 13 is not enough, lower the link limit and report it.
+- Measure drawing in WebView2, with 2,000 links at one device pixel while moving and with all 10,000, at the start of this step, before building on it. If decision 13 is not enough, lower the link limit and report it.
 - Keep the map mounted across page repaints instead of rebuilding it, as `render()` does today.
 - Lock already calls the page's `destroy()` through the shell, so that is the only teardown path to build. `destroy()` cancels frames, layout slices, observers and listeners, and drops the graph. A layout that finishes after Lock or navigation must do nothing.
 - Keyboard and screen reader: the map is one focusable element with a name and a short instruction; every note stays reachable through the list.
@@ -169,7 +171,7 @@ Files: new `src/ui2/constellation/map/canvas-view.ts`; `page.ts`, `graph-view.ts
 
 ### Step 4: evidence
 
-- Extend `scripts/ui2-constellation-visual.mjs` with a **synthetic** set of 10 topics, 1,200 notes and 400 links, including long Indonesian titles.
+- Extend `scripts/ui2-constellation-visual.mjs` with a **synthetic** set of 10 topics, 1,200 notes and 400 links, including long Indonesian titles. Add an uneven set: one topic of 1,000 notes and 20 topics of 10.
 - Screenshots: light and dark, EN and ID, wide, laptop and narrow; far, middle and close zoom; Map and List; search, focus, notes cut, links cut and empty states.
 - Look at them, fix the worst problems, at most two rounds. The prototype lets labels cover dots in dense areas; the card requires that they do not, so check dense topics at middle zoom.
 - Add a scripted pan and zoom measurement for section 6.
@@ -202,7 +204,7 @@ Measured on the owner's PC on 2026-12-25 with the prototype. These are planning 
 
 The layout, label and query rows come from Node and Python scripts, and the links were random. Real links cluster more, so tune the pull strength on data shaped like the owner's: start at 0.05 and raise it only if the target below is missed.
 
-Drawing is cheap at the owner's size, but links are the limit on very large maps: 10,000 links miss a 33 ms frame, which is why decision 13 exists. The large-canvas rows use few frames and force the picture to finish each time, so treat them as rough. Layout of one large topic was the other risk; the grid removes it at realistic sizes. The remaining unknowns are WebView2 itself, labels at full window size, and reading through the encrypted vault.
+Drawing is cheap at the owner's size, but links are the limit on very large maps: 10,000 links miss a 33 ms frame, which is why decision 13 exists. The large-canvas rows use few frames and force the picture to finish each time, so treat them as rough. 2,000 links at one device pixel were not measured. Layout of one large topic was the other risk; the grid removes it at realistic sizes. The remaining unknowns are WebView2 itself, labels at full window size, and reading through the encrypted vault.
 
 Targets, measured on the packaged Windows build with the existing `MP-UI2-L1` profile:
 
@@ -210,6 +212,7 @@ Targets, measured on the packaged Windows build with the existing `MP-UI2-L1` pr
 | --- | --- |
 | Pan and zoom, 1,200 notes / 400 links | p95 <= 16.7 ms, p99 <= 25 ms |
 | Moving, 5,000 notes / 10,000 links (at most 2,000 links drawn) | p95 <= 33 ms |
+| Hover on a resting map, same data | p95 <= 33 ms |
 | Full picture after the map rests, same data | <= 300 ms, no single block over 50 ms |
 | Page opened to first readable map, 1,200 notes | p95 <= 1,000 ms |
 | Longest block of the page during layout | <= 50 ms |
@@ -244,6 +247,7 @@ Hosted CI does not replace the last item or the packaged-build measurements. Rep
 | --- | --- |
 | The 1,200-note frame target is missed in WebView2 | Draw fewer labels while moving, then fewer links. Report before considering WebGL |
 | Opening the page is too slow | Measure query, transfer and layout separately, and fix the largest. Dropping `summary` is allowed only if the aside still has a loading state |
+| One huge topic leaves the map mostly empty | Keep equal places for topics up to 500 notes and put larger ones around the outside, also in publication order. Check the movement tests again |
 | The full-width layout looks wrong on wide screens | Keep the map wide but cap the text around it at 880 px |
 | A serious bug is found after merging | Revert the PR. Nothing is stored and nothing is migrated, so the old map returns with no data change |
 
