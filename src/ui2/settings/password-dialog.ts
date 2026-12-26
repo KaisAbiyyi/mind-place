@@ -96,7 +96,9 @@ export function createPasswordDialog(deps: PasswordDialogDeps): PasswordDialogHa
       const currentPassword = current.input.value;
       const newPassword = next.input.value;
       const repeated = again.input.value;
-      if (!currentPassword) { showError("set.pw.errCurrent"); current.input.focus(); return; }
+      if (!currentPassword) { showError("set.pw.needCurrent"); current.input.focus(); return; }
+      if (!newPassword) { showError("gate.err.needNew"); next.input.focus(); return; }
+      if (!repeated) { showError("gate.err.needAgain"); again.input.focus(); return; }
       if (!isLongEnough(newPassword)) { showError("gate.err.weak"); next.input.focus(); return; }
       if (newPassword !== repeated) { showError("gate.err.mismatch"); again.input.focus(); return; }
       current.input.value = "";

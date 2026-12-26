@@ -1,9 +1,8 @@
 import type { Invoke } from "../../reader.js";
 import type { Ui2I18nController, Ui2TranslationKey } from "../i18n/index.js";
-import { createUi2Banner, createUi2Button, createUi2Dialog, createUi2Field } from "../ui-kit/index.js";
+import { createUi2Banner, createUi2Button, createUi2Dialog } from "../ui-kit/index.js";
+import { createFolderChoice } from "./folder-choice.js";
 import { backupErrorKey, backupStamp, isFullPath, joinBackupPath } from "./types.js";
-
-const MAX_PATH_CHARS = 4096;
 
 export interface BackupDialogDeps {
   doc: Document;
@@ -35,14 +34,32 @@ export function createBackupDialog(deps: BackupDialogDeps): BackupDialogHandle {
   const { doc, i18n, invoke } = deps;
   let alive = true;
   let step: 1 | 2 | 3 = 1;
-  let parent = "";
   let stamp = backupStamp(deps.now());
   let errorKey: Ui2TranslationKey | null = null;
   const name = () => i18n.t("set.bk.folderName", { date: stamp });
 
+  const folder = createFolderChoice({
+    doc,
+    i18n,
+    invoke,
+    id: "backup",
+    hint: () => i18n.t("set.bk.folderHint", { name: name() }),
+    onTyped: () => {
+      const next = dialog.footer.querySelector<HTMLButtonElement>('[data-ui2-control="backup-next"]');
+      if (next) next.disabled = !folder.ready();
+      if (errorKey) { errorKey = null; dialog.body.querySelector("[data-ui2-error]")?.remove(); }
+    },
+    onPainted: (error) => {
+      errorKey = error;
+      if (dialog.isOpen() && step === 1) paint();
+    },
+    onPicked: () => focus("backup-next"),
+  });
+
   const dialog = createUi2Dialog(doc, {
     title: i18n.t("set.bk.title"),
     closeLabel: i18n.t("action.close"),
+    onClose: () => folder.cancel(),
   });
   dialog.dialog.classList.add("ui2-set-dialog");
   dialog.dialog.dataset.ui2Dialog = "backup";
@@ -90,28 +107,14 @@ export function createBackupDialog(deps: BackupDialogDeps): BackupDialogHandle {
     dialog.footer.replaceChildren();
     const banner = errorBanner();
     if (step === 1) {
-      const field = createUi2Field(doc, {
-        label: i18n.t("set.bk.folder"),
-        value: parent,
-        hint: i18n.t("set.bk.folderHint", { name: name() }),
-        onInput: (value) => {
-          parent = value.slice(0, MAX_PATH_CHARS);
-          next.disabled = parent.trim().length === 0;
-          if (errorKey) { errorKey = null; dialog.body.querySelector("[data-ui2-error]")?.remove(); }
-        },
-      });
-      field.input.maxLength = MAX_PATH_CHARS;
-      field.input.autocomplete = "off";
-      field.input.spellcheck = false;
-      control(field.input, "backup-folder");
-      dialog.body.append(steps(), field.element, ...(banner ? [banner] : []));
+      dialog.body.append(steps(), ...folder.nodes(), ...(banner ? [banner] : []));
       const cancel = control(createUi2Button(doc, { label: i18n.t("action.cancel"), variant: "ghost", onClick: () => dialog.close() }), "backup-cancel");
       const next = control(createUi2Button(doc, {
         label: i18n.t("set.bk.next"),
         variant: "primary",
-        disabled: parent.trim().length === 0,
+        disabled: !folder.ready(),
         onClick: () => {
-          if (!isFullPath(parent.trim())) { errorKey = "set.bk.errPath"; paint(); focus("backup-folder"); return; }
+          if (!isFullPath(folder.path())) { errorKey = "set.bk.errPath"; toFolder(); return; }
           errorKey = null;
           step = 2;
           paint();
@@ -127,7 +130,7 @@ export function createBackupDialog(deps: BackupDialogDeps): BackupDialogHandle {
         note(i18n.t("set.bk.reviewCode")),
         ...(banner ? [banner] : []),
       );
-      const back = control(createUi2Button(doc, { label: i18n.t("action.back"), variant: "ghost", onClick: () => { step = 1; errorKey = null; paint(); focus("backup-folder"); } }), "backup-back");
+      const back = control(createUi2Button(doc, { label: i18n.t("action.back"), variant: "ghost", onClick: () => { step = 1; errorKey = null; toFolder(); } }), "backup-back");
       const start = control(createUi2Button(doc, { label: i18n.t("set.bk.start"), variant: "primary", onClick: () => void run() }), "backup-start");
       dialog.footer.append(back, start);
     } else {
@@ -144,10 +147,17 @@ export function createBackupDialog(deps: BackupDialogDeps): BackupDialogHandle {
     dialog.dialog.querySelector<HTMLElement>(`[data-ui2-control="${id}"]`)?.focus();
   }
 
+  /** Paint Choose with focus where the folder was chosen or typed. */
+  function toFolder(): void {
+    const target = folder.focusId();
+    paint();
+    focus(target);
+  }
+
   async function run(): Promise<void> {
     if (step !== 2) return;
-    const folder = name();
-    const destination = joinBackupPath(parent, folder);
+    const created = name();
+    const destination = joinBackupPath(folder.path(), created);
     // The backup's generation tag comes from the clock; it is never asked for.
     const generation = Math.max(1, Math.floor(deps.now().getTime() / 1000));
     step = 3;
@@ -157,16 +167,16 @@ export function createBackupDialog(deps: BackupDialogDeps): BackupDialogHandle {
       await invoke("create_vault_online_backup", { destination, generation });
       if (!alive) return;
       step = 1;
-      parent = "";
+      folder.clear();
       errorKey = null;
       if (dialog.isOpen()) dialog.close();
-      deps.onSaved(folder);
+      deps.onSaved(created);
     } catch (error) {
       if (!alive) return;
       const key = backupErrorKey(error);
       step = key === "set.bk.errPath" ? 1 : 2;
       errorKey = key;
-      if (dialog.isOpen()) { paint(); focus(step === 1 ? "backup-folder" : "backup-start"); }
+      if (dialog.isOpen()) { if (step === 1) toFolder(); else { paint(); focus("backup-start"); } }
       else deps.onFailedClosed(key);
     }
   }
@@ -179,15 +189,17 @@ export function createBackupDialog(deps: BackupDialogDeps): BackupDialogHandle {
         errorKey = null;
         stamp = backupStamp(deps.now());
       }
+      const start = step === 3 ? "backup-close" : folder.focusId();
       paint();
       dialog.open(opener ?? null);
-      focus(step === 3 ? "backup-close" : "backup-folder");
+      focus(start);
     },
     isOpen: () => dialog.isOpen(),
     isBusy: () => step === 3,
     rebuild: () => { if (dialog.isOpen()) paint(); },
     destroy() {
       alive = false;
+      folder.cancel();
       dialog.destroy();
       dialog.backdrop.remove();
     },

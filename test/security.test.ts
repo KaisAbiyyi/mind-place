@@ -77,8 +77,9 @@ test("first run refuses mismatched confirmation without invoking initialization"
   await delay(0);
 
   assert.deepEqual(calls, ["get_security_status"]);
-  assert.equal(input.value, "");
-  assert.equal(confirm.value, "");
+  assert.equal(input.value, "correct horse battery staple", "nothing was sent, so nothing typed is lost");
+  assert.equal(confirm.value, "correct horse battery stapler");
+  assert.equal(dom.window.document.activeElement, confirm);
   assert.match(root.querySelector("#security-error")?.textContent ?? "", /entries do not match/i);
 });
 

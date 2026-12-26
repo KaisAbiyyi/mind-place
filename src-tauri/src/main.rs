@@ -90,6 +90,13 @@ struct AppState {
 }
 
 #[derive(Serialize)]
+struct OtherInstallInfo {
+    browser: String,
+    /// Opaque: names the exact state a confirmation applies to.
+    token: String,
+}
+
+#[derive(Serialize)]
 struct SetupInfo {
     archive_path: String,
     extension_path: String,
@@ -97,6 +104,8 @@ struct SetupInfo {
     extension_id: String,
     native_host_name: String,
     registered_browsers: Vec<String>,
+    /// Browsers connected to another Mind Place that the owner may replace.
+    other_installs: Vec<OtherInstallInfo>,
     platform: String,
     legacy_available: bool,
 }
@@ -1687,11 +1696,21 @@ fn native_manifest_path(state: &AppState, browser: &str) -> PathBuf {
 }
 
 fn setup_info(state: &AppState) -> SetupInfo {
-    let registered_browsers = ["chrome", "edge", "brave"]
-        .into_iter()
-        .filter(|browser| is_registered(state, browser))
-        .map(str::to_owned)
-        .collect();
+    let mut registered_browsers = Vec::new();
+    let mut other_installs = Vec::new();
+    #[cfg(windows)]
+    for browser in ["chrome", "edge", "brave"] {
+        use browser_registration::Registration;
+        let target = native_manifest_path(state, browser);
+        match browser_registration::registration(&target, &state.host_path, browser) {
+            Registration::Ours => registered_browsers.push(browser.to_owned()),
+            Registration::OtherInstall(token) => other_installs.push(OtherInstallInfo {
+                browser: browser.to_owned(),
+                token,
+            }),
+            Registration::None => {}
+        }
+    }
     SetupInfo {
         archive_path: state.archive_root.display().to_string(),
         extension_path: state.extension_path.display().to_string(),
@@ -1699,6 +1718,7 @@ fn setup_info(state: &AppState) -> SetupInfo {
         extension_id: mind_place_archive::extension_id(),
         native_host_name: NATIVE_HOST_NAME.into(),
         registered_browsers,
+        other_installs,
         platform: std::env::consts::OS.into(),
         legacy_available: state.legacy_path.is_dir(),
     }
@@ -1712,29 +1732,29 @@ fn get_setup(state: State<'_, AppState>) -> Result<SetupInfo, String> {
     Ok(info)
 }
 
-#[cfg(windows)]
-fn registry_path(browser: &str) -> Option<String> {
-    browser_registration::registry_path(browser)
-}
-
-#[cfg(windows)]
-fn is_registered(state: &AppState, browser: &str) -> bool {
-    browser_registration::is_registered(
-        &native_manifest_path(state, browser),
-        &state.host_path,
-        browser,
-    )
-}
-
-#[cfg(not(windows))]
-fn is_registered(_state: &AppState, _browser: &str) -> bool {
-    false
-}
-
 #[tauri::command]
 fn register_extension(state: State<'_, AppState>, browser: String) -> Result<SetupInfo, String> {
-    if !matches!(browser.as_str(), "chrome" | "edge" | "brave") {
-        return Err("Choose Chrome, Edge or Brave".into());
+    change_registration(&state, &browser, None)
+}
+
+/// The owner confirmed that this browser should leave the other Mind Place it is
+/// connected to. `token` comes from `other_installs`; a different state is refused.
+#[tauri::command]
+fn replace_extension_registration(
+    state: State<'_, AppState>,
+    browser: String,
+    token: String,
+) -> Result<SetupInfo, String> {
+    change_registration(&state, &browser, Some(&token))
+}
+
+fn change_registration(
+    state: &AppState,
+    browser: &str,
+    replace: Option<&str>,
+) -> Result<SetupInfo, String> {
+    if !matches!(browser, "chrome" | "edge" | "brave") {
+        return Err("MP_BROWSER_UNSUPPORTED:Choose Chrome, Edge or Brave".into());
     }
     #[cfg(windows)]
     {
@@ -1745,29 +1765,32 @@ fn register_extension(state: State<'_, AppState>, browser: String) -> Result<Set
             .owner_unlock_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let lease = begin_unlocked(&state)?;
+        let lease = begin_unlocked(state)?;
         if state.shutdown_requested.load(Ordering::Acquire) {
             return Err("MP_SHUTDOWN:registration unavailable during shutdown".into());
         }
-        browser_registration::register(
-            &native_manifest_path(&state, &browser),
-            &state.host_path,
-            &browser,
-        )?;
-        let info = setup_info(&state);
-        finish_unlocked(&state, lease)?;
+        let target = native_manifest_path(state, browser);
+        match replace {
+            Some(token) => {
+                browser_registration::replace(&target, &state.host_path, browser, token)?
+            }
+            None => browser_registration::register(&target, &state.host_path, browser)?,
+        }
+        let info = setup_info(state);
+        finish_unlocked(state, lease)?;
         Ok(info)
     }
     #[cfg(not(windows))]
     {
-        let _lease = begin_unlocked(&state)?;
+        let _ = replace;
+        let _lease = begin_unlocked(state)?;
         Err("Browser native-host registration is currently implemented for Windows Chrome, Edge and Brave".into())
     }
 }
 
 #[cfg(all(test, windows))]
 mod browser_registration_tests {
-    use super::registry_path;
+    use super::browser_registration::registry_path;
 
     #[test]
     fn native_host_registry_paths_are_browser_specific_and_unknown_browsers_rejected() {
@@ -2039,6 +2062,7 @@ fn main() {
             list_document_roots,
             stage_document_root,
             document_picker::pick_document_source,
+            document_picker::pick_backup_folder,
             approve_document_root,
             revoke_document_root,
             refresh_document_root_index,
@@ -2056,6 +2080,7 @@ fn main() {
             get_asset,
             get_setup,
             register_extension,
+            replace_extension_registration,
             import_legacy,
             import_generic_text,
             forget_commands::preview_source_forget,

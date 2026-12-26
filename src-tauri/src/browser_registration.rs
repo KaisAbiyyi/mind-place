@@ -1,12 +1,29 @@
 //! Windows native messaging registration: configuration, not installed-browser proof.
-//! Chrome and Brave discover the same Google Chrome key. Never redirect a
-//! foreign registration or replace a manifest owned by another installation.
+//! Chrome and Brave discover the same Google Chrome key.
+//!
+//! [`register`] never redirects an existing registration. [`replace`] does, but
+//! only for one state and only with the token of exactly the state the owner
+//! confirmed:
+//!
+//! - the per-user (HKCU) default value is a string naming a manifest on a local
+//!   drive that is either missing, or a regular file outside this installation
+//!   that declares our own native host name (another Mind Place); and
+//! - nothing conflicts in the machine-wide (HKLM) scope.
+//!
+//! Everything else keeps failing closed: any HKLM conflict, a missing, non-string
+//! or empty value, network paths, reparse points, files that are not a Mind Place
+//! manifest, and an unexpected file where our own manifest belongs. The other
+//! installation's manifest is only read; it is never rewritten or deleted.
+//!
+//! Errors are `CODE:fixed text`. They never carry a path or a registry value.
 use std::{
     fs,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     sync::Mutex,
 };
+
+use sha2::{Digest, Sha256};
 use winreg::{
     enums::{
         HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
@@ -20,6 +37,22 @@ use mind_place_archive::NATIVE_HOST_NAME;
 static REGISTRATION_GATE: Mutex<()> = Mutex::new(());
 const REPARSE_POINT: u32 = 0x400;
 const REGISTRY_VIEWS: [u32; 2] = [KEY_WOW64_64KEY, KEY_WOW64_32KEY];
+/// A native host manifest is a few hundred bytes.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+const UNSUPPORTED: &str = "MP_BROWSER_UNSUPPORTED:Choose Chrome, Edge or Brave";
+/// The only state the owner may replace, after confirming it.
+const OTHER_INSTALL: &str =
+    "MP_BROWSER_OTHER_INSTALL:The browser is connected to another Mind Place installation";
+const CHANGED: &str = "MP_BROWSER_CHANGED:The browser connection changed; nothing was replaced";
+const MACHINE_CONFLICT: &str =
+    "MP_BROWSER_MACHINE_CONFLICT:A machine-wide registration conflicts with this installation";
+const UNKNOWN_ENTRY: &str =
+    "MP_BROWSER_UNKNOWN_ENTRY:The existing browser registration is not recognized";
+const UNEXPECTED_FILE: &str =
+    "MP_BROWSER_UNEXPECTED_FILE:An unexpected file is in the place of the native manifest";
+const HOST_MISSING: &str = "MP_BROWSER_HOST_MISSING:The native capture host is not installed";
+const WRITE_FAILED: &str = "MP_BROWSER_WRITE_FAILED:The browser registration could not be written";
 
 pub fn registry_path(browser: &str) -> Option<String> {
     let prefix = match browser {
@@ -35,124 +68,209 @@ struct RegistryRoots<'a> {
     machine: &'a RegKey,
 }
 
+/// Another Mind Place installation this user's browser points to.
+struct OtherInstall {
+    pointer: String,
+    /// Digest of the pointer and of the manifest it names. It identifies the
+    /// confirmed state without telling the UI the path.
+    token: String,
+}
+
+enum Found {
+    Absent,
+    Ours(PathBuf),
+    Other(OtherInstall),
+}
+
 fn permitted_paths(target: &Path, browser: &str) -> Result<Vec<PathBuf>, String> {
-    let parent = target
-        .parent()
-        .ok_or("Native manifest directory is missing")?;
+    let parent = target.parent().ok_or(UNEXPECTED_FILE)?;
     let files: &[&str] = match browser {
         "chrome" | "brave" => &["chrome.json", "brave.json"],
         "edge" => &["edge.json"],
-        _ => return Err("Choose Chrome, Edge or Brave".into()),
+        _ => return Err(UNSUPPORTED.into()),
     };
     if !target.is_absolute() || target != parent.join(format!("{browser}.json")) {
-        return Err("Native manifest path is not a recognized same-install path".into());
+        return Err(UNEXPECTED_FILE.into());
     }
     Ok(files.iter().map(|file| parent.join(file)).collect())
 }
 
-fn no_reparse(path: &Path, file: bool) -> Result<(), String> {
+fn is_regular(path: &Path, file: bool) -> bool {
     use std::os::windows::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if metadata.file_attributes() & REPARSE_POINT != 0
-        || (file && !metadata.is_file())
-        || (!file && !metadata.is_dir())
-    {
-        return Err("Native registration file or directory is not a regular path".into());
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.file_attributes() & REPARSE_POINT == 0
+            && if file {
+                metadata.is_file() && metadata.len() <= MAX_MANIFEST_BYTES
+            } else {
+                metadata.is_dir()
+            }
+    })
+}
+
+/// Reads a manifest that is a regular file in a regular directory.
+fn read_manifest(path: &Path) -> Option<(Vec<u8>, serde_json::Value)> {
+    if !is_regular(path.parent()?, false) || !is_regular(path, true) {
+        return None;
     }
-    Ok(())
+    let bytes = fs::read(path).ok()?;
+    let value = serde_json::from_slice(&bytes).ok()?;
+    Some((bytes, value))
 }
 
 fn validate_manifest(path: &Path, expected: &serde_json::Value) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or("Native manifest directory is missing")?;
-    no_reparse(parent, false)?;
-    no_reparse(path, true)?;
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let actual: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "Native registration manifest contains invalid JSON".to_owned())?;
-    if &actual != expected {
-        return Err(
-            "Native registration manifest does not match the approved executable and origin".into(),
-        );
+    match read_manifest(path) {
+        Some((_, actual)) if &actual == expected => Ok(()),
+        _ => Err(UNEXPECTED_FILE.into()),
     }
-    Ok(())
 }
 
+fn is_missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+/// The default value of the registration key in one hive and view. `None` when
+/// the key does not exist; a key without a usable string is an unknown entry.
+fn read_pointer(hive: &RegKey, registry: &str, view: u32) -> Result<Option<String>, String> {
+    let key = match hive.open_subkey_with_flags(registry, KEY_READ | view) {
+        Ok(key) => key,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(UNKNOWN_ENTRY.into()),
+    };
+    key_pointer(&key).map(Some)
+}
+
+fn key_pointer(key: &RegKey) -> Result<String, String> {
+    let raw = key.get_raw_value("").map_err(|_| UNKNOWN_ENTRY)?;
+    if raw.vtype != REG_SZ {
+        return Err(UNKNOWN_ENTRY.into());
+    }
+    let path: String = key.get_value("").map_err(|_| UNKNOWN_ENTRY)?;
+    if path.is_empty() {
+        return Err(UNKNOWN_ENTRY.into());
+    }
+    Ok(path)
+}
+
+/// Accepts a pointer as "another Mind Place", or fails closed.
+fn other_install(pointer: String) -> Result<OtherInstall, String> {
+    let path = Path::new(&pointer);
+    let on_disk = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    );
+    // Never touch the network on behalf of a registry value.
+    if !on_disk || !path.is_absolute() || crate::import_commands::is_remote_drive(path) {
+        return Err(UNKNOWN_ENTRY.into());
+    }
+    let mut digest = Sha256::new();
+    digest.update((pointer.len() as u64).to_le_bytes());
+    digest.update(pointer.as_bytes());
+    if is_missing(path) {
+        digest.update([0]);
+    } else {
+        let (bytes, value) = read_manifest(path).ok_or(UNKNOWN_ENTRY)?;
+        if value["name"] != NATIVE_HOST_NAME || value["type"] != "stdio" {
+            return Err(UNKNOWN_ENTRY.into());
+        }
+        digest.update([1]);
+        digest.update(&bytes);
+    }
+    let token = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(OtherInstall { pointer, token })
+}
+
+/// Reads both installation scopes in both registry views. A matching HKCU
+/// pointer never excuses a foreign or broken HKLM pointer.
+fn examine(
+    roots: &RegistryRoots<'_>,
+    registry: &str,
+    allowed: &[PathBuf],
+    expected: &serde_json::Value,
+) -> Result<Found, String> {
+    let ours = |pointer: &str| allowed.iter().any(|item| item == Path::new(pointer));
+    let mut configured = None;
+    for view in REGISTRY_VIEWS {
+        match read_pointer(roots.machine, registry, view) {
+            Ok(None) => {}
+            Ok(Some(pointer))
+                if ours(&pointer) && validate_manifest(Path::new(&pointer), expected).is_ok() =>
+            {
+                configured.get_or_insert(PathBuf::from(pointer));
+            }
+            _ => return Err(MACHINE_CONFLICT.into()),
+        }
+    }
+    let mut pointers = Vec::new();
+    for view in REGISTRY_VIEWS {
+        pointers.push(read_pointer(roots.user, registry, view)?);
+    }
+    let mut other = None;
+    let mut user = None;
+    for pointer in pointers.iter().flatten() {
+        let path = Path::new(pointer);
+        if ours(pointer) && !is_missing(path) {
+            validate_manifest(path, expected)?;
+            user.get_or_insert(path.to_path_buf());
+        } else {
+            other = Some(other_install(pointer.clone())?);
+        }
+    }
+    if let Some(other) = other {
+        // One write must settle both views, so they have to agree first.
+        if pointers[0] != pointers[1] {
+            return Err(UNKNOWN_ENTRY.into());
+        }
+        return Ok(Found::Other(other));
+    }
+    Ok(user.or(configured).map_or(Found::Absent, Found::Ours))
+}
+
+/// The approved pointer, if any. Another installation is a conflict here.
 fn inspect(
     roots: &RegistryRoots<'_>,
     registry: &str,
     allowed: &[PathBuf],
     expected: &serde_json::Value,
 ) -> Result<Option<PathBuf>, String> {
-    let mut configured = None;
-    // Windows 32/64 views and both installation scopes must all be inspected.
-    // A matching HKCU pointer never excuses a foreign or broken HKLM pointer.
-    for (scope, hive) in [("HKCU", roots.user), ("HKLM", roots.machine)] {
-        for view in REGISTRY_VIEWS {
-            let key = match hive.open_subkey_with_flags(registry, KEY_READ | view) {
-                Ok(key) => key,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return Err(format!("{scope} native registration is inaccessible")),
-            };
-            let raw = key.get_raw_value("").map_err(|_| {
-                format!("{scope} native registration has a missing or inaccessible default value")
-            })?;
-            if raw.vtype != REG_SZ {
-                return Err(format!(
-                    "{scope} native registration default value is not REG_SZ"
-                ));
-            }
-            let path: String = key
-                .get_value("")
-                .map_err(|_| format!("{scope} native registration string is malformed"))?;
-            if path.is_empty() || !allowed.iter().any(|item| item == Path::new(&path)) {
-                return Err(format!(
-                    "{scope} native registration belongs to a foreign or unknown manifest"
-                ));
-            }
-            validate_manifest(Path::new(&path), expected)
-                .map_err(|error| format!("{scope} native registration conflict: {error}"))?;
-            if configured.is_none() {
-                configured = Some(PathBuf::from(path));
-            }
-        }
+    match examine(roots, registry, allowed, expected)? {
+        Found::Absent => Ok(None),
+        Found::Ours(path) => Ok(Some(path)),
+        Found::Other(_) => Err(OTHER_INSTALL.into()),
     }
-    Ok(configured)
 }
 
 fn publish_manifest(target: &Path, expected: &serde_json::Value) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or("Native manifest directory is missing")?;
-    if fs::symlink_metadata(parent).is_ok() {
-        no_reparse(parent, false)?;
-    } else {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        no_reparse(parent, false)?;
+    let parent = target.parent().ok_or(UNEXPECTED_FILE)?;
+    if fs::symlink_metadata(parent).is_err() {
+        fs::create_dir_all(parent).map_err(|_| WRITE_FAILED)?;
     }
-    match fs::symlink_metadata(target) {
-        Ok(_) => return validate_manifest(target, expected),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
+    if !is_regular(parent, false) {
+        return Err(UNEXPECTED_FILE.into());
     }
-    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-    staged
-        .write_all(&serde_json::to_vec_pretty(expected).map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())?;
-    staged
-        .as_file()
-        .sync_all()
-        .map_err(|error| error.to_string())?;
+    if !is_missing(target) {
+        return validate_manifest(target, expected);
+    }
+    let bytes = serde_json::to_vec_pretty(expected).map_err(|_| WRITE_FAILED)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|_| WRITE_FAILED)?;
+    staged.write_all(&bytes).map_err(|_| WRITE_FAILED)?;
+    staged.as_file().sync_all().map_err(|_| WRITE_FAILED)?;
     // persist() would replace existing files. A concurrent/foreign file must
     // never be clobbered; only an independently validated existing one is safe.
     if let Err(error) = staged.persist_noclobber(target) {
         if error.error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(error.error.to_string());
+            return Err(WRITE_FAILED.into());
         }
         validate_manifest(target, expected)?;
     }
     Ok(())
+}
+
+fn expected_manifest(host: &Path) -> Result<serde_json::Value, String> {
+    mind_place_archive::native_host_manifest(host).map_err(|_| HOST_MISSING.to_owned())
 }
 
 fn register_at(
@@ -163,8 +281,7 @@ fn register_at(
     browser: &str,
 ) -> Result<(), String> {
     let allowed = permitted_paths(target, browser)?;
-    let expected =
-        mind_place_archive::native_host_manifest(host).map_err(|error| error.to_string())?;
+    let expected = expected_manifest(host)?;
     if inspect(roots, registry, &allowed, &expected)?.is_some() {
         return Ok(());
     }
@@ -177,68 +294,138 @@ fn register_at(
     let (key, disposition) = roots
         .user
         .create_subkey_with_flags(registry, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| WRITE_FAILED)?;
     if disposition != REG_CREATED_NEW_KEY {
         // The key appeared since preflight. Even if its default is absent, do
         // not take ownership of it or change an existing registration.
         return match inspect(roots, registry, &allowed, &expected)? {
             Some(_) => Ok(()),
-            None => {
-                Err("Native registration appeared concurrently without an approved pointer".into())
-            }
+            None => Err(CHANGED.into()),
         };
     }
     match key.get_raw_value("") {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        _ => {
-            return Err(
-                "Native registration changed or cannot be inspected before publication".into(),
-            )
-        }
+        _ => return Err(CHANGED.into()),
     }
     key.set_value("", &target.display().to_string())
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| WRITE_FAILED)?;
     // A parallel machine-scope or other-view conflict invalidates success.
     if inspect(roots, registry, &allowed, &expected)?.is_none() {
-        return Err("Native registration was not observable after publication".into());
+        return Err(CHANGED.into());
     }
     Ok(())
 }
 
-pub fn is_registered(target: &Path, host: &Path, browser: &str) -> bool {
+/// Points the browser at this installation instead of the one identified by
+/// `token`. `before_write` runs after our manifest is in place and before the
+/// final re-check (tests use it to change the registry in between).
+fn replace_at(
+    roots: &RegistryRoots<'_>,
+    registry: &str,
+    target: &Path,
+    host: &Path,
+    browser: &str,
+    token: &str,
+    before_write: &dyn Fn(),
+) -> Result<(), String> {
+    let allowed = permitted_paths(target, browser)?;
+    let expected = expected_manifest(host)?;
+    let confirmed = || match examine(roots, registry, &allowed, &expected)? {
+        Found::Other(other) if other.token == token => Ok(Some(other)),
+        // Already this installation: there is nothing left to replace.
+        Found::Ours(_) => Ok(None),
+        _ => Err(CHANGED.to_owned()),
+    };
+    if confirmed()?.is_none() {
+        return Ok(());
+    }
+    publish_manifest(target, &expected)?;
+    before_write();
+    let Some(other) = confirmed()? else {
+        return Ok(());
+    };
+    // Open only: a key that vanished is a change, not something to recreate.
+    let key = roots
+        .user
+        .open_subkey_with_flags(registry, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
+        .map_err(|_| WRITE_FAILED)?;
+    // The registry has no compare-and-swap; compare on the handle that writes.
+    if key_pointer(&key).ok().as_ref() != Some(&other.pointer) {
+        return Err(CHANGED.into());
+    }
+    let ours = target.display().to_string();
+    key.set_value("", &ours).map_err(|_| WRITE_FAILED)?;
+    if let Ok(Some(_)) = inspect(roots, registry, &allowed, &expected) {
+        return Ok(());
+    }
+    // Something else changed at the same moment. Give back what was there,
+    // unless a third writer already owns the value.
+    if key_pointer(&key).ok().as_ref() == Some(&ours) {
+        key.set_value("", &other.pointer)
+            .map_err(|_| WRITE_FAILED)?;
+    }
+    Err(CHANGED.into())
+}
+
+/// What Settings may know about one browser's registration.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Registration {
+    Ours,
+    /// Replaceable after confirmation; the token names this exact state.
+    OtherInstall(String),
+    /// Not registered, or a conflict that [`register`] explains with a code.
+    None,
+}
+
+pub fn registration(target: &Path, host: &Path, browser: &str) -> Registration {
     let Some(registry) = registry_path(browser) else {
-        return false;
+        return Registration::None;
     };
-    let Ok(allowed) = permitted_paths(target, browser) else {
-        return false;
-    };
-    let Ok(expected) = mind_place_archive::native_host_manifest(host) else {
-        return false;
-    };
+    with_roots(|roots| registration_at(roots, &registry, target, host, browser))
+}
+
+fn registration_at(
+    roots: &RegistryRoots<'_>,
+    registry: &str,
+    target: &Path,
+    host: &Path,
+    browser: &str,
+) -> Registration {
+    let found = permitted_paths(target, browser).and_then(|allowed| {
+        let expected = expected_manifest(host)?;
+        examine(roots, registry, &allowed, &expected)
+    });
+    match found {
+        Ok(Found::Ours(_)) => Registration::Ours,
+        Ok(Found::Other(other)) => Registration::OtherInstall(other.token),
+        _ => Registration::None,
+    }
+}
+
+fn with_roots<T>(work: impl FnOnce(&RegistryRoots<'_>) -> T) -> T {
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let roots = RegistryRoots {
+    work(&RegistryRoots {
         user: &user,
         machine: &machine,
-    };
-    inspect(&roots, &registry, &allowed, &expected)
-        .ok()
-        .flatten()
-        .is_some()
+    })
 }
 
 pub fn register(target: &Path, host: &Path, browser: &str) -> Result<(), String> {
-    let registry = registry_path(browser).ok_or("Choose Chrome, Edge or Brave")?;
+    let registry = registry_path(browser).ok_or(UNSUPPORTED)?;
     let _guard = REGISTRATION_GATE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let user = RegKey::predef(HKEY_CURRENT_USER);
-    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let roots = RegistryRoots {
-        user: &user,
-        machine: &machine,
-    };
-    register_at(&roots, &registry, target, host, browser)
+    with_roots(|roots| register_at(roots, &registry, target, host, browser))
+}
+
+/// Owner-confirmed only. Never call this from [`register`].
+pub fn replace(target: &Path, host: &Path, browser: &str, token: &str) -> Result<(), String> {
+    let registry = registry_path(browser).ok_or(UNSUPPORTED)?;
+    let _guard = REGISTRATION_GATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    with_roots(|roots| replace_at(roots, &registry, target, host, browser, token, &|| {}))
 }
 
 #[cfg(test)]
@@ -301,6 +488,41 @@ mod browser_registration_tests {
                 &self.host,
                 browser,
             )
+        }
+        /// The token the UI would hold after showing the current state.
+        fn offered(&self, browser: &str) -> Option<String> {
+            let registry = if browser == "edge" { EDGE } else { SHARED };
+            match registration_at(
+                &self.roots(),
+                registry,
+                &self.target(browser),
+                &self.host,
+                browser,
+            ) {
+                Registration::OtherInstall(token) => Some(token),
+                _ => None,
+            }
+        }
+        fn replace(&self, browser: &str, token: &str, before: &dyn Fn()) -> Result<(), String> {
+            let registry = if browser == "edge" { EDGE } else { SHARED };
+            replace_at(
+                &self.roots(),
+                registry,
+                &self.target(browser),
+                &self.host,
+                browser,
+                token,
+                before,
+            )
+        }
+        /// A manifest from another Mind Place folder, with its own helper path.
+        fn other_manifest(&self, folder: &str) -> PathBuf {
+            let path = self._dir.path().join(folder).join("chrome.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut value = mind_place_archive::native_host_manifest(&self.host).unwrap();
+            value["path"] = serde_json::json!("C:\\old\\mind-place-capture-host.exe");
+            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            path
         }
         fn visible(&self, browser: &str) -> bool {
             let registry = if browser == "edge" { EDGE } else { SHARED };
@@ -477,5 +699,190 @@ mod browser_registration_tests {
         fixture.register("edge").unwrap();
         assert!(fixture.visible("edge"));
         assert!(!fixture.visible("chrome"));
+    }
+
+    fn code(result: Result<(), String>) -> String {
+        let error = result.unwrap_err();
+        assert!(!error.contains('\\'), "no path in {error}");
+        error.split(':').next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn confirmed_replace_switches_chrome_and_brave_and_keeps_the_other_manifest() {
+        let fixture = Fixture::new();
+        let other = fixture.other_manifest("old-install");
+        let old = fs::read(&other).unwrap();
+        fixture.put(false, SHARED, &other);
+        let token = fixture.offered("chrome").unwrap();
+        assert_eq!(fixture.offered("brave").as_ref(), Some(&token));
+        assert!(!token.contains("old-install"));
+        fixture.replace("chrome", &token, &|| {}).unwrap();
+        assert!(fixture.visible("chrome") && fixture.visible("brave"));
+        assert_eq!(
+            fixture.pointer(SHARED),
+            fixture.target("chrome").display().to_string()
+        );
+        assert_eq!(fs::read(&other).unwrap(), old);
+        // The same confirmation again, or for the browser sharing the key, changes nothing.
+        let pointer = fixture.pointer(SHARED);
+        fixture.replace("brave", &token, &|| {}).unwrap();
+        assert_eq!(fixture.pointer(SHARED), pointer);
+        assert!(!fixture.target("brave").exists());
+        assert_eq!(fixture.offered("edge"), None);
+    }
+
+    #[test]
+    fn without_confirmation_register_names_the_state_and_changes_nothing() {
+        let fixture = Fixture::new();
+        let other = fixture.other_manifest("old-install");
+        fixture.put(false, SHARED, &other);
+        assert!(fixture.offered("chrome").is_some());
+        assert_eq!(code(fixture.register("chrome")), "MP_BROWSER_OTHER_INSTALL");
+        assert_eq!(fixture.pointer(SHARED), other.display().to_string());
+        assert!(!fixture.manifest_dir.exists());
+    }
+
+    #[test]
+    fn a_missing_old_manifest_can_be_replaced_wherever_it_was() {
+        let fixture = Fixture::new();
+        let gone = fixture._dir.path().join("removed").join("chrome.json");
+        fixture.put(false, SHARED, &gone);
+        let token = fixture.offered("brave").unwrap();
+        fixture.replace("brave", &token, &|| {}).unwrap();
+        assert!(fixture.visible("chrome"));
+        assert!(!gone.parent().unwrap().exists());
+
+        let fixture = Fixture::new();
+        fixture.put(false, SHARED, &fixture.target("chrome"));
+        let token = fixture.offered("chrome").unwrap();
+        fixture.replace("chrome", &token, &|| {}).unwrap();
+        assert!(fixture.visible("chrome"));
+    }
+
+    #[test]
+    fn a_state_that_changed_after_the_confirmation_is_not_replaced() {
+        // The pointer moved to a third installation before the call.
+        let fixture = Fixture::new();
+        let other = fixture.other_manifest("old-install");
+        let third = fixture.other_manifest("third-install");
+        fixture.put(false, SHARED, &other);
+        let token = fixture.offered("chrome").unwrap();
+        fixture.put(false, SHARED, &third);
+        assert_eq!(
+            code(fixture.replace("chrome", &token, &|| {})),
+            "MP_BROWSER_CHANGED"
+        );
+        assert!(!fixture.manifest_dir.exists());
+        // ... or during the call, just before the write.
+        fixture.put(false, SHARED, &other);
+        assert_eq!(
+            code(fixture.replace("chrome", &token, &|| fixture.put(false, SHARED, &third))),
+            "MP_BROWSER_CHANGED"
+        );
+        assert_eq!(fixture.pointer(SHARED), third.display().to_string());
+        // Same pointer, different manifest.
+        fixture.put(false, SHARED, &other);
+        let mut bytes = fs::read(&other).unwrap();
+        bytes.push(b'\n');
+        fs::write(&other, bytes).unwrap();
+        assert_eq!(
+            code(fixture.replace("chrome", &token, &|| {})),
+            "MP_BROWSER_CHANGED"
+        );
+        // The registration was removed: that is not what was confirmed either.
+        fixture.user.delete_subkey_all(SHARED).unwrap();
+        assert_eq!(
+            code(fixture.replace("chrome", &token, &|| {})),
+            "MP_BROWSER_CHANGED"
+        );
+        assert!(fixture.user.open_subkey(SHARED).is_err());
+    }
+
+    #[test]
+    fn a_machine_conflict_is_never_offered_or_replaced() {
+        let fixture = Fixture::new();
+        let other = fixture.other_manifest("old-install");
+        fixture.put(false, SHARED, &other);
+        let token = fixture.offered("chrome").unwrap();
+        let machine = || fixture.put(true, SHARED, &other);
+        assert_eq!(
+            code(fixture.replace("chrome", &token, &machine)),
+            "MP_BROWSER_MACHINE_CONFLICT"
+        );
+        assert_eq!(fixture.offered("chrome"), None);
+        assert_eq!(
+            code(fixture.replace("chrome", &token, &|| {})),
+            "MP_BROWSER_MACHINE_CONFLICT"
+        );
+        assert_eq!(
+            code(fixture.register("chrome")),
+            "MP_BROWSER_MACHINE_CONFLICT"
+        );
+        assert_eq!(fixture.pointer(SHARED), other.display().to_string());
+    }
+
+    #[test]
+    fn unrecognized_entries_are_never_offered() {
+        let fixture = Fixture::new();
+        let dir = fixture._dir.path().to_path_buf();
+        let not_ours = dir.join("not-ours.json");
+        fs::write(&not_ours, br#"{"name":"com.example.other","type":"stdio"}"#).unwrap();
+        let broken = dir.join("broken.json");
+        fs::write(&broken, b"{not-json").unwrap();
+        let folder = dir.join("folder.json");
+        fs::create_dir(&folder).unwrap();
+        for pointer in [
+            not_ours.as_path(),
+            broken.as_path(),
+            folder.as_path(),
+            Path::new("relative.json"),
+            Path::new(r"\\server\share\chrome.json"),
+            Path::new(""),
+        ] {
+            fixture.put(false, SHARED, pointer);
+            assert_eq!(fixture.offered("chrome"), None, "{pointer:?}");
+            assert_eq!(code(fixture.register("chrome")), "MP_BROWSER_UNKNOWN_ENTRY");
+        }
+        let (key, _) = fixture.user.create_subkey(SHARED).unwrap();
+        key.set_value("", &7u32).unwrap();
+        assert_eq!(fixture.offered("chrome"), None);
+        assert_eq!(code(fixture.register("chrome")), "MP_BROWSER_UNKNOWN_ENTRY");
+    }
+
+    #[test]
+    fn an_other_install_behind_a_junction_is_not_offered() {
+        let fixture = Fixture::new();
+        fixture.other_manifest("real");
+        let link = fixture._dir.path().join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(fixture._dir.path().join("real"))
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        fixture.put(false, SHARED, &link.join("chrome.json"));
+        assert_eq!(fixture.offered("chrome"), None);
+        assert_eq!(code(fixture.register("chrome")), "MP_BROWSER_UNKNOWN_ENTRY");
+        fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn an_unexpected_file_in_our_own_place_blocks_the_replace() {
+        let fixture = Fixture::new();
+        let other = fixture.other_manifest("old-install");
+        fixture.put(false, SHARED, &other);
+        let token = fixture.offered("chrome").unwrap();
+        fs::create_dir_all(&fixture.manifest_dir).unwrap();
+        fs::write(fixture.target("chrome"), b"something else").unwrap();
+        assert_eq!(
+            code(fixture.replace("chrome", &token, &|| {})),
+            "MP_BROWSER_UNEXPECTED_FILE"
+        );
+        assert_eq!(
+            fs::read(fixture.target("chrome")).unwrap(),
+            b"something else"
+        );
+        assert_eq!(fixture.pointer(SHARED), other.display().to_string());
     }
 }

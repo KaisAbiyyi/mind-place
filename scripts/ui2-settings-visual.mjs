@@ -148,6 +148,7 @@ try {
         await page.locator(".ui2-inline-confirm-box:not([hidden])").getByRole("button", { name: locale === "id" ? "Batal" : "Cancel" }).click();
         // Back up dialog: Choose, then Review.
         await page.locator('[data-ui2-control="backup"]').click();
+        await page.locator('[data-ui2-control="backup-paste"] > summary').click();
         await page.locator('[data-ui2-control="backup-folder"]').fill("D:\\Backups");
         await shot("backup-choose");
         await page.locator('[data-ui2-control="backup-next"]').click();

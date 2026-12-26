@@ -74,6 +74,8 @@ export interface SetupInfo {
   extension_id: string;
   native_host_name: string;
   registered_browsers: string[];
+  /** Connected to another Mind Place; `token` names that exact state for a confirmed replace. */
+  other_installs?: Array<{ browser: string; token: string }>;
   platform: string;
   legacy_available: boolean;
 }

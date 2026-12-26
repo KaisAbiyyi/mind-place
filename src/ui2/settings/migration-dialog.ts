@@ -1,10 +1,10 @@
 import type { Invoke } from "../../reader.js";
 import type { Ui2I18nController, Ui2TranslationKey } from "../i18n/index.js";
 import { createUi2Banner, createUi2Button, createUi2Dialog, createUi2Field } from "../ui-kit/index.js";
+import { createFolderChoice } from "./folder-choice.js";
 import { asMigrationReceipt, migrationError, migrationStamp, type MigrationReceipt } from "./migration.js";
 import { isFullPath, joinBackupPath } from "./types.js";
 
-const MAX_PATH_CHARS = 4096;
 const MAX_SECRET_CHARS = 256;
 
 export interface MigrationDialogDeps {
@@ -17,7 +17,7 @@ export interface MigrationDialogDeps {
   now: () => Date;
   /**
    * The upgrade finished. `name` is the backup file's name and `folder` is the
-   * folder exactly as the owner typed it; no other path is ever shown.
+   * folder exactly as the owner chose or typed it; no other path is ever shown.
    */
   onDone(result: { receipt: MigrationReceipt; name: string; folder: string }): void;
   /**
@@ -56,17 +56,34 @@ export function createMigrationDialog(deps: MigrationDialogDeps): MigrationDialo
   const { doc, i18n, invoke } = deps;
   let alive = true;
   let step: Step = 1;
-  let parent = "";
   let stamp = migrationStamp(deps.now());
   let errorKey: Ui2TranslationKey | null = null;
   let secretInput: HTMLInputElement | null = null;
   const fileName = () => i18n.t("set.mig.fileName", { date: stamp });
 
+  const folder = createFolderChoice({
+    doc,
+    i18n,
+    invoke,
+    id: "migration",
+    hint: () => i18n.t("set.mig.folderHint", { name: fileName() }),
+    onTyped: () => {
+      const next = dialog.footer.querySelector<HTMLButtonElement>('[data-ui2-control="migration-next"]');
+      if (next) next.disabled = !folder.ready();
+      if (errorKey) { errorKey = null; dialog.body.querySelector("[data-ui2-error]")?.remove(); }
+    },
+    onPainted: (error) => {
+      errorKey = error;
+      if (dialog.isOpen() && step === 1) paint();
+    },
+    onPicked: () => focus("migration-next"),
+  });
+
   const dialog = createUi2Dialog(doc, {
     title: i18n.t("set.mig.title"),
     closeLabel: i18n.t("action.close"),
     // Any way of closing (Close, Escape, backdrop, Cancel) empties the password field.
-    onClose: () => clearSecret(),
+    onClose: () => { clearSecret(); folder.cancel(); },
   });
   dialog.dialog.classList.add("ui2-set-dialog");
   dialog.dialog.dataset.ui2Dialog = "migration";
@@ -131,28 +148,14 @@ export function createMigrationDialog(deps: MigrationDialogDeps): MigrationDialo
     dialog.footer.replaceChildren();
     const banner = errorBanner();
     if (step === 1) {
-      const field = createUi2Field(doc, {
-        label: i18n.t("set.bk.folder"),
-        value: parent,
-        hint: i18n.t("set.mig.folderHint", { name: fileName() }),
-        onInput: (value) => {
-          parent = value.slice(0, MAX_PATH_CHARS);
-          next.disabled = parent.trim().length === 0;
-          if (errorKey) { errorKey = null; dialog.body.querySelector("[data-ui2-error]")?.remove(); }
-        },
-      });
-      field.input.maxLength = MAX_PATH_CHARS;
-      field.input.autocomplete = "off";
-      field.input.spellcheck = false;
-      control(field.input, "migration-folder");
-      dialog.body.append(steps(), field.element, ...(banner ? [banner] : []));
+      dialog.body.append(steps(), ...folder.nodes(), ...(banner ? [banner] : []));
       const cancel = control(createUi2Button(doc, { label: i18n.t("action.cancel"), variant: "ghost", onClick: () => dialog.close() }), "migration-cancel");
       const next = control(createUi2Button(doc, {
         label: i18n.t("set.bk.next"),
         variant: "primary",
-        disabled: parent.trim().length === 0,
+        disabled: !folder.ready(),
         onClick: () => {
-          if (!isFullPath(parent.trim())) { errorKey = "set.mig.errPath"; paint(); focus("migration-folder"); return; }
+          if (!isFullPath(folder.path())) { errorKey = "set.mig.errPath"; toFolder(); return; }
           errorKey = null;
           step = 2;
           paint();
@@ -184,7 +187,7 @@ export function createMigrationDialog(deps: MigrationDialogDeps): MigrationDialo
         field.element,
         ...(banner ? [banner] : []),
       );
-      const back = control(createUi2Button(doc, { label: i18n.t("action.back"), variant: "ghost", onClick: () => { toChoose(); paint(); focus("migration-folder"); } }), "migration-back");
+      const back = control(createUi2Button(doc, { label: i18n.t("action.back"), variant: "ghost", onClick: () => { toChoose(); toFolder(); } }), "migration-back");
       const start = control(createUi2Button(doc, { label: i18n.t("set.mig.start"), variant: "primary", onClick: () => void run() }), "migration-start");
       dialog.footer.append(back, start);
     } else {
@@ -195,6 +198,13 @@ export function createMigrationDialog(deps: MigrationDialogDeps): MigrationDialo
       dialog.footer.append(close);
     }
     if (focused) focus(focused);
+  }
+
+  /** Paint Choose with focus where the folder was chosen or typed. */
+  function toFolder(): void {
+    const target = folder.focusId();
+    paint();
+    focus(target);
   }
 
   async function run(): Promise<void> {
@@ -209,8 +219,8 @@ export function createMigrationDialog(deps: MigrationDialogDeps): MigrationDialo
       return;
     }
     const name = fileName();
-    const folder = parent.trim();
-    const destination = joinBackupPath(folder, name);
+    const chosen = folder.path();
+    const destination = joinBackupPath(chosen, name);
     step = 3;
     errorKey = null;
     paint();
@@ -221,12 +231,12 @@ export function createMigrationDialog(deps: MigrationDialogDeps): MigrationDialo
       // A reply we cannot read is not shown as success: the page asks again.
       if (!receipt) throw new Error("MP_UI_MIGRATION_REPLY_UNREADABLE");
       step = 1;
-      parent = "";
+      folder.clear();
       errorKey = null;
       stamp = migrationStamp(deps.now());
       if (dialog.isOpen()) dialog.close();
-      // Only a trailing separator is tidied; the rest is exactly what the owner typed.
-      deps.onDone({ receipt, name, folder: folder.length > 3 ? folder.replace(/[\\/]+$/, "") : folder });
+      // Only a trailing separator is tidied; the rest is exactly what the owner chose.
+      deps.onDone({ receipt, name, folder: chosen.length > 3 ? chosen.replace(/[\\/]+$/, "") : chosen });
     } catch (error) {
       if (!alive) return;
       const mapped = migrationError(error);
@@ -234,8 +244,8 @@ export function createMigrationDialog(deps: MigrationDialogDeps): MigrationDialo
       else step = 2;
       errorKey = mapped.key;
       if (dialog.isOpen()) {
-        paint();
-        focus(step === 1 ? "migration-folder" : "migration-secret");
+        if (step === 1) toFolder();
+        else { paint(); focus("migration-secret"); }
         deps.onFailed?.(mapped.recheck);
       } else {
         deps.onFailedClosed(mapped.key, mapped.recheck);
@@ -247,9 +257,10 @@ export function createMigrationDialog(deps: MigrationDialogDeps): MigrationDialo
     open(opener) {
       if (!alive) return;
       if (step !== 3) toChoose();
+      const start = step === 3 ? "migration-close" : folder.focusId();
       paint();
       dialog.open(opener ?? null);
-      focus(step === 3 ? "migration-close" : "migration-folder");
+      focus(start);
     },
     close() {
       if (!alive) return;
@@ -261,6 +272,7 @@ export function createMigrationDialog(deps: MigrationDialogDeps): MigrationDialo
     rebuild: () => { if (dialog.isOpen()) paint(); },
     destroy() {
       alive = false;
+      folder.cancel();
       clearSecret();
       secretInput = null;
       dialog.destroy();

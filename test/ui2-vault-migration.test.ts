@@ -50,6 +50,8 @@ function rig(options: RigOptions = {}) {
         status = CURRENT;
         return value as T;
       }
+      case "pick_backup_folder":
+        return FOLDER as T;
       case "get_archive_index_stats":
         return { sources: 3, revisions: 1, chunks: 1, generation: 1 } as T;
       case "get_local_mcp_status":
@@ -262,6 +264,22 @@ test("upgrade: Choose, Review, then one call; nothing runs before Review is appr
   assert.equal(r.calls.filter((c) => c.command === "get_vault_state_migration_status").length, 2);
   assert.doesNotMatch(defaultView(r.page.element).replace(status, ""), RAW);
   assert.doesNotMatch(r.doc.body.innerHTML, new RegExp(SECRET));
+  r.page.destroy();
+});
+
+test("upgrade: the folder can be picked in the system window", async () => {
+  const r = rig();
+  await r.settle();
+  r.control("upgrade")!.click();
+  r.click("migration-choose");
+  await r.settle();
+  assert.equal(r.doc.activeElement?.getAttribute("data-ui2-control"), "migration-next");
+  assert.ok(!r.dialog().innerHTML.includes(FOLDER), "only the folder's name is shown");
+  r.click("migration-next");
+  r.type(r.input("migration-secret"), SECRET);
+  r.click("migration-start");
+  await r.settle();
+  assert.deepEqual(r.migrateCalls().map((c) => c.args), [{ destination: `${FOLDER}\\${FILE}`, secret: SECRET }]);
   r.page.destroy();
 });
 

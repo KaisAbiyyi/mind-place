@@ -39,6 +39,23 @@
   font-weight: var(--w-semibold);
 }
 
+.ui2-set-wide {
+  width: 100%;
+  justify-content: center;
+}
+
+.ui2-set-picked {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--r-sm);
+  font-size: var(--t-base);
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
 .ui2-set-note {
   margin: var(--s0);
   font-size: var(--t-base);
