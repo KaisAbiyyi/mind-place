@@ -79,7 +79,12 @@ pub struct ConstellationNode {
     pub title: String,
     pub summary: String,
     pub status: CuratedNodeStatus,
-    /// Number of active edges touching the node; drives node size, never trust.
+    /// Number of visible links touching the node; drives order and node size,
+    /// never trust. A link counts when it is active, its own evidence is
+    /// visible and both ends are visible `active`/`superseded` notes of active
+    /// topics. "Superseded by" counts as one link whether or not a
+    /// `supersedes` edge is stored too, exactly as `edges` lists it. Links to
+    /// notes left out by a filter or by the node limit still count.
     pub degree: usize,
 }
 
@@ -372,16 +377,45 @@ impl StateStore {
         let topics_truncated = topics.len() > CONSTELLATION_MAX_TOPICS;
         topics.truncate(CONSTELLATION_MAX_TOPICS);
 
+        // `degree` ranks and truncates, so it may only count what the owner can
+        // still see: visible notes are collected once, then the links between
+        // them. `UNION` merges a stored `supersedes` edge with the implicit
+        // link of the same pair, as the edge list below does.
         let node_sql = format!(
-            "SELECT n.id, n.canonical_key, t.slug, t.name, n.kind, n.title, n.summary, n.status,
-                    (SELECT COUNT(*) FROM curated_edges e
-                      WHERE e.status = 'active' AND (e.from_node_id = n.id OR e.to_node_id = n.id)) AS degree
-             FROM curated_nodes n JOIN topics t ON t.id = n.topic_id
-             WHERE t.lifecycle = 'active'
-               AND n.status IN ('active','superseded')
-               AND (?1 IS NULL OR t.slug = ?1)
+            "WITH visible AS MATERIALIZED (
+               SELECT n.id, n.superseded_by_node_id
+               FROM curated_nodes n JOIN topics t ON t.id = n.topic_id
+               WHERE t.lifecycle = 'active'
+                 AND n.status IN ('active','superseded')
+                 AND {}
+             ),
+             links(from_id, rel, to_id) AS MATERIALIZED (
+               SELECT e.from_node_id, e.rel, e.to_node_id
+               FROM curated_edges e
+               WHERE e.status = 'active'
+                 AND e.from_node_id IN (SELECT id FROM visible)
+                 AND e.to_node_id IN (SELECT id FROM visible)
+                 AND NOT EXISTS (SELECT 1 FROM curated_edge_evidence_spans ee
+                       WHERE ee.edge_id = e.id
+                         AND ee.source_ref IN (SELECT value FROM json_each(?3)))
+               UNION
+               SELECT v.superseded_by_node_id, 'supersedes', v.id
+               FROM visible v
+               WHERE v.superseded_by_node_id IN (SELECT id FROM visible)
+             ),
+             degrees(id, degree) AS MATERIALIZED (
+               SELECT id, COUNT(*)
+               FROM (SELECT from_id AS id FROM links UNION ALL SELECT to_id FROM links)
+               GROUP BY id
+             )
+             SELECT n.id, n.canonical_key, t.slug, t.name, n.kind, n.title, n.summary, n.status,
+                    COALESCE(d.degree, 0) AS degree
+             FROM visible v
+             JOIN curated_nodes n ON n.id = v.id
+             JOIN topics t ON t.id = n.topic_id
+             LEFT JOIN degrees d ON d.id = n.id
+             WHERE (?1 IS NULL OR t.slug = ?1)
                AND (?2 IS NULL OR instr(lower(t.name), ?2) > 0 OR instr(t.slug, ?2) > 0)
-               AND {}
              ORDER BY (n.status = 'active') DESC, degree DESC, n.updated_at_ms DESC, n.canonical_key
              LIMIT ?4",
             node_visible_clause(3)
