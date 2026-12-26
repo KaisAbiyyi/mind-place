@@ -23,8 +23,8 @@
 //! of the staged log.
 use crate::clients::{audit, bump_policy};
 use crate::curated::{
-    append_staged_ops_in_tx, create_staged_generation_in_tx, fetch_generation,
-    package_withheld_op_keys, staged_op_records, validate_new_generation,
+    append_staged_ops_in_tx, create_staged_generation_in_tx, fetch_generation, staged_op_records,
+    validate_new_generation, withheld_op_causes,
 };
 use crate::topics::{
     fetch_topic, next_curated_clock, now_secs, slug_exists, valid_cnf_slug, MembershipStatus,
@@ -1124,7 +1124,7 @@ impl StateStore {
              WHERE id=?1 AND status='staged'",
             params![mem_id, clock],
         )?;
-        let withheld_ops = package_withheld_op_keys(&tx, &generation)?.len();
+        let withheld_ops = withheld_op_causes(&tx, &generation, true)?.len();
         tx.commit()?;
         Ok(PackageMemberRemovalReceipt {
             generation_id: generation_id.to_owned(),

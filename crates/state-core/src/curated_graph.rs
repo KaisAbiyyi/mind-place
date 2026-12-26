@@ -24,8 +24,8 @@
 //! carry `asserted_by` and generation provenance and never alter raw evidence.
 use crate::{
     curated::{
-        fetch_generation, package_withheld_op_keys, AttrValue, CuratedEdgeRel, CuratedNodeKind,
-        CuratedNodeStatus, CurationProfile, GenerationStatus,
+        fetch_generation, withheld_op_causes, AttrValue, CuratedEdgeRel, CuratedNodeKind,
+        CuratedNodeStatus, CurationProfile, GenerationStatus, WithheldCause,
     },
     source_redaction::source_is_redacted,
     topics::AssertionSource,
@@ -294,6 +294,9 @@ pub struct StagedGenerationReview {
     /// Items hidden because they cite a removed package member or a source the
     /// owner asked Mind Place to forget.
     pub withheld: usize,
+    /// The part of `withheld` that only a record hidden by a forgotten chat
+    /// holds back. These never stop the rest from being published.
+    pub held_back: usize,
     pub exceptions: Vec<ReviewItem>,
     pub exceptions_truncated: bool,
     pub sample: Vec<ReviewItem>,
@@ -1211,12 +1214,8 @@ impl StateStore {
                 removed: mem_status == "discarded",
             });
         }
-        let pkg_withheld_keys = if is_package {
-            let gen_row = fetch_generation(&db, generation_id)?.ok_or(StateError::Corrupt)?;
-            package_withheld_op_keys(&db, &gen_row)?
-        } else {
-            HashSet::new()
-        };
+        let gen_row = fetch_generation(&db, generation_id)?.ok_or(StateError::Corrupt)?;
+        let withheld_causes = withheld_op_causes(&db, &gen_row, is_package)?;
 
         // Keys touched more than once, or created inside this generation, cannot
         // be judged against the accepted store alone (a later op builds on an
@@ -1266,6 +1265,7 @@ impl StateStore {
         let mut conflict_count = 0usize;
         let mut exception_total = 0usize;
         let mut withheld = 0usize;
+        let mut held_back = 0usize;
         let mut exceptions: Vec<ReviewItem> = Vec::new();
         // (score, shard, seq) of the lowest-scoring non-exception ops.
         let mut sample_picks: Vec<(u64, String, i64)> = Vec::new();
@@ -1279,9 +1279,12 @@ impl StateStore {
             let base_rev: i64 = row.get(5)?;
             let payload: String = row.get(6)?;
             let cites_redacted: bool = row.get::<_, i64>(7)? != 0;
-            let is_withheld = cites_redacted || pkg_withheld_keys.contains(&(shard.clone(), seq));
+            let cause = withheld_causes.get(&(shard.clone(), seq));
             total += 1;
-            if is_withheld {
+            if cites_redacted || cause.is_some() {
+                if !cites_redacted && cause == Some(&WithheldCause::HiddenRecord) {
+                    held_back += 1;
+                }
                 // Never describe, count or sample what leans on a forgotten
                 // or removed package source.
                 withheld += 1;
@@ -1436,13 +1439,14 @@ impl StateStore {
             conflict_count,
             exception_total,
             withheld,
+            held_back,
             exceptions_truncated: exception_total > exceptions.len(),
             exceptions,
             sample,
             can_publish: if is_package {
                 conflict_count == 0
             } else {
-                total > 0 && conflict_count == 0 && withheld == 0
+                total > withheld && conflict_count == 0 && withheld == held_back
             },
             staged_by_display_name,
             topic_is_new,

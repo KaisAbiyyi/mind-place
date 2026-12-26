@@ -4,7 +4,7 @@
 use crate::curated::{
     fetch_generation, load_edge_evidence, load_node_aliases, load_node_all_evidence,
     load_node_rev_evidence, AttrValue, CuratedEdgeRel, CuratedEdgeStatus, CuratedNodeKind,
-    CuratedNodeStatus, GenerationStatus,
+    CuratedNodeStatus, GenerationStatus, HiddenCuratedRecords,
 };
 use crate::source_redaction::source_is_redacted;
 use crate::topics::{
@@ -282,9 +282,20 @@ impl StateStore {
 
     /// Loads the authoritative published snapshot for one topic so ingest can
     /// resolve aliases, detect `base_rev` conflicts, and converge shards.
+    /// Records the read surfaces hide are absent, as if they never existed.
     pub fn published_topic_curation_snapshot(
         &self,
         topic_id_or_slug: &str,
+    ) -> Result<PublishedTopicSnapshot> {
+        self.published_topic_curation_snapshot_scoped(topic_id_or_slug, SourceScope::All)
+    }
+
+    /// Same, for a caller that may only see notes and links whose every cited
+    /// source is in `scope`. Topic membership itself is not narrowed.
+    pub fn published_topic_curation_snapshot_scoped(
+        &self,
+        topic_id_or_slug: &str,
+        scope: SourceScope<'_>,
     ) -> Result<PublishedTopicSnapshot> {
         let db = self.read_connection()?;
         let topic =
@@ -294,16 +305,18 @@ impl StateStore {
                 .into_iter()
                 .map(|(source_id, _, _)| source_id)
                 .collect::<BTreeSet<String>>();
-        build_topic_snapshot(&db, topic, active_source_ids)
+        build_topic_snapshot(&db, topic, active_source_ids, scope)
     }
 
     /// Loads the authoritative snapshot for one client run: for a `topic_propose`
     /// package run, resolves the package's topic (even while staged) and
     /// includes this package's staged source memberships alongside active ones.
+    /// Notes and links are limited to `scope`, like the published snapshot.
     pub fn curation_snapshot_for_run(
         &self,
         client_id: &str,
         run_id: &str,
+        scope: SourceScope<'_>,
     ) -> Result<PublishedTopicSnapshot> {
         valid_id(client_id)?;
         valid_id(run_id)?;
@@ -311,7 +324,7 @@ impl StateStore {
             .load_curation_run(client_id, run_id)?
             .ok_or(StateError::InvalidValue)?;
         let Some(pkg_gen_id) = run.package_generation_id else {
-            return self.published_topic_curation_snapshot(&run.topic_id);
+            return self.published_topic_curation_snapshot_scoped(&run.topic_id, scope);
         };
         let db = self.read_connection()?;
         let (topic, _) = load_client_staged_package_topic(&db, client_id, &pkg_gen_id)?;
@@ -320,7 +333,7 @@ impl StateStore {
                 .into_iter()
                 .map(|(source_id, _, _)| source_id)
                 .collect::<BTreeSet<String>>();
-        build_topic_snapshot(&db, topic, active_source_ids)
+        build_topic_snapshot(&db, topic, active_source_ids, scope)
     }
 
     /// Reads the install-local 256-bit HMAC key used to authenticate issued
@@ -408,14 +421,21 @@ fn load_client_staged_package_topic(
     Ok((topic_row.topic, generation))
 }
 
+/// The snapshot answers submissions, so it follows the read rule: a note or
+/// link that a reader could not see is left out, never described by a
+/// conflict, a merge or a rejection.
 fn build_topic_snapshot(
     db: &Connection,
     topic: Topic,
     active_source_ids: BTreeSet<String>,
+    scope: SourceScope<'_>,
 ) -> Result<PublishedTopicSnapshot> {
     let rows = load_topic_node_rows(db, &topic.id)?;
     let mut nodes_by_key = BTreeMap::new();
     for row in rows {
+        if !sources_visible(db, &row.all_sources, scope)? {
+            continue;
+        }
         nodes_by_key.insert(
             row.canonical_key.clone(),
             PublishedNodeHead {
@@ -440,28 +460,45 @@ fn build_topic_snapshot(
     let mut stmt = db.prepare(
         "SELECT canonical_key FROM curated_nodes WHERE topic_id != ?1 ORDER BY canonical_key",
     )?;
-    let other_topic_keys = stmt
+    let mut other_topic_keys = stmt
         .query_map([&topic.id], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<BTreeSet<String>, _>>()?;
     drop(stmt);
+    let hidden = HiddenCuratedRecords::load(db, &topic.id)?;
+    other_topic_keys.retain(|key| !hidden.has_key(key));
 
     let mut edge_stmt = db.prepare(
-        "SELECT f.canonical_key, e.rel, t.canonical_key
+        "SELECT f.canonical_key, e.rel, t.canonical_key, e.id
          FROM curated_edges e
          JOIN curated_nodes f ON f.id = e.from_node_id
          JOIN curated_nodes t ON t.id = e.to_node_id
          WHERE (e.topic_id = ?1 OR f.topic_id = ?1 OR t.topic_id = ?1)
            AND e.status = 'active'",
     )?;
-    let active_edges = edge_stmt
+    let edges = edge_stmt
         .query_map([&topic.id], |r| {
             let from_key = r.get::<_, String>(0)?;
             let rel = CuratedEdgeRel::parse(&r.get::<_, String>(1)?)
                 .map_err(|_| rusqlite::Error::InvalidQuery)?;
             let to_key = r.get::<_, String>(2)?;
-            Ok((from_key, rel, to_key))
+            Ok(((from_key, rel, to_key), r.get::<_, String>(3)?))
         })?
-        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(edge_stmt);
+    let known = |key: &String| nodes_by_key.contains_key(key) || other_topic_keys.contains(key);
+    let mut active_edges = BTreeSet::new();
+    for (edge, edge_id) in edges {
+        if !known(&edge.0) || !known(&edge.2) {
+            continue;
+        }
+        let sources: Vec<String> = load_edge_evidence(db, &edge_id)?
+            .into_iter()
+            .map(|span| span.src)
+            .collect();
+        if sources_visible(db, &sources, scope)? {
+            active_edges.insert(edge);
+        }
+    }
 
     Ok(PublishedTopicSnapshot {
         topic,
@@ -470,6 +507,17 @@ fn build_topic_snapshot(
         other_topic_keys,
         active_edges,
     })
+}
+
+/// The one visibility rule for a record: every source it cites is in scope and
+/// none was forgotten.
+fn sources_visible(db: &Connection, sources: &[String], scope: SourceScope<'_>) -> Result<bool> {
+    for source in sources {
+        if !scope.permits(source) || source_is_redacted(db, source)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn load_active_visible_topic_sources(
@@ -647,18 +695,8 @@ fn inspect_topic_coverage(
     let mut published_active_nodes = 0usize;
 
     for node in node_rows {
-        let mut node_redacted = false;
-        for src in &node.all_sources {
-            if source_is_redacted(db, src)? {
-                node_redacted = true;
-                break;
-            }
-        }
-        if node_redacted {
-            continue;
-        }
         // A note citing any chat outside the scope stays hidden whole.
-        if !node.all_sources.iter().all(|src| scope.permits(src)) {
+        if !sources_visible(db, &node.all_sources, scope)? {
             continue;
         }
         if node.status != CuratedNodeStatus::Retired {
