@@ -8,8 +8,9 @@ import { addStrengthHint, isLongEnough, NEW_SECRET_MIN, SECRET_MAX } from "./pas
  *
  * Security behaviour carried over unchanged from the classic gate:
  * - Mind Place starts locked; the shell mounts only through `onUnlocked`.
- * - Secrets (PIN/password, recovery code) are read once, cleared from their
- *   inputs before any await, and never written to storage, URLs or logs.
+ * - Secrets (PIN/password, recovery code) are cleared from their inputs before
+ *   any await, and never written to storage, URLs or logs. An entry the gate
+ *   refuses itself (empty, short, not repeated) is sent nowhere and stays.
  * - The recovery code is only ever inserted with textContent.
  * - A reload while unlocked revokes the orphaned native session (Lock
  *   confirmed) before an unlock form is shown, and an unlock that races a
@@ -114,6 +115,19 @@ function secretField(doc: Document, id: string, label: string, autocomplete: str
     wrap.append(hintEl);
   }
   return { wrap, input };
+}
+
+/**
+ * What stops a new password from being sent, and the field to go to: an empty
+ * field first, then the length, then a repeat that differs. The typed text is
+ * kept; the field is selected so that typing replaces it.
+ */
+function newPasswordProblem(password: HTMLInputElement, again: HTMLInputElement): { key: Ui2TranslationKey; input: HTMLInputElement } | null {
+  if (!password.value) return { key: "gate.err.needNew", input: password };
+  if (!again.value) return { key: "gate.err.needAgain", input: again };
+  if (!isLongEnough(password.value)) return { key: "gate.err.weak", input: password };
+  if (password.value !== again.value) return { key: "gate.err.mismatch", input: again };
+  return null;
 }
 
 /** Live error line: announced assertively, hidden while empty. */
@@ -360,18 +374,14 @@ function mountRecoveryPanel(frame: GateFrame, invoke: Invoke, root: HTMLElement,
     event.preventDefault();
     if (submit.disabled) return;
     const newPassword = password.input.value;
-    const repeated = again.input.value;
     const code = recoveryCode.input.value.trim();
-    const problem: Ui2TranslationKey | null = !code ? "gate.recover.err"
-      : !isLongEnough(newPassword) ? "gate.err.weak"
-        : newPassword !== repeated ? "gate.err.mismatch" : null;
+    const problem = !code ? { key: "gate.err.needCode", input: recoveryCode.input } as const
+      : newPasswordProblem(password.input, again.input);
     if (problem) {
-      // Nothing was sent; keep the typed code and ask for the passwords again.
-      password.input.value = "";
-      again.input.value = "";
-      repaintStrength();
-      error.set(i18n.t(problem));
-      (code ? password.input : recoveryCode.input).focus();
+      // Nothing was sent, so nothing typed is thrown away.
+      error.set(i18n.t(problem.key));
+      problem.input.focus();
+      problem.input.select();
       return;
     }
     clear();
@@ -481,22 +491,18 @@ export async function mountSecurityGate({ root, invoke, onUnlocked, i18n: provid
     event.preventDefault();
     if (submit.disabled) return;
     const value = secret.input.value;
-    const confirmation = confirm.input.value;
+    // Empty or short input never reaches the backend (and its rate limiter).
+    const problem = firstRun ? newPasswordProblem(secret.input, confirm.input)
+      : value ? null : { key: "gate.err.needSecret", input: secret.input } as const;
+    if (problem) {
+      error.set(i18n.t(problem.key));
+      problem.input.focus();
+      problem.input.select();
+      return;
+    }
     secret.input.value = "";
     confirm.input.value = "";
     error.set("");
-
-    // Empty or short input never reaches the backend (and its rate limiter).
-    if (value.length === 0 || (firstRun && !isLongEnough(value))) {
-      error.set(i18n.t(firstRun ? "gate.err.weak" : "gate.err.wrong"));
-      secret.input.focus();
-      return;
-    }
-    if (firstRun && value !== confirmation) {
-      error.set(i18n.t("gate.err.mismatch"));
-      secret.input.focus();
-      return;
-    }
 
     setBusy(true);
     try {

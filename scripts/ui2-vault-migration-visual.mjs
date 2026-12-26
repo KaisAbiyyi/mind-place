@@ -143,6 +143,7 @@ try {
         await page.waitForSelector('[data-ui2-control="upgrade"]', { timeout: 15000 });
         await tall(page, `settings-${cell}.png`, vp);
         await page.locator('[data-ui2-control="upgrade"]').click();
+        await page.locator('[data-ui2-control="migration-paste"] > summary').click();
         await page.locator('[data-ui2-control="migration-folder"]').fill("D:\\Backups");
         await shot(page, `choose-${cell}.png`, false);
         await page.locator('[data-ui2-control="migration-next"]').click();

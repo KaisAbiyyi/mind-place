@@ -22,6 +22,8 @@ Release 1 is accepted only after the owner's Gate L, the 100K qualification and 
 
 - **The password now protects the archive key.** Unlocking needs the password and this Windows account, or the recovery code. New passwords need at least 12 characters; older, shorter ones still unlock. A copy of an older encrypted archive made before the upgrade can still be opened without the password by the same Windows account, so keep such a copy somewhere safe and delete it when you no longer need it. Only an archive created with this version has the full guarantee.
 - Local AI apps you add can read all saved chats. Remove apps you no longer use in Connections.
+- A browser that is still connected to a different copy of Mind Place says so in Connections. You can switch it to this copy after you confirm.
+- Backups let you choose the folder in the Windows folder window.
 - Mind Place is a single window: opening it twice brings the first window forward.
 - Extension version 1.4.2. Load it again from the folder shown in Connections.
 

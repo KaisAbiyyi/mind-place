@@ -21,7 +21,7 @@ interface Client {
 
 const HOSTED_TUNNEL_NAME = "Mind Place hosted tunnel (ephemeral read-only)";
 
-function rig(options: { running?: boolean; failShare?: boolean; failIssue?: boolean; failRegister?: boolean; registered?: string[]; tunnelError?: string; packaged?: boolean; clipboard?: "ok" | "missing" | "reject"; clientReload?: Promise<void>; grantCount?: Promise<void>; includeTunnelClient?: boolean; tunnelSources?: string[] } = {}) {
+function rig(options: { running?: boolean; failShare?: boolean; failIssue?: boolean; failRegister?: boolean | string; otherInstalls?: Array<{ browser: string; token: string }>; failReplace?: string; registered?: string[]; tunnelError?: string; packaged?: boolean; clipboard?: "ok" | "missing" | "reject"; clientReload?: Promise<void>; grantCount?: Promise<void>; includeTunnelClient?: boolean; tunnelSources?: string[] } = {}) {
   const dom = new JSDOM('<!doctype html><body><div id="root"></div></body>', { pretendToBeVisual: true });
   const doc = dom.window.document;
   Object.assign(globalThis, { document: doc, window: dom.window });
@@ -40,6 +40,7 @@ function rig(options: { running?: boolean; failShare?: boolean; failIssue?: bool
   };
   let running = options.running ?? false;
   let registered = options.registered ?? ["chrome"];
+  let others = options.otherInstalls ?? [];
   let tunnelRunning = false;
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
   const invoke: Invoke = async <T>(command: string, args: Record<string, unknown> = {}) => {
@@ -71,11 +72,16 @@ function rig(options: { running?: boolean; failShare?: boolean; failIssue?: bool
         return undefined as T;
       }
       case "get_setup":
-        return { registered_browsers: registered } as T;
+        return { registered_browsers: registered, other_installs: others } as T;
       case "register_extension":
-        if (options.failRegister) throw new Error("MP_X");
+        if (options.failRegister) throw new Error(options.failRegister === true ? "MP_X" : options.failRegister);
         registered = [...registered, String(args.browser)];
-        return { registered_browsers: registered } as T;
+        return { registered_browsers: registered, other_installs: others } as T;
+      case "replace_extension_registration":
+        if (options.failReplace) throw new Error(options.failReplace);
+        registered = [...registered, ...others.map((item) => item.browser)];
+        others = [];
+        return { registered_browsers: registered, other_installs: others } as T;
       case "get_hosted_tunnel_status":
         return { running: tunnelRunning, tunnel_id: tunnelRunning ? "tunnel_secret_id" : null, connection_verified: false, packaged: options.packaged ?? true } as T;
       case "start_hosted_tunnel":
@@ -355,6 +361,66 @@ test("browser registration shows registered browsers and registers the others", 
   [...failing.page.element.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Register")!.click();
   await failing.settle();
   assert.match(failing.page.element.textContent ?? "", /Could not register this browser\. Nothing was changed\. Try again\./);
+  assert.doesNotMatch(failing.page.element.textContent ?? "", /Unlock or try again/, "unlocking has nothing to do with it");
+});
+
+const TOKEN = "c".repeat(64);
+const SHARED_KEY = [{ browser: "chrome", token: TOKEN }, { browser: "brave", token: TOKEN }];
+const otherRow = (r: ReturnType<typeof rig>, id: string) => r.page.element.querySelector<HTMLElement>(`[data-ui2-other-install="${id}"]`);
+const press = (scope: ParentNode, label: string, last = false) => {
+  const found = [...scope.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent === label);
+  (last ? found.at(-1) : found[0])!.click();
+};
+
+test("a browser connected to another Mind Place says so and is switched only after a confirmation", async () => {
+  const r = rig({ registered: [], otherInstalls: SHARED_KEY });
+  await r.settle();
+  const sent = () => r.calls.filter((c) => /^(register|replace)_/.test(c.command));
+  assert.match(otherRow(r, "chrome")!.textContent ?? "", /Connected to a different copy of Mind Place, which may be old or already removed\./);
+  assert.deepEqual([...r.page.element.querySelectorAll("button")].filter((b) => b.textContent === "Register").map((b) => b.getAttribute("aria-label")), ["Register Edge"]);
+  assert.ok(!r.page.element.innerHTML.includes(TOKEN), "the token is never in the page");
+
+  press(otherRow(r, "chrome")!, "Use this copy");
+  assert.match(otherRow(r, "chrome")!.textContent ?? "", /Connect Chrome and Brave to this copy.*both stop using the other copy\. The other copy is not deleted\./);
+  press(otherRow(r, "chrome")!, "Cancel");
+  await r.settle();
+  assert.equal(sent().length, 0, "declining sends nothing");
+
+  press(otherRow(r, "chrome")!, "Use this copy");
+  press(otherRow(r, "chrome")!, "Use this copy", true);
+  await r.settle();
+  assert.deepEqual(sent(), [{ command: "replace_extension_registration", args: { browser: "chrome", token: TOKEN } }]);
+  assert.equal(otherRow(r, "chrome"), null);
+  assert.equal(otherRow(r, "brave"), null, "Brave shares the connection");
+  assert.equal(r.doc.activeElement?.getAttribute("data-ui2-control"), "browsers", "focus stays in the section");
+});
+
+test("registration errors are one fixed sentence each, without paths or codes", async () => {
+  for (const [reason, sentence, rechecks] of [
+    ["MP_BROWSER_OTHER_INSTALL:C:\\x", /connected to a different copy of Mind Place\. Nothing was changed\./, true],
+    ["MP_BROWSER_CHANGED:x", /changed in the meantime/, true],
+    ["MP_BROWSER_MACHINE_CONFLICT:x", /set for everyone on this computer/, false],
+    ["MP_BROWSER_UNKNOWN_ENTRY:x", /does not recognise.*Trying again will not help/, false],
+    ["MP_BROWSER_UNEXPECTED_FILE:x", /does not recognise/, false],
+    ["MP_BROWSER_HOST_MISSING:x", /Install Mind Place again/, false],
+    ["MP_BROWSER_WRITE_FAILED:x", /Could not register this browser/, false],
+  ] as const) {
+    const r = rig({ registered: [], failRegister: reason });
+    await r.settle();
+    press(r.page.element, "Register");
+    await r.settle();
+    const alert = r.page.element.querySelector(".ui2-banner-danger")!;
+    assert.match(alert.textContent ?? "", sentence);
+    assert.equal(alert.querySelectorAll("p").length, 1);
+    assert.doesNotMatch(r.page.element.textContent ?? "", /MP_|C:\\|Unlock or try again/);
+    assert.equal(r.calls.filter((c) => c.command === "get_setup").length, rechecks ? 2 : 1, reason);
+  }
+  const late = rig({ registered: [], otherInstalls: SHARED_KEY, failReplace: "MP_BROWSER_CHANGED:x" });
+  await late.settle();
+  press(otherRow(late, "brave")!, "Use this copy", true);
+  await late.settle();
+  assert.match(late.page.element.textContent ?? "", /did not switch it/);
+  assert.ok(otherRow(late, "brave"), "the current state is read again");
 });
 
 test("Register keeps its visible label and names each browser in both locales", async () => {

@@ -23,6 +23,7 @@ interface RigOptions {
   mode?: "encrypted" | "legacy";
   fail?: readonly string[];
   backup?: (args: Record<string, unknown>) => unknown;
+  pick?: () => unknown;
   rebuild?: () => unknown;
   locale?: "en" | "id";
   stored?: string;
@@ -54,6 +55,11 @@ function rig(options: RigOptions = {}) {
       }
       case "create_vault_online_backup": {
         const value = options.backup ? options.backup(args) : { version: 1, vault_id_b64: "c3ludGhldGljLXZhdWx0LWlk", generation: args.generation, count: 12 };
+        if (value instanceof Error) throw value;
+        return value as T;
+      }
+      case "pick_backup_folder": {
+        const value = await options.pick?.();
         if (value instanceof Error) throw value;
         return value as T;
       }
@@ -184,6 +190,16 @@ test("changing the password needs 12 characters twice and clears the fields", as
     dialog().querySelector<HTMLButtonElement>('[data-ui2-control="password-save"]')!.click();
   };
   const sent = () => r.calls.filter((call) => call.command === "change_password");
+  for (const [values, name, sentence] of [
+    [["", "a brand new password", "a brand new password"], "current", /Enter your current password\. It is required\./],
+    [["old password", "", ""], "new", /Enter a new password\. It is required\./],
+    [["old password", "a brand new password", ""], "again", /Enter the password again to confirm it\. It is required\./],
+  ] as const) {
+    fill(values[0], values[1], values[2]);
+    assert.match(dialog().textContent ?? "", sentence);
+    assert.equal(r.doc.activeElement, field(name));
+    assert.deepEqual([field("current").value, field("new").value, field("again").value], [...values], "nothing typed is lost");
+  }
   fill("old password", "elevenchars", "elevenchars");
   assert.match(dialog().textContent ?? "", /Use 12 characters or more\./);
   fill("old password", "a brand new password", "a brand new passwort");
@@ -295,6 +311,69 @@ test("Back up: Choose, Review, then one call into a new folder; the path is neve
   assert.equal(r.dialogOpen(), false);
   assert.match(r.page.element.textContent ?? "", /Backup saved as Mind Place backup 2026-12-06 1430\./);
   assertNoRaw(defaultView(r.page.element));
+  r.page.destroy();
+});
+
+test("Back up: Choose folder uses the system window, shows only the folder's name and changes nothing on cancel", async () => {
+  let answer: unknown = null;
+  const r = rig({ pick: () => answer });
+  await r.settle();
+  r.control("backup")!.click();
+  const part = <T extends HTMLElement = HTMLButtonElement>(name: string) => r.dialog().querySelector<T>(`[data-ui2-control="${name}"]`)!;
+  assert.equal(r.doc.activeElement, part("backup-choose"), "the system window is the first choice");
+  assert.equal(part<HTMLDetailsElement>("backup-paste").open, false, "typing a path stays possible, one click away");
+  const before = r.dialog().innerHTML;
+  part("backup-choose").click();
+  await r.settle();
+  assert.equal(r.dialog().innerHTML.replace(/ui2-\w+-\d+/g, ""), before.replace(/ui2-\w+-\d+/g, ""), "cancelling changes nothing");
+  assert.equal(part("backup-next").disabled, true);
+
+  for (const [error, sentence] of [
+    [new Error(`MP_BACKUP_FOLDER:${PARENT}`), /could not use that folder/],
+    [new Error("MP_SOURCE_PICKER_BUSY:x"), /A folder window is already open\./],
+    [new Error("MP_LOCKED:x"), /Mind Place locked before/],
+  ] as const) {
+    answer = error;
+    part("backup-choose").click();
+    await r.settle();
+    assert.match(r.dialog().textContent ?? "", sentence);
+    assertNoRaw(r.dialog().innerHTML);
+  }
+
+  answer = PARENT;
+  part("backup-choose").click();
+  await r.settle();
+  assert.equal(r.dialog().querySelector("[data-ui2-error]"), null);
+  assert.equal(r.dialog().querySelector("[data-ui2-picked]")?.textContent, PARENT.split("\\").at(-1));
+  assertNoRaw(r.dialog().innerHTML);
+  assert.equal(r.doc.activeElement, part("backup-next"));
+  answer = null;
+  part("backup-change").click();
+  await r.settle();
+  assert.ok(r.dialog().querySelector("[data-ui2-picked]"), "cancelling a change keeps the folder");
+  part("backup-next").click();
+  part("backup-start").click();
+  await r.settle();
+  assert.equal(r.calls.find((c) => c.command === "create_vault_online_backup")!.args.destination, `${PARENT}\\Mind Place backup 2026-12-06 1430`);
+  const used = new Set(r.calls.map((c) => c.command));
+  for (const command of ["stage_document_root", "approve_document_root", "pick_document_source"]) assert.equal(used.has(command), false);
+  r.page.destroy();
+});
+
+test("Back up: a system window answered after the dialog closed is ignored", async () => {
+  let release!: (value: unknown) => void;
+  const r = rig({ pick: () => new Promise((resolve) => { release = resolve; }) });
+  await r.settle();
+  r.control("backup")!.click();
+  r.dialog().querySelector<HTMLButtonElement>('[data-ui2-control="backup-choose"]')!.click();
+  await r.settle();
+  assert.match(r.dialog().textContent ?? "", /Waiting for you to pick a folder/);
+  r.dialog().querySelector<HTMLButtonElement>('[data-ui2-control="backup-cancel"]')!.click();
+  release(PARENT);
+  await r.settle();
+  assert.equal(r.dialogOpen(), false);
+  r.control("backup")!.click();
+  assert.equal(r.dialog().querySelector("[data-ui2-picked]"), null);
   r.page.destroy();
 });
 

@@ -21,6 +21,7 @@ use tauri_plugin_dialog::DialogExt;
 const BUSY: &str = "MP_SOURCE_PICKER_BUSY:A folder picker is already open";
 const NOT_LOCAL: &str = "MP_SOURCE_NOT_LOCAL:Choose a folder on this computer";
 const NETWORK: &str = "MP_SOURCE_NETWORK:Network drives are not supported";
+const BACKUP_FOLDER: &str = "MP_BACKUP_FOLDER:Choose another folder for the backup";
 const WORKER: &str = "MP_SOURCE_WORKER:Folder picker failed";
 const LOCKED: &str = "MP_LOCKED:Mind Place is locked";
 
@@ -98,6 +99,51 @@ pub(super) async fn pick_document_source(
     .map_err(|_| WORKER.to_owned())??;
     finish_unlocked(&state, lease)?;
     Ok(root)
+}
+
+/// The folder the owner picked for one backup. It is only handed back to the
+/// backup form: nothing is staged, approved, scanned, written or remembered, and
+/// the backup commands still check the destination themselves.
+fn picked_backup_folder(
+    gate: &SecurityGate,
+    lease: UnlockLease,
+    path: &Path,
+) -> Result<String, String> {
+    gate.validate_lease(lease).map_err(|_| LOCKED.to_owned())?;
+    match path.to_str() {
+        Some(text) if path.is_absolute() => Ok(text.to_owned()),
+        _ => Err(BACKUP_FOLDER.into()),
+    }
+}
+
+/// Returns `None` when the owner closes the dialog without choosing a folder.
+#[tauri::command]
+pub(super) async fn pick_backup_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let lease = begin_unlocked(&state)?;
+    let dialog_guard = claim_native_dialog(&state.picking_dialog).ok_or_else(|| BUSY.to_owned())?;
+    let security = state.security.clone();
+    let folder = tauri::async_runtime::spawn_blocking(move || {
+        let _dialog_guard = dialog_guard;
+        security
+            .validate_lease(lease)
+            .map_err(|_| LOCKED.to_owned())?;
+        let mut dialog = app.dialog().file();
+        if let Some(window) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        let Some(picked) = dialog.blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(|_| BACKUP_FOLDER.to_owned())?;
+        picked_backup_folder(&security, lease, &path).map(Some)
+    })
+    .await
+    .map_err(|_| WORKER.to_owned())??;
+    finish_unlocked(&state, lease)?;
+    Ok(folder)
 }
 
 #[cfg(test)]
@@ -181,5 +227,22 @@ mod tests {
             !dir.path().join("state.sqlite3").exists(),
             "no state opened after Lock"
         );
+    }
+
+    #[test]
+    fn a_backup_folder_is_returned_without_granting_or_writing_anything() {
+        let (dir, gate, lease) = unlocked();
+        let folder = dir.path().join("backups");
+        std::fs::create_dir(&folder).unwrap();
+        let picked = picked_backup_folder(&gate, lease, &folder).unwrap();
+        assert_eq!(Path::new(&picked), folder);
+        assert!(!dir.path().join("state.sqlite3").exists());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+        let error = picked_backup_folder(&gate, lease, Path::new("relative")).unwrap_err();
+        assert!(error.starts_with("MP_BACKUP_FOLDER:") && !error.contains("relative"));
+        gate.lock();
+        let error = picked_backup_folder(&gate, lease, &folder).unwrap_err();
+        assert!(error.starts_with("MP_LOCKED:"));
     }
 }
